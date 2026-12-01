@@ -1,23 +1,113 @@
-use crate::TenancyConfig;
+use crate::{
+    Domain, TenancyConfig, Tenant, TenantModel,
+    cache::TenantAwareStore,
+    lifecycle::{self, DomainChange},
+};
 use laravel::{
     config::{Config, Env},
+    container::Registrar,
+    event::Event,
     foundation::ServiceProvider,
+    model::{Created, Deleted, Updated},
 };
+use std::marker::PhantomData;
 
-/// Reads [`TenancyConfig`] from the environment unless the application sets the section.
-/// Migrations, identification middleware and job middleware stay application-owned.
-#[must_use]
-pub fn service_provider() -> impl ServiceProvider {
-    TenancyServiceProvider
+/// Settings of the `tenancy` cache driver: the store it wraps.
+#[derive(Debug, Clone)]
+pub struct TenantAwareStoreSettings {
+    /// The wrapped store's name.
+    pub store: String,
 }
 
-#[derive(Debug)]
-struct TenancyServiceProvider;
+/// The equivalent of stancl/tenancy's `TenancyServiceProvider`:
+///
+/// - reads [`TenancyConfig`] from the environment unless the application sets the section;
+/// - turns the tenant model's and [`Domain`]'s `Created`/`Updated`/`Deleted` events into
+///   [`lifecycle`] events and runs the configured [pipelines](lifecycle::Pipelines);
+/// - registers the `tenants:*` [commands](crate::commands) and the `tenancy` cache driver
+///   ([`TenantAwareStore`]).
+///
+/// Migrations, identification middleware and job middleware stay application-owned.
+pub struct TenancyServiceProvider<T = Tenant>(PhantomData<fn() -> T>);
 
-impl ServiceProvider for TenancyServiceProvider {
+/// The provider for the default [`Tenant`] model.
+#[must_use]
+pub fn service_provider() -> TenancyServiceProvider<Tenant> {
+    TenancyServiceProvider(PhantomData)
+}
+
+impl<T: TenantModel> TenancyServiceProvider<T> {
+    /// The provider for the application's tenant model. Set the same model in the configuration
+    /// with [`TenancyConfig::model`] when the application sets the section itself.
+    #[must_use]
+    pub fn for_model() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T> std::fmt::Debug for TenancyServiceProvider<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TenancyServiceProvider")
+            .field(&std::any::type_name::<T>())
+            .finish()
+    }
+}
+
+impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
     fn config(&self, config: &mut Config, env: &Env) {
         if config.get::<TenancyConfig>().is_none() {
-            config.set(TenancyConfig::from_env(env));
+            let section = TenancyConfig::from_env(env);
+            let section = if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Tenant>() {
+                section
+            } else {
+                section.model::<T>()
+            };
+            config.set(section);
         }
+    }
+
+    fn register(&self, app: &mut Registrar) {
+        crate::commands::register(app.commands());
+        app.cache()
+            .extend("tenancy", |_app, definition| async move {
+                let store = definition
+                    .settings::<TenantAwareStoreSettings>()
+                    .map_or_else(|_| "redis".to_owned(), |settings| settings.store.clone());
+                Ok(TenantAwareStore::new(store))
+            });
+        let events = app.events();
+        events.listen(|event: Event<Created<T>>| async move {
+            lifecycle::tenant_created(event.model.to_current()?).await
+        });
+        events.listen(|event: Event<Updated<T>>| async move {
+            lifecycle::tenant_updated(event.model.to_current()?).await
+        });
+        events.listen(|event: Event<Deleted<T>>| async move {
+            lifecycle::tenant_deleted(event.model.to_current()?).await
+        });
+        events.listen(|event: Event<Created<Domain>>| async move {
+            lifecycle::domain_changed(
+                event.model.domain.clone(),
+                event.model.tenant_id,
+                DomainChange::Created,
+            )
+            .await
+        });
+        events.listen(|event: Event<Updated<Domain>>| async move {
+            lifecycle::domain_changed(
+                event.model.domain.clone(),
+                event.model.tenant_id,
+                DomainChange::Updated,
+            )
+            .await
+        });
+        events.listen(|event: Event<Deleted<Domain>>| async move {
+            lifecycle::domain_changed(
+                event.model.domain.clone(),
+                event.model.tenant_id,
+                DomainChange::Deleted,
+            )
+            .await
+        });
     }
 }

@@ -130,3 +130,97 @@ macro_rules! belongs_to_tenant {
         }
     };
 }
+
+/// A model that belongs to a tenant through a parent model, as stancl/tenancy's
+/// `BelongsToPrimaryModel` and `ParentModelScope`: a `Comment` of a tenant's `Post`.
+///
+/// [`scoped`](Self::scoped) keeps rows whose parent is visible to the current tenant.
+pub trait BelongsToPrimaryModel: Model {
+    /// The parent model, which belongs to a tenant.
+    type Parent: BelongsToTenant;
+
+    /// The column referencing the parent's key.
+    const PARENT: Column<Self, <Self::Parent as Model>::Key>;
+
+    /// The model's unscoped query. Implement it as `Self::query()`.
+    fn unscoped() -> Builder<Self>;
+
+    /// Rows whose parent belongs to the current tenant; every row in the central context.
+    ///
+    /// # Panics
+    /// Panics outside the application.
+    fn scoped() -> Builder<Self> {
+        match tenant_id() {
+            Some(tenant) => Self::for_tenant(tenant),
+            None => Self::unscoped(),
+        }
+    }
+
+    /// Rows of the current tenant, failing in the central context.
+    ///
+    /// # Errors
+    /// Returns [`Error::NotInitialized`] when no tenant is current.
+    fn strict() -> laravel::Result<Builder<Self>> {
+        let tenant = tenant_id().ok_or(Error::NotInitialized)?;
+        Ok(Self::for_tenant(tenant))
+    }
+
+    /// Rows whose parent belongs to `tenant`.
+    fn for_tenant(tenant: TenantId) -> Builder<Self> {
+        let parents = <Self::Parent as BelongsToTenant>::for_tenant(tenant)
+            .select_column(<Self::Parent as Model>::META.key);
+        Self::unscoped().filter(Self::PARENT.is_in(parents))
+    }
+
+    /// Every row (`withoutParentModel`).
+    fn central() -> Builder<Self> {
+        Self::unscoped()
+    }
+}
+
+/// Implement [`BelongsToPrimaryModel`] for `$model`, whose `$column` references `$parent`.
+///
+/// ```ignore
+/// laravel_tenancy::belongs_to_primary_model!(Comment, post_id, Post);
+/// ```
+#[macro_export]
+macro_rules! belongs_to_primary_model {
+    ($model:ty, $column:ident, $parent:ty) => {
+        impl $crate::BelongsToPrimaryModel for $model {
+            type Parent = $parent;
+            const PARENT: $crate::__private::Column<
+                Self,
+                <$parent as $crate::__private::Model>::Key,
+            > = <$model>::$column;
+
+            fn unscoped() -> $crate::__private::Builder<Self> {
+                <$model>::query()
+            }
+        }
+    };
+}
+
+/// Whether no row of the current tenant has `value` in `column` — the scoped `unique` rule of
+/// `HasScopedValidationRules`. In the central context every tenant's rows count.
+///
+/// # Errors
+/// Returns database errors.
+pub async fn scoped_unique<M, T>(column: Column<M, T>, value: T) -> laravel::Result<bool>
+where
+    M: BelongsToTenant,
+    T: laravel::model::ComparableTo<T> + Send + Sync + 'static,
+{
+    Ok(M::scoped().filter(column.eq(value)).count().await? == 0)
+}
+
+/// Whether a row of the current tenant has `value` in `column` — the scoped `exists` rule.
+///
+/// # Errors
+/// Returns database errors.
+pub async fn scoped_exists<M, T>(column: Column<M, T>, value: T) -> laravel::Result<bool>
+where
+    M: BelongsToTenant,
+    T: laravel::model::ComparableTo<T> + Send + Sync + 'static,
+{
+    Ok(M::scoped().filter(column.eq(value)).count().await? > 0)
+}

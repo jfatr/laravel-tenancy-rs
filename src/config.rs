@@ -1,10 +1,14 @@
+use crate::{
+    Bootstrappers, TenancyBootstrapper, Tenant, TenantModel, TenantModelHandle,
+    database::DatabaseTenancyConfig,
+};
 use laravel::config::Env;
 
 /// Typed configuration, the equivalent of stancl/tenancy's `config/tenancy.php`.
 ///
 /// Set it with `Application::configure().with_config(|sections, _| { sections.set(config); })`
 /// or let [`service_provider`](crate::service_provider) read it from the environment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TenancyConfig {
     /// Hosts that belong to the central application, never to a tenant. Subdomain
     /// identification strips one of them from the request's host. When empty, the host of
@@ -12,6 +16,26 @@ pub struct TenancyConfig {
     pub central_domains: Vec<String>,
     /// Route parameter that path identification reads, as in `/{tenant}/dashboard`.
     pub path_parameter: String,
+    /// Tenants carry their domain in this column instead of the `domains` table
+    /// (`SingleDomainTenant`).
+    pub single_domain_column: Option<String>,
+    /// Column path and request-data identification match instead of the key (for example a
+    /// `slug`). `None` matches the key.
+    pub tenant_column: Option<String>,
+    /// Where request-data identification reads the tenant.
+    pub request_data: RequestDataConfig,
+    /// Cache identified tenants for this long (`resolvers.*.cache`). `None` disables the cache.
+    pub resolver_cache: Option<std::time::Duration>,
+    /// Pipelines run when tenants are created and deleted.
+    pub pipelines: crate::lifecycle::Pipelines,
+    /// Bootstrappers that run when a tenant becomes current, in order.
+    pub bootstrappers: Bootstrappers,
+    /// The tenant model (`tenancy.models.tenant`).
+    pub model: TenantModelHandle,
+    /// Multi-database settings.
+    pub database: DatabaseTenancyConfig,
+    /// PostgreSQL row-level security settings.
+    pub rls: crate::rls::RlsConfig,
 }
 
 impl Default for TenancyConfig {
@@ -19,6 +43,15 @@ impl Default for TenancyConfig {
         Self {
             central_domains: Vec::new(),
             path_parameter: "tenant".into(),
+            single_domain_column: None,
+            tenant_column: None,
+            request_data: RequestDataConfig::default(),
+            resolver_cache: None,
+            pipelines: crate::lifecycle::Pipelines::default(),
+            bootstrappers: Bootstrappers::default(),
+            model: TenantModelHandle::with_pending::<Tenant>(),
+            database: DatabaseTenancyConfig::default(),
+            rls: crate::rls::RlsConfig::default(),
         }
     }
 }
@@ -43,6 +76,32 @@ impl TenancyConfig {
             path_parameter: env
                 .get("TENANCY_PATH_PARAMETER")
                 .unwrap_or(defaults.path_parameter),
+            single_domain_column: env.get("TENANCY_SINGLE_DOMAIN_COLUMN"),
+            tenant_column: env.get("TENANCY_TENANT_COLUMN"),
+            request_data: defaults.request_data,
+            resolver_cache: env
+                .get::<u64>("TENANCY_RESOLVER_CACHE_SECONDS")
+                .filter(|seconds| *seconds > 0)
+                .map(std::time::Duration::from_secs),
+            pipelines: defaults.pipelines,
+            bootstrappers: defaults.bootstrappers,
+            model: defaults.model,
+            database: DatabaseTenancyConfig {
+                central_connection: env.get("TENANCY_CENTRAL_CONNECTION"),
+                template_tenant_connection: env.get("TENANCY_TEMPLATE_CONNECTION"),
+                prefix: env
+                    .get("TENANCY_DATABASE_PREFIX")
+                    .unwrap_or(defaults.database.prefix),
+                suffix: env
+                    .get("TENANCY_DATABASE_SUFFIX")
+                    .unwrap_or(defaults.database.suffix),
+                ..defaults.database
+            },
+            rls: crate::rls::RlsConfig {
+                username: env.get("TENANCY_RLS_USERNAME"),
+                password: env.get("TENANCY_RLS_PASSWORD"),
+                ..defaults.rls
+            },
         }
     }
 
@@ -55,6 +114,43 @@ impl TenancyConfig {
                 .map(|domain| domain.into().to_ascii_lowercase()),
         );
         self
+    }
+
+    /// Use the application's tenant model.
+    #[must_use]
+    pub fn model<T: TenantModel>(mut self) -> Self {
+        self.model = TenantModelHandle::of::<T>();
+        self
+    }
+
+    /// Use the application's tenant model, which has pending tenants.
+    #[must_use]
+    pub fn model_with_pending<T: crate::HasPending>(mut self) -> Self {
+        self.model = TenantModelHandle::with_pending::<T>();
+        self
+    }
+
+    /// Set the multi-database settings.
+    #[must_use]
+    pub fn database(mut self, database: DatabaseTenancyConfig) -> Self {
+        self.database = database;
+        self
+    }
+
+    /// Add a bootstrapper after the ones already configured.
+    #[must_use]
+    pub fn bootstrapper(mut self, bootstrapper: impl TenancyBootstrapper) -> Self {
+        self.bootstrappers = self.bootstrappers.with(bootstrapper);
+        self
+    }
+
+    /// The configuration of the current application, or the defaults when no section is set
+    /// (also outside the application, such as while routes are registered).
+    #[must_use]
+    pub fn current_or_default() -> Self {
+        laravel::context::Context::current()
+            .map(|_| Self::current())
+            .unwrap_or_default()
     }
 
     /// The configuration of the current application, or the defaults when no section is set.
@@ -79,6 +175,28 @@ impl TenancyConfig {
             Vec::new()
         } else {
             vec![host]
+        }
+    }
+}
+
+/// Where `RequestDataTenantResolver` reads the tenant, in this order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestDataConfig {
+    /// Header name, `X-Tenant` by default.
+    pub header: Option<String>,
+    /// Query string parameter, `tenant` by default.
+    pub query_parameter: Option<String>,
+    /// Cookie name, `tenant` by default. Cookies of the `web` group are decrypted by
+    /// `EncryptCookies` before route middleware runs.
+    pub cookie: Option<String>,
+}
+
+impl Default for RequestDataConfig {
+    fn default() -> Self {
+        Self {
+            header: Some("X-Tenant".into()),
+            query_parameter: Some("tenant".into()),
+            cookie: Some("tenant".into()),
         }
     }
 }

@@ -138,12 +138,12 @@ pub fn application(directory: &TempDir) -> Application {
         .with_events(|events, _| {
             events.listen(
                 |event: Event<TenancyInitialized>, audit: Inject<Audit>| async move {
-                    audit.push(format!("initialized {}", event.tenant_id));
+                    audit.push(format!("initialized {}", event.tenant_id()));
                 },
             );
             events.listen(
                 |event: Event<TenancyEnded>, audit: Inject<Audit>| async move {
-                    audit.push(format!("ended {}", event.tenant_id));
+                    audit.push(format!("ended {}", event.tenant_id()));
                 },
             );
         })
@@ -172,7 +172,7 @@ pub fn application(directory: &TempDir) -> Application {
                         route.post("/{tenant}/issues", store);
                     });
                 route
-                    .middleware(InitializeTenancy::by_request_header())
+                    .middleware(InitializeTenancy::by_request_data())
                     .group(|route| {
                         route.get("/header/issues", titles);
                     });

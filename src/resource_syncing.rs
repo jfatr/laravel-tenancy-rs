@@ -1,0 +1,353 @@
+//! Resource syncing between the central database and tenant databases, as stancl/tenancy's
+//! `ResourceSyncing`: a central resource (a `SyncMaster`, such as a central user) is copied into
+//! the databases of the tenants it is attached to (`Syncable` resources, such as tenant users),
+//! and changes flow both ways, matched by a global id.
+//!
+//! The application says how to copy attributes ([`Syncable::from_central`],
+//! [`Syncable::apply_from_central`], [`Syncable::apply_to_central`]); this module keeps the
+//! `tenant_resources` pivot, switches to each tenant's context, dispatches the events and mutes
+//! model events while writing copies, so listeners that call it don't loop.
+
+use crate::{CurrentTenant, TenancyConfig, TenantId, database::on_central, run_current};
+use laravel::{
+    db::{self, Builder},
+    model::{Column, Model, without_events},
+};
+
+/// The pivot table attaching central resources to tenants.
+pub const PIVOT_TABLE: &str = "tenant_resources";
+
+/// Create the `tenant_resources` pivot table. Call it from a central migration.
+///
+/// # Errors
+/// Returns database errors.
+pub async fn migrate(tx: &mut db::AnyTransaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .create(PIVOT_TABLE, |table| {
+            table.id();
+            table.uuid("tenant_id").index();
+            table.string("global_id").index();
+            table.string("resource_type");
+            table.unique(["tenant_id", "global_id", "resource_type"]);
+        })
+        .await
+}
+
+/// A central resource whose copies live in tenant databases (`SyncMaster`).
+pub trait SyncMaster: Model {
+    /// The tenant-side resource.
+    type Tenant: Syncable<Central = Self>;
+    /// The global id column shared with the copies.
+    const GLOBAL_ID: Column<Self, String>;
+    /// The morph name stored in the pivot.
+    const RESOURCE_TYPE: &'static str;
+    /// The unscoped query. Implement it as `Self::query()`.
+    fn unscoped() -> Builder<Self>;
+    /// The global id.
+    fn global_id(&self) -> String {
+        Self::GLOBAL_ID.get(self).clone()
+    }
+}
+
+/// A tenant resource synced with a central [`SyncMaster`] (`Syncable`).
+pub trait Syncable: Model {
+    /// The central resource.
+    type Central: SyncMaster<Tenant = Self>;
+    /// The global id column shared with the central resource.
+    const GLOBAL_ID: Column<Self, String>;
+    /// The unscoped query. Implement it as `Self::query()`.
+    fn unscoped() -> Builder<Self>;
+    /// Create the tenant copy of a central resource (`getCreationAttributes()`).
+    fn from_central(central: &Self::Central) -> impl Future<Output = laravel::Result<Self>> + Send;
+    /// Copy the synced attributes of the central resource onto this copy and save it.
+    fn apply_from_central(
+        &mut self,
+        central: &Self::Central,
+    ) -> impl Future<Output = laravel::Result<()>> + Send;
+    /// Copy this copy's synced attributes onto the central resource and save it.
+    fn apply_to_central(
+        &self,
+        central: &mut Self::Central,
+    ) -> impl Future<Output = laravel::Result<()>> + Send;
+    /// The global id.
+    fn global_id(&self) -> String {
+        Self::GLOBAL_ID.get(self).clone()
+    }
+}
+
+/// A central resource was attached to a tenant (`CentralResourceAttachedToTenant`).
+#[derive(Debug, Clone, laravel::event::Event)]
+pub struct CentralResourceAttachedToTenant {
+    /// The resource's global id.
+    pub global_id: String,
+    /// The resource type.
+    pub resource_type: &'static str,
+    /// The tenant.
+    pub tenant_id: TenantId,
+}
+
+/// A central resource was detached from a tenant (`CentralResourceDetachedFromTenant`).
+#[derive(Debug, Clone, laravel::event::Event)]
+pub struct CentralResourceDetachedFromTenant {
+    /// The resource's global id.
+    pub global_id: String,
+    /// The resource type.
+    pub resource_type: &'static str,
+    /// The tenant.
+    pub tenant_id: TenantId,
+}
+
+/// A synced resource was saved and its changes propagated (`SyncedResourceSaved`).
+#[derive(Debug, Clone, laravel::event::Event)]
+pub struct SyncedResourceSaved {
+    /// The resource's global id.
+    pub global_id: String,
+    /// The resource type.
+    pub resource_type: &'static str,
+    /// The tenant the change came from; `None` for the central database.
+    pub origin: Option<TenantId>,
+}
+
+/// A copy in another tenant's database was updated (`SyncedResourceSavedInForeignDatabase`).
+#[derive(Debug, Clone, laravel::event::Event)]
+pub struct SyncedResourceSavedInForeignDatabase {
+    /// The resource's global id.
+    pub global_id: String,
+    /// The resource type.
+    pub resource_type: &'static str,
+    /// The tenant whose copy was updated.
+    pub tenant_id: TenantId,
+}
+
+/// A central resource and its copies were deleted (`SyncMasterDeleted`).
+#[derive(Debug, Clone, laravel::event::Event)]
+pub struct SyncMasterDeleted {
+    /// The resource's global id.
+    pub global_id: String,
+    /// The resource type.
+    pub resource_type: &'static str,
+}
+
+/// The tenants a central resource is attached to.
+///
+/// # Errors
+/// Returns database errors.
+pub async fn tenants_of<M: SyncMaster>(global_id: &str) -> laravel::Result<Vec<TenantId>> {
+    let resource_type = M::RESOURCE_TYPE;
+    let global_id = global_id.to_owned();
+    let rows = on_central(async {
+        db::query!(
+            "SELECT tenant_id FROM tenant_resources WHERE global_id = {global_id} AND resource_type = {resource_type} ORDER BY tenant_id"
+        )
+        .select()
+        .await
+    })
+    .await?;
+    rows.iter()
+        .map(|row| row.try_get::<TenantId>("tenant_id"))
+        .collect()
+}
+
+async fn tenant(id: TenantId) -> laravel::Result<Option<CurrentTenant>> {
+    TenancyConfig::current().model.find(id).await
+}
+
+/// Write `central`'s state into one tenant's copy, creating it when missing.
+async fn push_to_tenant<M: SyncMaster>(central: &M, tenant: CurrentTenant) -> laravel::Result<()> {
+    let global_id = central.global_id();
+    run_current(tenant, async || {
+        without_events(async {
+            let existing = M::Tenant::unscoped()
+                .filter(M::Tenant::GLOBAL_ID.eq(global_id.clone()))
+                .first()
+                .await?;
+            match existing {
+                Some(mut copy) => copy.apply_from_central(central).await,
+                None => M::Tenant::from_central(central).await.map(|_| ()),
+            }
+        })
+        .await
+    })
+    .await?
+}
+
+/// Attach a central resource to a tenant and create its copy there.
+///
+/// # Errors
+/// Returns database and listener errors.
+pub async fn attach<M: SyncMaster>(central: &M, tenant_id: TenantId) -> laravel::Result<()> {
+    let tenant = tenant(tenant_id)
+        .await?
+        .ok_or(crate::Error::TenantCouldNotBeIdentifiedById(tenant_id))?;
+    let global_id = central.global_id();
+    let resource_type = M::RESOURCE_TYPE;
+    let pivot_global_id = global_id.clone();
+    on_central(async {
+        let attached = db::query!(
+            "SELECT id FROM tenant_resources WHERE tenant_id = {tenant_id} AND global_id = {pivot_global_id} AND resource_type = {resource_type}"
+        )
+        .select()
+        .await?;
+        if attached.is_empty() {
+            db::query!(
+                "INSERT INTO tenant_resources (tenant_id, global_id, resource_type) VALUES ({tenant_id}, {pivot_global_id}, {resource_type})"
+            )
+            .statement()
+            .await?;
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    push_to_tenant(central, tenant).await?;
+    CentralResourceAttachedToTenant {
+        global_id,
+        resource_type,
+        tenant_id,
+    }
+    .dispatch()
+    .await
+}
+
+/// Detach a central resource from a tenant and delete its copy there.
+///
+/// # Errors
+/// Returns database and listener errors.
+pub async fn detach<M: SyncMaster>(central: &M, tenant_id: TenantId) -> laravel::Result<()> {
+    let global_id = central.global_id();
+    let resource_type = M::RESOURCE_TYPE;
+    let pivot_global_id = global_id.clone();
+    on_central(async {
+        db::query!(
+            "DELETE FROM tenant_resources WHERE tenant_id = {tenant_id} AND global_id = {pivot_global_id} AND resource_type = {resource_type}"
+        )
+        .statement()
+        .await
+    })
+    .await?;
+    if let Some(tenant) = tenant(tenant_id).await? {
+        let copy_global_id = global_id.clone();
+        run_current(tenant, async || {
+            M::Tenant::unscoped()
+                .filter(M::Tenant::GLOBAL_ID.eq(copy_global_id))
+                .delete()
+                .await
+        })
+        .await??;
+    }
+    CentralResourceDetachedFromTenant {
+        global_id,
+        resource_type,
+        tenant_id,
+    }
+    .dispatch()
+    .await
+}
+
+/// Propagate a saved central resource to every attached tenant (`UpdateOrCreateSyncedResource`
+/// for a `SyncMaster`). Call it after saving, for example from an `Updated<M>` listener.
+///
+/// # Errors
+/// Returns database and listener errors.
+pub async fn central_saved<M: SyncMaster>(central: &M) -> laravel::Result<()> {
+    let global_id = central.global_id();
+    for tenant_id in tenants_of::<M>(&global_id).await? {
+        if let Some(tenant) = tenant(tenant_id).await? {
+            push_to_tenant(central, tenant).await?;
+            SyncedResourceSavedInForeignDatabase {
+                global_id: global_id.clone(),
+                resource_type: M::RESOURCE_TYPE,
+                tenant_id,
+            }
+            .dispatch()
+            .await?;
+        }
+    }
+    SyncedResourceSaved {
+        global_id,
+        resource_type: M::RESOURCE_TYPE,
+        origin: None,
+    }
+    .dispatch()
+    .await
+}
+
+/// Propagate a saved tenant copy to the central resource and the other attached tenants. Call
+/// it in the tenant's context after saving the copy.
+///
+/// # Errors
+/// Returns [`Error::NotInitialized`](crate::Error::NotInitialized) in the central context, and
+/// database and listener errors.
+pub async fn tenant_saved<S: Syncable>(copy: &S) -> laravel::Result<()> {
+    let origin = crate::tenant_id().ok_or(crate::Error::NotInitialized)?;
+    let global_id = copy.global_id();
+    let central_global_id = global_id.clone();
+    let mut central = crate::central(async || {
+        S::Central::unscoped()
+            .filter(<S::Central as SyncMaster>::GLOBAL_ID.eq(central_global_id))
+            .first()
+            .await
+    })
+    .await??
+    .ok_or_else(|| laravel::abort(404))?;
+    crate::central(async || without_events(copy.apply_to_central(&mut central)).await).await??;
+    for tenant_id in tenants_of::<S::Central>(&global_id).await? {
+        if tenant_id == origin {
+            continue;
+        }
+        if let Some(tenant) = tenant(tenant_id).await? {
+            push_to_tenant(&central, tenant).await?;
+            SyncedResourceSavedInForeignDatabase {
+                global_id: global_id.clone(),
+                resource_type: <S::Central as SyncMaster>::RESOURCE_TYPE,
+                tenant_id,
+            }
+            .dispatch()
+            .await?;
+        }
+    }
+    SyncedResourceSaved {
+        global_id,
+        resource_type: <S::Central as SyncMaster>::RESOURCE_TYPE,
+        origin: Some(origin),
+    }
+    .dispatch()
+    .await
+}
+
+/// Delete every tenant copy of a deleted central resource and its pivot rows
+/// (`DeleteResourcesInTenants`). Call it after deleting the central resource.
+///
+/// # Errors
+/// Returns database and listener errors.
+pub async fn central_deleted<M: SyncMaster>(global_id: &str) -> laravel::Result<()> {
+    let resource_type = M::RESOURCE_TYPE;
+    for tenant_id in tenants_of::<M>(global_id).await? {
+        if let Some(tenant) = tenant(tenant_id).await? {
+            let copy_global_id = global_id.to_owned();
+            run_current(tenant, async || {
+                without_events(
+                    M::Tenant::unscoped()
+                        .filter(M::Tenant::GLOBAL_ID.eq(copy_global_id))
+                        .delete(),
+                )
+                .await
+            })
+            .await??;
+        }
+    }
+    let pivot_global_id = global_id.to_owned();
+    on_central(async {
+        db::query!(
+            "DELETE FROM tenant_resources WHERE global_id = {pivot_global_id} AND resource_type = {resource_type}"
+        )
+        .statement()
+        .await
+    })
+    .await?;
+    SyncMasterDeleted {
+        global_id: global_id.to_owned(),
+        resource_type,
+    }
+    .dispatch()
+    .await
+}

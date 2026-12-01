@@ -25,6 +25,7 @@ pub async fn migrate_tenants(tx: &mut AnyTransaction<'_>) -> laravel::Result<()>
         .create("tenants", |table| {
             table.uuid("id").primary();
             table.json("data");
+            table.timestamp("pending_since").nullable().index();
             table.timestamps();
         })
         .await

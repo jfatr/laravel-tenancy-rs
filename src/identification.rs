@@ -1,96 +1,158 @@
-//! Middleware that identifies the request's tenant, as stancl/tenancy's `InitializeTenancyBy*`.
+//! Tenant identification: resolvers, their cache, and the `InitializeTenancyBy*` middleware.
 
-use crate::{Domain, Error, TenancyConfig, Tenant, TenantId, TenantModel, end, initialize};
-use laravel::http::{Middleware, Next, Request, Response};
-use std::{fmt, marker::PhantomData};
+use crate::{
+    CurrentTenant, Domain, Error, TenancyConfig, TenantId, TenantModel, TenantModelHandle,
+    database, end, initialize_current,
+};
+use laravel::{
+    http::{Middleware, Next, Request, Response},
+    time::ToSpan,
+};
+use std::{fmt, marker::PhantomData, sync::Arc};
 
 /// How [`InitializeTenancy`] finds the tenant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Identification {
-    /// The whole host is a row of `domains` (`acme.com`). Central domains are refused.
+    /// The whole host is a row of `domains` (`acme.com`). Central domains are refused
+    /// (`InitializeTenancyByDomain`).
     Domain,
-    /// The host is `{subdomain}.{central domain}` and `{subdomain}` is a row of `domains`.
+    /// The host is `{subdomain}.{central domain}` and `{subdomain}` is a row of `domains`
+    /// (`InitializeTenancyBySubdomain`).
     Subdomain,
-    /// [`Subdomain`](Self::Subdomain) for hosts under a central domain, otherwise
-    /// [`Domain`](Self::Domain).
+    /// [`Subdomain`](Self::Subdomain) under a central domain, otherwise [`Domain`](Self::Domain)
+    /// (`InitializeTenancyByDomainOrSubdomain`).
     DomainOrSubdomain,
-    /// The route parameter [`TenancyConfig::path_parameter`] (`/{tenant}/...`) holds the
-    /// tenant's key.
+    /// The route parameter [`TenancyConfig::path_parameter`] holds the tenant's key or
+    /// [`TenancyConfig::tenant_column`] (`InitializeTenancyByPath`).
     Path,
-    /// The `X-Tenant` header holds the tenant's key.
-    RequestHeader,
+    /// A header, query parameter or cookie holds the tenant's key or column, as configured in
+    /// [`TenancyConfig::request_data`] (`InitializeTenancyByRequestData`). `OPTIONS` requests pass
+    /// through.
+    RequestData,
+    /// The host of the `Origin` header, matched as [`DomainOrSubdomain`](Self::DomainOrSubdomain)
+    /// (`InitializeTenancyByOriginHeader`).
+    OriginHeader,
 }
 
-/// Route middleware that identifies the tenant, makes it current for the rest of the request,
-/// and ends tenancy when the handler returns. Unidentified requests fail with
-/// [`Error::TenantCouldNotBeIdentified`] (`404`).
+/// What the middleware does when no tenant is identified (`$onFail`).
+#[derive(Clone, Default)]
+pub enum OnFail {
+    /// Fail the request with the identification error (`404`).
+    #[default]
+    Error,
+    /// Continue the request in the central context.
+    Continue,
+    /// Build the response from the error.
+    Respond(Arc<dyn Fn(&Error, &Request) -> laravel::Result<Response> + Send + Sync>),
+}
+
+impl fmt::Debug for OnFail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Error => f.write_str("Error"),
+            Self::Continue => f.write_str("Continue"),
+            Self::Respond(_) => f.write_str("Respond(..)"),
+        }
+    }
+}
+
+/// Route middleware that identifies the tenant, makes it current (with its bootstrappers and
+/// database connection) for the rest of the request, and ends tenancy afterwards.
 ///
 /// ```ignore
-/// route.domain("{tenant}.support.test")
-///     .middleware(InitializeTenancy::by_subdomain())
-///     .group(|route| { route.get("/issues", issues::index); });
-///
-/// route.middleware(InitializeTenancy::by_path().model::<Customer>())
-///     .group(|route| { route.get("/{tenant}/issues", issues::index); });
+/// route.middleware(InitializeTenancy::by_subdomain()).group(|route| { .. });
+/// route.middleware(InitializeTenancy::by_path().model::<Customer>()).group(|route| {
+///     route.get("/{tenant}/issues", issues::index);
+/// });
 /// ```
 ///
-/// The middleware reads route parameters, so attach it to routes or groups, not as global
-/// middleware.
-pub struct InitializeTenancy<T = Tenant> {
+/// Path identification reads route parameters, so attach it to routes or groups. Domain
+/// identification may also be global middleware, prepended so it runs before `StartSession` when
+/// sessions live in tenant databases.
+pub struct InitializeTenancy<T = crate::Tenant> {
     mode: Identification,
+    on_fail: OnFail,
+    universal: bool,
     tenant: PhantomData<fn() -> T>,
 }
 
-impl InitializeTenancy<Tenant> {
+impl InitializeTenancy<crate::Tenant> {
     /// Identify by full domain.
     #[must_use]
-    pub const fn by_domain() -> Self {
+    pub fn by_domain() -> Self {
         Self::new(Identification::Domain)
     }
 
     /// Identify by subdomain of a central domain.
     #[must_use]
-    pub const fn by_subdomain() -> Self {
+    pub fn by_subdomain() -> Self {
         Self::new(Identification::Subdomain)
     }
 
     /// Identify by subdomain under a central domain, otherwise by full domain.
     #[must_use]
-    pub const fn by_domain_or_subdomain() -> Self {
+    pub fn by_domain_or_subdomain() -> Self {
         Self::new(Identification::DomainOrSubdomain)
     }
 
     /// Identify by the tenant route parameter.
     #[must_use]
-    pub const fn by_path() -> Self {
+    pub fn by_path() -> Self {
         Self::new(Identification::Path)
     }
 
-    /// Identify by the `X-Tenant` header.
+    /// Identify by header, query parameter or cookie.
     #[must_use]
-    pub const fn by_request_header() -> Self {
-        Self::new(Identification::RequestHeader)
+    pub fn by_request_data() -> Self {
+        Self::new(Identification::RequestData)
+    }
+
+    /// Identify by the `Origin` header's host.
+    #[must_use]
+    pub fn by_origin_header() -> Self {
+        Self::new(Identification::OriginHeader)
     }
 
     /// Identify with `mode`.
     #[must_use]
-    pub const fn new(mode: Identification) -> Self {
+    pub fn new(mode: Identification) -> Self {
         Self {
             mode,
+            on_fail: OnFail::Error,
+            universal: false,
             tenant: PhantomData,
         }
     }
 }
 
 impl<T> InitializeTenancy<T> {
-    /// Use the application's tenant model instead of [`Tenant`].
+    /// Use the application's tenant model instead of [`Tenant`](crate::Tenant), for
+    /// [`tenant`](crate::tenant)`::<T>()` to work in handlers.
     #[must_use]
-    pub const fn model<U: TenantModel>(self) -> InitializeTenancy<U> {
+    pub fn model<U: TenantModel>(self) -> InitializeTenancy<U> {
         InitializeTenancy {
             mode: self.mode,
+            on_fail: self.on_fail,
+            universal: self.universal,
             tenant: PhantomData,
         }
+    }
+
+    /// Choose what happens when no tenant is identified.
+    #[must_use]
+    pub fn on_fail(mut self, on_fail: OnFail) -> Self {
+        self.on_fail = on_fail;
+        self
+    }
+
+    /// Serve the route centrally when the request carries no tenant at all — a central domain,
+    /// no path parameter, no request data (universal routes). A tenant that is named but not
+    /// found still fails.
+    #[must_use]
+    pub fn universal(mut self) -> Self {
+        self.universal = true;
+        self
     }
 
     /// The identification mode.
@@ -104,6 +166,8 @@ impl<T> Clone for InitializeTenancy<T> {
     fn clone(&self) -> Self {
         Self {
             mode: self.mode,
+            on_fail: self.on_fail.clone(),
+            universal: self.universal,
             tenant: PhantomData,
         }
     }
@@ -113,71 +177,87 @@ impl<T> fmt::Debug for InitializeTenancy<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InitializeTenancy")
             .field("mode", &self.mode)
-            .field("model", &std::any::type_name::<T>())
+            .field("on_fail", &self.on_fail)
+            .field("universal", &self.universal)
             .finish()
     }
 }
 
-impl<T: TenantModel> InitializeTenancy<T> {
-    /// Find the request's tenant without making it current.
-    ///
-    /// # Errors
-    /// Returns [`Error::TenantCouldNotBeIdentified`] or [`Error::CentralDomain`] when no tenant
-    /// matches, and database errors unchanged.
-    pub async fn identify(&self, request: &Request) -> laravel::Result<T> {
-        let config = TenancyConfig::current();
-        let host = request.host().to_ascii_lowercase();
-        let central = config.resolved_central_domains();
-        let found = match self.mode {
-            Identification::Domain => by_domain(&host, &central).await?,
-            Identification::Subdomain => match subdomain_of(&host, &central) {
-                Some(subdomain) => by_domain_row(subdomain).await?,
-                None => None,
-            },
-            Identification::DomainOrSubdomain => match subdomain_of(&host, &central) {
-                Some(subdomain) => by_domain_row(subdomain).await?,
-                None => by_domain(&host, &central).await?,
-            },
-            Identification::Path => match request.route(&config.path_parameter) {
-                Some(key) => by_key(key),
-                None => None,
-            },
-            Identification::RequestHeader => match request.header("x-tenant") {
-                Some(key) => by_key(key),
-                None => None,
-            },
-        };
-        let id = found.ok_or_else(|| Error::TenantCouldNotBeIdentified(self.subject(request)))?;
-        Ok(T::find_tenant(id)
-            .await?
-            .ok_or_else(|| Error::TenantCouldNotBeIdentified(self.subject(request)))?)
-    }
+/// What a request names as its tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    /// A host or subdomain of the `domains` table.
+    Domain(String),
+    /// A tenant key, or a value of [`TenancyConfig::tenant_column`].
+    Key(String),
+}
 
-    fn subject(&self, request: &Request) -> String {
-        match self.mode {
-            Identification::Path => format!("path `{}`", request.path()),
-            Identification::RequestHeader => "the `X-Tenant` header".into(),
-            _ => format!("domain `{}`", request.host()),
+/// The request's tenant payload for `mode`, or `None` when the request names no tenant.
+///
+/// # Errors
+/// Returns [`Error::CentralDomain`] when domain identification sees a central domain.
+pub fn payload(mode: Identification, request: &Request) -> laravel::Result<Option<Payload>> {
+    let config = TenancyConfig::current();
+    let central = config.resolved_central_domains();
+    let host = request.host().to_ascii_lowercase();
+    let from_host = |host: &str| -> Option<Payload> {
+        if central.iter().any(|domain| domain == host) {
+            return None;
         }
+        Some(match subdomain_of(host, &central) {
+            Some(subdomain) => Payload::Domain(subdomain.to_owned()),
+            None => Payload::Domain(host.to_owned()),
+        })
+    };
+    Ok(match mode {
+        Identification::Domain => {
+            if central.iter().any(|domain| *domain == host) {
+                return Err(Error::CentralDomain(host).into());
+            }
+            Some(Payload::Domain(host))
+        }
+        Identification::Subdomain => {
+            subdomain_of(&host, &central).map(|subdomain| Payload::Domain(subdomain.to_owned()))
+        }
+        Identification::DomainOrSubdomain => from_host(&host),
+        Identification::OriginHeader => request
+            .header("origin")
+            .and_then(|origin| url::Url::parse(origin).ok())
+            .and_then(|origin| origin.host_str().map(str::to_ascii_lowercase))
+            .and_then(|origin| from_host(&origin)),
+        Identification::Path => request
+            .route(&config.path_parameter)
+            .map(|key| Payload::Key(key.to_owned())),
+        Identification::RequestData => request_data(request, &config).map(Payload::Key),
+    })
+}
+
+fn request_data(request: &Request, config: &TenancyConfig) -> Option<String> {
+    let data = &config.request_data;
+    let non_empty = |value: String| (!value.trim().is_empty()).then(|| value.trim().to_owned());
+    if let Some(value) = data
+        .header
+        .as_deref()
+        .and_then(|header| request.header(header))
+        .map(str::to_owned)
+        .and_then(non_empty)
+    {
+        return Some(value);
     }
-}
-
-async fn by_domain(host: &str, central: &[String]) -> laravel::Result<Option<TenantId>> {
-    if central.iter().any(|domain| domain == host) {
-        return Err(Error::CentralDomain(host.into()).into());
+    if let Some(name) = data.query_parameter.as_deref()
+        && let Some(value) = request.uri().query().and_then(|query| {
+            url::form_urlencoded::parse(query.as_bytes())
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into_owned())
+        })
+        && let Some(value) = non_empty(value)
+    {
+        return Some(value);
     }
-    by_domain_row(host).await
-}
-
-async fn by_domain_row(domain: &str) -> laravel::Result<Option<TenantId>> {
-    Ok(Domain::find_by_domain(domain)
-        .await?
-        .map(|domain| domain.tenant_id))
-}
-
-/// A malformed key identifies no tenant, rather than failing with a parse error.
-fn by_key(key: &str) -> Option<TenantId> {
-    key.trim().parse().ok()
+    data.cookie
+        .as_deref()
+        .and_then(|cookie| request.cookie(cookie))
+        .and_then(non_empty)
 }
 
 /// The single label in front of a central domain, as `acme` in `acme.support.test`.
@@ -188,13 +268,217 @@ fn subdomain_of<'a>(host: &'a str, central: &[String]) -> Option<&'a str> {
     })
 }
 
+fn cache_key(payload: &Payload) -> String {
+    match payload {
+        Payload::Domain(domain) => format!("_tenancy_resolver:domain:{domain}"),
+        Payload::Key(key) => format!("_tenancy_resolver:key:{key}"),
+    }
+}
+
+/// Resolve a payload to a tenant of the configured model, through the resolver cache when it
+/// is enabled (`CachedTenantResolver`).
+///
+/// # Errors
+/// Returns [`Error::TenantCouldNotBeIdentified`] and database or cache errors.
+pub async fn resolve(payload: &Payload) -> laravel::Result<CurrentTenant> {
+    resolve_with(payload, TenancyConfig::current().model).await
+}
+
+/// [`resolve`] with another tenant model.
+///
+/// # Errors
+/// See [`resolve`].
+pub async fn resolve_with(
+    payload: &Payload,
+    model: TenantModelHandle,
+) -> laravel::Result<CurrentTenant> {
+    let config = TenancyConfig::current();
+    if let Some(ttl) = config.resolver_cache
+        && let Some(tenant) = laravel::cache::get::<CurrentTenant>(&cache_key(payload)).await?
+    {
+        let _ = ttl;
+        return Ok(tenant);
+    }
+    let found = match payload {
+        Payload::Domain(domain) => match &config.single_domain_column {
+            Some(column) => model.find_by(column, domain).await?,
+            None => match Domain::find_by_domain(domain).await? {
+                Some(domain) => model.find(domain.tenant_id).await?,
+                None => None,
+            },
+        },
+        Payload::Key(key) => match &config.tenant_column {
+            Some(column) => model.find_by(column, key).await?,
+            None => match key.trim().parse::<TenantId>() {
+                Ok(id) => model.find(id).await?,
+                Err(_) => None,
+            },
+        },
+    };
+    let tenant = found.ok_or_else(|| {
+        Error::TenantCouldNotBeIdentified(match payload {
+            Payload::Domain(domain) => format!("domain `{domain}`"),
+            Payload::Key(key) => format!("key `{key}`"),
+        })
+    })?;
+    if let Some(ttl) = config.resolver_cache {
+        let seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+        laravel::cache::put(&cache_key(payload), &tenant, seconds.seconds()).await?;
+    }
+    Ok(tenant)
+}
+
+/// Forget the cached identification of a domain.
+///
+/// # Errors
+/// Returns cache errors.
+pub async fn invalidate_domain(domain: &str) -> laravel::Result<()> {
+    if TenancyConfig::current().resolver_cache.is_some() {
+        laravel::cache::forget(&cache_key(&Payload::Domain(domain.to_ascii_lowercase()))).await?;
+    }
+    Ok(())
+}
+
+/// Forget every cached identification of a tenant: its domains, its key and its tenant column
+/// (`Tenancy::invalidateResolverCache`).
+///
+/// # Errors
+/// Returns cache and database errors.
+pub async fn invalidate_tenant(id: TenantId) -> laravel::Result<()> {
+    let config = TenancyConfig::current();
+    if config.resolver_cache.is_none() {
+        return Ok(());
+    }
+    laravel::cache::forget(&cache_key(&Payload::Key(id.to_string()))).await?;
+    for domain in Domain::of_tenant(id).await? {
+        laravel::cache::forget(&cache_key(&Payload::Domain(domain.domain))).await?;
+    }
+    if let Some(column) = &config.tenant_column
+        && let Some(tenant) = config.model.find(id).await?
+        && let Some(value) = tenant.get(column)
+    {
+        let value = value
+            .as_str()
+            .map_or_else(|| value.to_string(), str::to_owned);
+        laravel::cache::forget(&cache_key(&Payload::Key(value))).await?;
+    }
+    Ok(())
+}
+
+impl<T: TenantModel> InitializeTenancy<T> {
+    /// Find the request's tenant without making it current. `Ok(None)` when the request names
+    /// no tenant.
+    ///
+    /// # Errors
+    /// Returns identification, database and cache errors.
+    pub async fn identify(&self, request: &Request) -> laravel::Result<Option<CurrentTenant>> {
+        match payload(self.mode, request)? {
+            Some(payload) => Ok(Some(
+                resolve_with(&payload, TenantModelHandle::of::<T>()).await?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    async fn fail(
+        &self,
+        error: laravel::Error,
+        request: Request,
+        next: Next,
+    ) -> laravel::Result<Response> {
+        let Some(tenancy_error) = error.downcast_ref::<Error>().cloned() else {
+            return Err(error);
+        };
+        match &self.on_fail {
+            OnFail::Error => Err(error),
+            OnFail::Continue => Ok(next.run(request).await),
+            OnFail::Respond(respond) => respond(&tenancy_error, &request),
+        }
+    }
+}
+
 impl<T: TenantModel> Middleware for InitializeTenancy<T> {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let tenant = self.identify(&request).await?;
-        initialize(&tenant).await?;
-        let response = next.run(request).await;
+        if self.mode == Identification::RequestData
+            && request.method() == laravel::http::Method::OPTIONS
+        {
+            return Ok(next.run(request).await);
+        }
+        let payload = match payload(self.mode, &request) {
+            Ok(payload) => payload,
+            Err(_) if self.universal => None,
+            Err(error) => return self.fail(error, request, next).await,
+        };
+        let Some(payload) = payload else {
+            if self.universal {
+                return Ok(next.run(request).await);
+            }
+            let error = Error::TenantCouldNotBeIdentified(format!("`{}`", request.path()));
+            return self.fail(error.into(), request, next).await;
+        };
+        let tenant = match resolve_with(&payload, TenantModelHandle::of::<T>()).await {
+            Ok(tenant) => tenant,
+            Err(error) => return self.fail(error, request, next).await,
+        };
+        initialize_current(tenant).await?;
+        let response = database::scoped(next.run(request)).await;
         end().await?;
         Ok(response)
+    }
+}
+
+/// Refuses tenant routes on central domains and central routes on tenant domains
+/// (`PreventAccessFromUnwantedDomains`), with `404`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreventAccessFromUnwantedDomains {
+    /// Attach to tenant routes: refuse central domains.
+    TenantRoutes,
+    /// Attach to central routes: refuse every other domain.
+    CentralRoutes,
+}
+
+impl Middleware for PreventAccessFromUnwantedDomains {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let central = TenancyConfig::current().resolved_central_domains();
+        let host = request.host().to_ascii_lowercase();
+        let is_central = central.iter().any(|domain| *domain == host);
+        let unwanted = match self {
+            Self::TenantRoutes => is_central,
+            Self::CentralRoutes => !is_central,
+        };
+        if unwanted {
+            return Err(laravel::abort(404));
+        }
+        Ok(next.run(request).await)
+    }
+}
+
+/// Keeps a session to the tenant it started in (`ScopeSessions`): the first request stores the
+/// tenant's key in the session; later requests for another tenant fail with `403`. Attach it
+/// after the identification middleware, on routes with sessions (the `web` group).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScopeSessions;
+
+impl ScopeSessions {
+    /// The session key holding the tenant.
+    pub const KEY: &'static str = "_tenant_id";
+}
+
+impl Middleware for ScopeSessions {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let tenant = crate::tenant_id().ok_or(Error::NotInitialized)?;
+        let session = request
+            .extension::<laravel::session::Session>()
+            .cloned()
+            .ok_or(Error::Unsupported(
+                "ScopeSessions needs a session (the web group)",
+            ))?;
+        match session.get::<TenantId>(Self::KEY) {
+            None => session.put(Self::KEY, tenant),
+            Some(stored) if stored != tenant => return Err(laravel::abort(403)),
+            Some(_) => {}
+        }
+        Ok(next.run(request).await)
     }
 }
 
