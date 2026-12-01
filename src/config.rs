@@ -155,9 +155,7 @@ impl TenancyConfig {
     /// (also outside the application, such as while routes are registered).
     #[must_use]
     pub fn current_or_default() -> Self {
-        laravel::context::Context::current()
-            .map(|_| Self::current())
-            .unwrap_or_default()
+        laravel::context::Context::current().map_or_else(Self::default, |_| Self::current())
     }
 
     /// The configuration of the current application, or the defaults when no section is set.

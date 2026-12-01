@@ -6,6 +6,7 @@ use laravel::{
     config::database::{ConnectionConfig, Source},
     db::sqlx::AssertSqlSafe,
 };
+use std::fmt::Write as _;
 
 /// Creates, deletes and connects to tenant databases on one driver.
 ///
@@ -400,11 +401,11 @@ impl TenantDatabaseManager for MySqlDatabaseManager {
             let mut sql = format!("CREATE DATABASE `{}`", database.name);
             if let Some(charset) = &self.charset {
                 validate_parameter(charset, ALLOWED_PARAMETER_CHARACTERS)?;
-                sql.push_str(&format!(" CHARACTER SET `{charset}`"));
+                write!(sql, " CHARACTER SET `{charset}`").ok();
             }
             if let Some(collation) = &self.collation {
                 validate_parameter(collation, ALLOWED_PARAMETER_CHARACTERS)?;
-                sql.push_str(&format!(" COLLATE `{collation}`"));
+                write!(sql, " COLLATE `{collation}`").ok();
             }
             statement(database, sql).await
         })

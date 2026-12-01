@@ -35,6 +35,9 @@ pub enum Identification {
     OriginHeader,
 }
 
+/// Builds the response for an identification failure.
+pub type FailResponder = Arc<dyn Fn(&Error, &Request) -> laravel::Result<Response> + Send + Sync>;
+
 /// What the middleware does when no tenant is identified (`$onFail`).
 #[derive(Clone, Default)]
 pub enum OnFail {
@@ -44,7 +47,7 @@ pub enum OnFail {
     /// Continue the request in the central context.
     Continue,
     /// Build the response from the error.
-    Respond(Arc<dyn Fn(&Error, &Request) -> laravel::Result<Response> + Send + Sync>),
+    Respond(FailResponder),
 }
 
 impl fmt::Debug for OnFail {
@@ -211,7 +214,7 @@ pub fn payload(mode: Identification, request: &Request) -> laravel::Result<Optio
     };
     Ok(match mode {
         Identification::Domain => {
-            if central.iter().any(|domain| *domain == host) {
+            if central.contains(&host) {
                 return Err(Error::CentralDomain(host).into());
             }
             Some(Payload::Domain(host))
@@ -441,7 +444,7 @@ impl Middleware for PreventAccessFromUnwantedDomains {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let central = TenancyConfig::current().resolved_central_domains();
         let host = request.host().to_ascii_lowercase();
-        let is_central = central.iter().any(|domain| *domain == host);
+        let is_central = central.contains(&host);
         let unwanted = match self {
             Self::TenantRoutes => is_central,
             Self::CentralRoutes => !is_central,

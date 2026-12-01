@@ -150,7 +150,7 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
                 Box::pin(crate::database::seed_database(&tenant)).await?;
             }
             PipelineStep::DeleteDatabase => {
-                Box::pin(crate::database::delete_database(tenant)).await?
+                Box::pin(crate::database::delete_database(tenant)).await?;
             }
             PipelineStep::DeleteDomains => {
                 let domains = Domain::central_query()

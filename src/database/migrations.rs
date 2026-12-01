@@ -31,7 +31,7 @@ impl std::fmt::Debug for TenantMigration {
         f.debug_struct("TenantMigration")
             .field("name", &self.name)
             .field("reversible", &self.down.is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -175,9 +175,10 @@ impl TenantMigrations {
         Self::ensure_table(connection).await?;
         let mut ran = Self::ran(connection).await?;
         ran.reverse();
-        let selected: Vec<(String, i64)> = match steps {
-            Some(steps) => ran.into_iter().take(steps).collect(),
-            None => {
+        let selected: Vec<(String, i64)> = if let Some(steps) = steps {
+            ran.into_iter().take(steps).collect()
+        } else {
+            {
                 let mut batches_seen = Vec::new();
                 ran.into_iter()
                     .take_while(|(_, batch)| {

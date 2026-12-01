@@ -31,7 +31,6 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
     fn query() -> Builder<Self>;
 
     /// [`query`](Self::query) on the central connection.
-    #[must_use]
     fn central_query() -> Builder<Self> {
         <Self as TenantModel>::query()
             .connection(TenancyConfig::current().database.central_connection_name())
@@ -92,13 +91,11 @@ pub trait HasPending: TenantModel {
     const PENDING_SINCE: Column<Self, Option<Timestamp>>;
 
     /// Tenants that aren't pending (`withoutPending`).
-    #[must_use]
     fn without_pending() -> Builder<Self> {
         Self::central_query().filter(Self::PENDING_SINCE.is_null())
     }
 
     /// Pending tenants only (`onlyPending`).
-    #[must_use]
     fn only_pending() -> Builder<Self> {
         Self::central_query().filter(!Self::PENDING_SINCE.is_null())
     }
@@ -109,6 +106,9 @@ pub trait HasPending: TenantModel {
     }
 }
 
+/// A lookup that may find a tenant.
+type Found = BoxFuture<'static, laravel::Result<Option<CurrentTenant>>>;
+
 /// A type-erased handle to the application's tenant model, so jobs, commands, pipelines and
 /// bootstrappers work without naming it. Register it with [`TenancyConfig::model`].
 #[derive(Clone, Copy)]
@@ -117,19 +117,20 @@ pub struct TenantModelHandle {
     pub table: &'static str,
     /// The model's name.
     pub name: &'static str,
-    find: fn(TenantId) -> BoxFuture<'static, laravel::Result<Option<CurrentTenant>>>,
-    find_by: fn(String, String) -> BoxFuture<'static, laravel::Result<Option<CurrentTenant>>>,
+    find: fn(TenantId) -> Found,
+    find_by: fn(String, String) -> Found,
     all: fn(bool) -> BoxFuture<'static, laravel::Result<Vec<CurrentTenant>>>,
     write_internal:
         fn(TenantId, Map<String, Value>) -> BoxFuture<'static, laravel::Result<CurrentTenant>>,
-    pull_pending: Option<fn() -> BoxFuture<'static, laravel::Result<Option<CurrentTenant>>>>,
+    pull_pending: Option<fn() -> Found>,
 }
 
 impl std::fmt::Debug for TenantModelHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TenantModelHandle")
             .field("name", &self.name)
-            .finish()
+            .field("table", &self.table)
+            .finish_non_exhaustive()
     }
 }
 
@@ -366,7 +367,6 @@ async fn ensure_not_occupied(domain: &str, except: Option<i64>) -> laravel::Resu
 
 impl Domain {
     /// A query of domains on the central connection.
-    #[must_use]
     pub fn central_query() -> Builder<Self> {
         Self::query().connection(TenancyConfig::current().database.central_connection_name())
     }

@@ -37,7 +37,6 @@ pub fn tenant_url(domain: &str, path: &str) -> String {
 }
 
 /// Redirect to `path` on a tenant's domain (`CrossDomainRedirect`).
-#[must_use]
 pub fn redirect_to_domain(domain: &str, path: &str) -> Redirect {
     Redirect::to(tenant_url(domain, path))
 }

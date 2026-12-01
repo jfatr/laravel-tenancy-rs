@@ -1,6 +1,6 @@
 //! Multi-database tenancy on SQLite: a database file per tenant, created and migrated by the
 //! tenant pipeline, switched by the database bootstrapper, and managed by `tenants:*` commands.
-#![allow(missing_docs)]
+#![allow(missing_docs, clippy::unused_self)]
 
 use laravel::{
     Application,
@@ -486,11 +486,8 @@ async fn central_resources_sync_into_attached_tenants() -> laravel::Result<()> {
         let globex_users =
             laravel_tenancy::run(&globex, async || TenantUser::query().count().await).await??;
         assert_eq!(globex_users, 0);
-        assert!(
-            resource_syncing::tenants_of::<CentralUser>("u-1")
-                .await?
-                .is_empty()
-        );
+        let remaining = resource_syncing::tenants_of::<CentralUser>("u-1").await?;
+        assert_eq!(remaining.len(), 0);
         Ok(())
     })
     .await

@@ -207,6 +207,7 @@ pub async fn remove_storage_symlink(tenant: &CurrentTenant) -> laravel::Result<(
 ///
 /// # Errors
 /// Returns `404` for missing files and paths that leave the disk.
+#[expect(clippy::unused_async, reason = "route handlers are async")]
 pub async fn tenant_asset(request: Request) -> laravel::Result<FileResponse> {
     crate::tenant_id().ok_or(Error::NotInitialized)?;
     let path = request

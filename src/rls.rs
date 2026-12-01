@@ -11,7 +11,10 @@ use laravel::{
     console::{Console, clap, command},
     db::{AnyConnection, sqlx::AssertSqlSafe},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 /// RLS settings (`tenancy.rls`).
 #[derive(Debug, Clone)]
@@ -173,21 +176,18 @@ impl SchemaGraph {
     }
 
     fn followed(&self, table: &str, scope_by_default: bool) -> Vec<Constraint> {
-        self.tables
-            .get(table)
-            .map(|constraints| {
-                constraints
-                    .iter()
-                    .filter(|constraint| match constraint.comment.as_deref() {
-                        Some("no-rls") => false,
-                        _ if scope_by_default => true,
-                        Some(comment) => comment == "rls" || comment.starts_with("rls "),
-                        None => false,
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default()
+        self.tables.get(table).map_or_else(Vec::new, |constraints| {
+            constraints
+                .iter()
+                .filter(|constraint| match constraint.comment.as_deref() {
+                    Some("no-rls") => false,
+                    _ if scope_by_default => true,
+                    Some(comment) => comment == "rls" || comment.starts_with("rls "),
+                    None => false,
+                })
+                .cloned()
+                .collect()
+        })
     }
 
     fn shortest(
@@ -313,21 +313,20 @@ pub fn policy_for_path(table: &str, path: &[Constraint], tenants: &str, variable
             query.push_str("WHERE ");
         }
         if step.foreign_table == tenants {
-            query.push_str(&format!(
-                "{}::text = current_setting('{variable}')\n",
+            writeln!(
+                query,
+                "{}::text = current_setting('{variable}')",
                 step.local_column
-            ));
+            )
+            .ok();
             continue;
         }
-        query.push_str(&format!("{} IN (\n", step.local_column));
-        query.push_str(&format!(
-            "{indentation}    SELECT {}\n",
-            step.foreign_column
-        ));
-        query.push_str(&format!("{indentation}    FROM {}\n", step.foreign_table));
+        writeln!(query, "{} IN (", step.local_column).ok();
+        writeln!(query, "{indentation}    SELECT {}", step.foreign_column).ok();
+        writeln!(query, "{indentation}    FROM {}", step.foreign_table).ok();
     }
     for depth in (1..path.len()).rev() {
-        query.push_str(&format!("{})\n", " ".repeat(depth * 4)));
+        writeln!(query, "{})", " ".repeat(depth * 4)).ok();
     }
     query.push_str(");");
     query
