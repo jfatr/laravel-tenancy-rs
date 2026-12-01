@@ -98,7 +98,7 @@ impl SyncMaster for CentralUser {
 impl Syncable for TenantUser {
     type Central = CentralUser;
     const GLOBAL_ID: laravel::model::Column<Self, String> = Self::global_id;
-    fn unscoped() -> Builder<Self> {
+    fn tenant_query() -> Builder<Self> {
         Self::query()
     }
     async fn from_central(central: &CentralUser) -> laravel::Result<Self> {

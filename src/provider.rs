@@ -94,6 +94,15 @@ impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
             .await
         });
         events.listen(|event: Event<Updated<Domain>>| async move {
+            // A renamed domain, or one moved to another tenant, also invalidates its old values.
+            if event.changes.has(Domain::domain) {
+                let previous: &String = event.changes.old(Domain::domain);
+                crate::invalidate_domain(previous).await?;
+            }
+            if event.changes.has(Domain::tenant_id) {
+                let previous: &crate::TenantId = event.changes.old(Domain::tenant_id);
+                crate::invalidate_tenant(*previous).await?;
+            }
             lifecycle::domain_changed(
                 event.model.domain.clone(),
                 event.model.tenant_id,

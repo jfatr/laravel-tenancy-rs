@@ -228,7 +228,7 @@ fn routes(route: &mut laravel::routing::Router) {
         .group(|route| {
             route.get("/central-only", whoami);
         });
-    laravel_tenancy::routes::clone_routes_as_tenant(route, |route| {
+    laravel_tenancy::routes::clone_routes_as_tenant(route, "tenant", |route| {
         route.get("/cloned", whoami);
     });
 }
@@ -542,9 +542,9 @@ async fn cache_and_storage_are_scoped_per_tenant() -> laravel::Result<()> {
         .assert_see("hello acme");
     let file = directory
         .path()
-        .join("storage/app")
+        .join("storage")
         .join(format!("tenant{}", acme.id))
-        .join("notes.txt");
+        .join("app/notes.txt");
     assert_eq!(std::fs::read_to_string(file)?, "acme notes");
 
     app.scope(async || {

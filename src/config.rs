@@ -28,6 +28,8 @@ pub struct TenancyConfig {
     pub resolver_cache: Option<std::time::Duration>,
     /// Pipelines run when tenants are created and deleted.
     pub pipelines: crate::lifecycle::Pipelines,
+    /// Prefix of tenant storage directories, `tenant` (`filesystem.suffix_base`).
+    pub storage_suffix_base: String,
     /// Bootstrappers that run when a tenant becomes current, in order.
     pub bootstrappers: Bootstrappers,
     /// The tenant model (`tenancy.models.tenant`).
@@ -48,6 +50,7 @@ impl Default for TenancyConfig {
             request_data: RequestDataConfig::default(),
             resolver_cache: None,
             pipelines: crate::lifecycle::Pipelines::default(),
+            storage_suffix_base: "tenant".into(),
             bootstrappers: Bootstrappers::default(),
             model: TenantModelHandle::with_pending::<Tenant>(),
             database: DatabaseTenancyConfig::default(),
@@ -84,6 +87,9 @@ impl TenancyConfig {
                 .filter(|seconds| *seconds > 0)
                 .map(std::time::Duration::from_secs),
             pipelines: defaults.pipelines,
+            storage_suffix_base: env
+                .get("TENANCY_STORAGE_SUFFIX_BASE")
+                .unwrap_or(defaults.storage_suffix_base),
             bootstrappers: defaults.bootstrappers,
             model: defaults.model,
             database: DatabaseTenancyConfig {

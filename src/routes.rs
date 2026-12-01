@@ -6,15 +6,14 @@
 use crate::InitializeTenancy;
 use laravel::{http::Redirect, routing::Router};
 
-/// Register `routes` twice: as central routes, and as tenant routes under `/{tenant}` with path
-/// identification (`CloneRoutesAsTenant`). Handlers read the tenant with
-/// [`tenant_id`](crate::tenant_id); it is `None` on the central copies.
-pub fn clone_routes_as_tenant(route: &mut Router, routes: impl Fn(&mut Router)) {
+/// Register `routes` twice: as central routes, and as tenant routes under `/{parameter}` with
+/// path identification reading that same parameter (`CloneRoutesAsTenant`). Handlers read the
+/// tenant with [`tenant_id`](crate::tenant_id); it is `None` on the central copies.
+pub fn clone_routes_as_tenant(route: &mut Router, parameter: &str, routes: impl Fn(&mut Router)) {
     route.group(&routes);
-    let parameter = crate::TenancyConfig::current_or_default().path_parameter;
     route
         .prefix(&format!("/{{{parameter}}}"))
-        .middleware(InitializeTenancy::by_path())
+        .middleware(InitializeTenancy::by_path().path_parameter(parameter))
         .group(&routes);
 }
 

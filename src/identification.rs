@@ -2,7 +2,7 @@
 
 use crate::{
     CurrentTenant, Domain, Error, TenancyConfig, TenantId, TenantModel, TenantModelHandle,
-    database, end, initialize_current,
+    cache::global, database, end, initialize_current,
 };
 use laravel::{
     http::{Middleware, Next, Request, Response},
@@ -77,6 +77,7 @@ pub struct InitializeTenancy<T = crate::Tenant> {
     mode: Identification,
     on_fail: OnFail,
     universal: bool,
+    path_parameter: Option<String>,
     tenant: PhantomData<fn() -> T>,
 }
 
@@ -124,6 +125,7 @@ impl InitializeTenancy<crate::Tenant> {
             mode,
             on_fail: OnFail::Error,
             universal: false,
+            path_parameter: None,
             tenant: PhantomData,
         }
     }
@@ -138,8 +140,17 @@ impl<T> InitializeTenancy<T> {
             mode: self.mode,
             on_fail: self.on_fail,
             universal: self.universal,
+            path_parameter: self.path_parameter,
             tenant: PhantomData,
         }
+    }
+
+    /// Read the tenant from this route parameter instead of
+    /// [`TenancyConfig::path_parameter`] (path identification).
+    #[must_use]
+    pub fn path_parameter(mut self, name: impl Into<String>) -> Self {
+        self.path_parameter = Some(name.into());
+        self
     }
 
     /// Choose what happens when no tenant is identified.
@@ -171,6 +182,7 @@ impl<T> Clone for InitializeTenancy<T> {
             mode: self.mode,
             on_fail: self.on_fail.clone(),
             universal: self.universal,
+            path_parameter: self.path_parameter.clone(),
             tenant: PhantomData,
         }
     }
@@ -182,6 +194,7 @@ impl<T> fmt::Debug for InitializeTenancy<T> {
             .field("mode", &self.mode)
             .field("on_fail", &self.on_fail)
             .field("universal", &self.universal)
+            .field("path_parameter", &self.path_parameter)
             .finish()
     }
 }
@@ -200,6 +213,14 @@ pub enum Payload {
 /// # Errors
 /// Returns [`Error::CentralDomain`] when domain identification sees a central domain.
 pub fn payload(mode: Identification, request: &Request) -> laravel::Result<Option<Payload>> {
+    payload_with(mode, request, None)
+}
+
+fn payload_with(
+    mode: Identification,
+    request: &Request,
+    path_parameter: Option<&str>,
+) -> laravel::Result<Option<Payload>> {
     let config = TenancyConfig::current();
     let central = config.resolved_central_domains();
     let host = request.host().to_ascii_lowercase();
@@ -229,7 +250,7 @@ pub fn payload(mode: Identification, request: &Request) -> laravel::Result<Optio
             .and_then(|origin| origin.host_str().map(str::to_ascii_lowercase))
             .and_then(|origin| from_host(&origin)),
         Identification::Path => request
-            .route(&config.path_parameter)
+            .route(path_parameter.unwrap_or(&config.path_parameter))
             .map(|key| Payload::Key(key.to_owned())),
         Identification::RequestData => request_data(request, &config).map(Payload::Key),
     })
@@ -296,12 +317,83 @@ pub async fn resolve_with(
     model: TenantModelHandle,
 ) -> laravel::Result<CurrentTenant> {
     let config = TenancyConfig::current();
-    if let Some(ttl) = config.resolver_cache
-        && let Some(tenant) = laravel::cache::get::<CurrentTenant>(&cache_key(payload)).await?
+    let Some(ttl) = config.resolver_cache else {
+        return lookup(payload, model, &config).await;
+    };
+    if let Some(entry) = global(laravel::cache::get::<CachedTenant>(&cache_key(payload))).await?
+        && Some(&entry.generation) == generation(entry.tenant.id).await?.as_ref()
     {
-        let _ = ttl;
-        return Ok(tenant);
+        return Ok(entry.tenant);
     }
+    // Look up, make sure the tenant has a generation token, look up again and read the token
+    // again: the entry is cached only when no invalidation ran in between, so it can't hold data
+    // older than the token it is stored with. A missing token never validates an entry.
+    let first = lookup(payload, model, &config).await?;
+    let before = ensure_generation(first.id, ttl).await?;
+    let tenant = lookup(payload, model, &config).await?;
+    let after = generation(tenant.id).await?;
+    if let Some(token) = before
+        && first.id == tenant.id
+        && after.as_ref() == Some(&token)
+    {
+        let entry = CachedTenant {
+            tenant: tenant.clone(),
+            generation: token,
+        };
+        global(laravel::cache::put(
+            &cache_key(payload),
+            &entry,
+            seconds(ttl).seconds(),
+        ))
+        .await?;
+    }
+    Ok(tenant)
+}
+
+fn seconds(ttl: std::time::Duration) -> i64 {
+    i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)
+}
+
+/// A cached identification and the tenant's generation token when it was cached.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedTenant {
+    tenant: CurrentTenant,
+    generation: String,
+}
+
+fn generation_key(tenant: TenantId) -> String {
+    format!("_tenancy_resolver:gen:{tenant}")
+}
+
+/// The tenant's current generation token, if it has one.
+async fn generation(tenant: TenantId) -> laravel::Result<Option<String>> {
+    global(laravel::cache::get::<String>(&generation_key(tenant))).await
+}
+
+/// The tenant's generation token, creating one (only when absent) with twice the resolver TTL.
+async fn ensure_generation(
+    tenant: TenantId,
+    ttl: std::time::Duration,
+) -> laravel::Result<Option<String>> {
+    if let Some(token) = generation(tenant).await? {
+        return Ok(Some(token));
+    }
+    let token = laravel::str::uuid7().to_string();
+    let doubled = seconds(ttl).saturating_mul(2);
+    global(laravel::cache::add(
+        &generation_key(tenant),
+        token,
+        doubled.seconds(),
+    ))
+    .await?;
+    generation(tenant).await
+}
+
+async fn lookup(
+    payload: &Payload,
+    model: TenantModelHandle,
+    config: &TenancyConfig,
+) -> laravel::Result<CurrentTenant> {
     let found = match payload {
         Payload::Domain(domain) => match &config.single_domain_column {
             Some(column) => model.find_by(column, domain).await?,
@@ -318,17 +410,12 @@ pub async fn resolve_with(
             },
         },
     };
-    let tenant = found.ok_or_else(|| {
+    Ok(found.ok_or_else(|| {
         Error::TenantCouldNotBeIdentified(match payload {
             Payload::Domain(domain) => format!("domain `{domain}`"),
             Payload::Key(key) => format!("key `{key}`"),
         })
-    })?;
-    if let Some(ttl) = config.resolver_cache {
-        let seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
-        laravel::cache::put(&cache_key(payload), &tenant, seconds.seconds()).await?;
-    }
-    Ok(tenant)
+    })?)
 }
 
 /// Forget the cached identification of a domain.
@@ -337,35 +424,32 @@ pub async fn resolve_with(
 /// Returns cache errors.
 pub async fn invalidate_domain(domain: &str) -> laravel::Result<()> {
     if TenancyConfig::current().resolver_cache.is_some() {
-        laravel::cache::forget(&cache_key(&Payload::Domain(domain.to_ascii_lowercase()))).await?;
+        global(laravel::cache::forget(&cache_key(&Payload::Domain(
+            domain.to_ascii_lowercase(),
+        ))))
+        .await?;
     }
     Ok(())
 }
 
-/// Forget every cached identification of a tenant: its domains, its key and its tenant column
-/// (`Tenancy::invalidateResolverCache`).
+/// Invalidate every cached identification of a tenant — by domain, key or tenant column, the
+/// renamed and deleted ones included — by giving the tenant a new generation token
+/// (`Tenancy::invalidateResolverCache`). Tokens are UUIDs, so they never repeat, and live twice
+/// the resolver TTL, so an entry always expires before the token it was checked against.
 ///
 /// # Errors
-/// Returns cache and database errors.
+/// Returns cache errors.
 pub async fn invalidate_tenant(id: TenantId) -> laravel::Result<()> {
-    let config = TenancyConfig::current();
-    if config.resolver_cache.is_none() {
+    let Some(ttl) = TenancyConfig::current().resolver_cache else {
         return Ok(());
-    }
-    laravel::cache::forget(&cache_key(&Payload::Key(id.to_string()))).await?;
-    for domain in Domain::of_tenant(id).await? {
-        laravel::cache::forget(&cache_key(&Payload::Domain(domain.domain))).await?;
-    }
-    if let Some(column) = &config.tenant_column
-        && let Some(tenant) = config.model.find(id).await?
-        && let Some(value) = tenant.get(column)
-    {
-        let value = value
-            .as_str()
-            .map_or_else(|| value.to_string(), str::to_owned);
-        laravel::cache::forget(&cache_key(&Payload::Key(value))).await?;
-    }
-    Ok(())
+    };
+    let doubled = seconds(ttl).saturating_mul(2);
+    global(laravel::cache::put(
+        &generation_key(id),
+        laravel::str::uuid7().to_string(),
+        doubled.seconds(),
+    ))
+    .await
 }
 
 impl<T: TenantModel> InitializeTenancy<T> {
@@ -375,7 +459,7 @@ impl<T: TenantModel> InitializeTenancy<T> {
     /// # Errors
     /// Returns identification, database and cache errors.
     pub async fn identify(&self, request: &Request) -> laravel::Result<Option<CurrentTenant>> {
-        match payload(self.mode, request)? {
+        match payload_with(self.mode, request, self.path_parameter.as_deref())? {
             Some(payload) => Ok(Some(
                 resolve_with(&payload, TenantModelHandle::of::<T>()).await?,
             )),
@@ -407,7 +491,7 @@ impl<T: TenantModel> Middleware for InitializeTenancy<T> {
         {
             return Ok(next.run(request).await);
         }
-        let payload = match payload(self.mode, &request) {
+        let payload = match payload_with(self.mode, &request, self.path_parameter.as_deref()) {
             Ok(payload) => payload,
             Err(_) if self.universal => None,
             Err(error) => return self.fail(error, request, next).await,

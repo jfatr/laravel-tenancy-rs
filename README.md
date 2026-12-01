@@ -154,7 +154,7 @@ InitializeTenancy::by_origin_header()
   tenants and domains invalidate them (`invalidate_tenant`, `invalidate_domain`).
 - `PreventAccessFromUnwantedDomains::{TenantRoutes, CentralRoutes}`,
   `maintenance::CheckTenantForMaintenanceMode` and `ScopeSessions` are route middleware.
-- `routes::clone_routes_as_tenant(route, |r| …)` registers routes centrally and under
+- `routes::clone_routes_as_tenant(route, "tenant", |r| …)` registers routes centrally and under
   `/{tenant}`; `routes::tenant_url` / `redirect_to_domain` replace `CrossDomainRedirect`.
 
 ## Single-database scoping
@@ -173,7 +173,9 @@ laravel-rust has no global scopes, so the scope is an explicit entry point:
 `Model::query()`, `find` and relations stay unscoped. For enforcement in the database itself,
 use PostgreSQL RLS: configure `TenancyConfig::rls` (`RlsManager::Table` derives policies from
 foreign keys and `rls`/`no-rls` column comments, `RlsManager::Models` from a list), run
-`tenants:rls`, and add `PostgresRlsBootstrapper`.
+`tenants:rls` (it works on `RlsConfig::schema`, `public` by default, and grants the RLS role
+access only to tables with a policy and to `RlsConfig::shared_tables`), and add
+`PostgresRlsBootstrapper`.
 
 ## Multi-database tenancy
 
@@ -204,6 +206,13 @@ config.set(
   work on the tenant connection; after a bare `initialize`, wrap work in `database::scoped(..)`.
 - Pipelines run synchronously or queued (`Pipelines::queued()`); custom steps with
   `Pipelines::step(name, |tenant| …)`.
+- Tenant connections are re-registered when their configuration changes (template, database,
+  credentials). In-memory SQLite tenant databases are the exception: while their source stays
+  the same they keep their connection, and so their previous pool settings, because replacing it
+  would destroy the database. This works for the forms v4 supports and a few more: `:memory:` (also percent-encoded), `?mode=memory` (the built-in
+  `file:_tenancy_inmemory_<id>?mode=memory&cache=shared`) and options sqlx flags as in-memory.
+  A custom manager returning other in-memory forms (`file::memory:`, `vfs=memdb`) loses the
+  database when the template changes, as v4 does without `persistInMemoryConnectionUsing`.
 - Tenant migrations have their own runner (laravel-rust has no programmatic migrator or
   rollback): `tenant_migrations` table, one transaction per migration, reversible steps.
 

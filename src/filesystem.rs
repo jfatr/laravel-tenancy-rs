@@ -3,16 +3,19 @@
 //!
 //! laravel-rust builds its disks once, so `storage::disk("local")` can't be re-rooted per
 //! tenant. Use [`disk`] instead: with the bootstrapper active it returns the disk rooted in the
-//! tenant's directory (`{root}/{suffix_base}{tenant}`), otherwise the configured disk.
+//! tenant's directory, otherwise the configured disk. The tenant's directory is
+//! `{base_path}/storage/{suffix_base}{key}` ([`tenant_storage_path`]); a local disk rooted inside
+//! `{base_path}/storage` keeps its relative place in it (`storage/app` becomes
+//! `storage/tenant{key}/app`, as v4's `root_override`), so the scoped disks, tenant storage
+//! creation and deletion, and the public symlink all use one directory.
 
 use crate::{BoxFuture, CurrentTenant, Error, TenancyBootstrapper, events::tenant_event};
 use laravel::{
     config::filesystems::{DiskConfig, LocalDisk},
-    context,
     http::Request,
     storage::{Disk, FileResponse},
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const SUFFIX: &str = "tenancy.storage_suffix";
 const DISKS: &str = "tenancy.storage_disks";
@@ -37,17 +40,15 @@ tenant_event!(
 /// Roots local disks in a directory per tenant.
 #[derive(Debug, Clone)]
 pub struct FilesystemTenancyBootstrapper {
-    /// Disks to scope; others keep their root.
+    /// Disks to scope; others keep their root. The directory name's prefix is
+    /// [`TenancyConfig::storage_suffix_base`](crate::TenancyConfig::storage_suffix_base).
     pub disks: Vec<String>,
-    /// Prefix of the tenant directory name (`suffix_base`).
-    pub suffix_base: String,
 }
 
 impl Default for FilesystemTenancyBootstrapper {
     fn default() -> Self {
         Self {
             disks: vec!["local".into(), "public".into()],
-            suffix_base: "tenant".into(),
         }
     }
 }
@@ -64,16 +65,16 @@ impl TenancyBootstrapper for FilesystemTenancyBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            context::add_hidden(SUFFIX, format!("{}{}", self.suffix_base, tenant.id));
-            context::add_hidden(DISKS, &self.disks);
+            crate::state::set(SUFFIX, tenant_directory_name(tenant));
+            crate::state::set(DISKS, &self.disks);
             Ok(())
         })
     }
 
     fn revert(&self) -> BoxFuture<'_, laravel::Result<()>> {
         Box::pin(async {
-            context::forget_hidden(SUFFIX);
-            context::forget_hidden(DISKS);
+            crate::state::forget(SUFFIX);
+            crate::state::forget(DISKS);
             Ok(())
         })
     }
@@ -85,7 +86,7 @@ impl TenancyBootstrapper for FilesystemTenancyBootstrapper {
 /// Panics outside the application.
 #[must_use]
 pub fn suffix() -> Option<String> {
-    context::get_hidden(SUFFIX)
+    crate::state::get(SUFFIX)
 }
 
 /// A disk scoped to the current tenant: a local disk listed in the bootstrapper's `disks`,
@@ -98,12 +99,12 @@ pub fn suffix() -> Option<String> {
 /// # Panics
 /// Panics outside the application.
 pub fn disk(name: &str) -> laravel::Result<Disk> {
-    let scoped_disks: Vec<String> = context::get_hidden(DISKS).unwrap_or_default();
+    let scoped_disks: Vec<String> = crate::state::get(DISKS).unwrap_or_default();
     match suffix() {
         Some(suffix) if scoped_disks.iter().any(|disk| disk == name) => {
             match laravel::config().filesystems.disks.get(name) {
                 Some(DiskConfig::Local(local)) => {
-                    let mut scoped = LocalDisk::new(local.root.join(&suffix));
+                    let mut scoped = LocalDisk::new(scoped_root(&local.root, &suffix));
                     scoped.public = local.public;
                     laravel::storage::build(DiskConfig::Local(scoped))
                 }
@@ -114,14 +115,37 @@ pub fn disk(name: &str) -> laravel::Result<Disk> {
     }
 }
 
-/// The tenant's storage directory, `{base_path}/storage/tenant{key}` (`suffix_storage_path`).
+fn tenant_directory_name(tenant: &CurrentTenant) -> String {
+    format!(
+        "{}{}",
+        crate::TenancyConfig::current().storage_suffix_base,
+        tenant.id
+    )
+}
+
+fn storage_root() -> PathBuf {
+    laravel::config().app.base_path.join("storage")
+}
+
+/// A disk root moved into the tenant directory named `suffix`.
+fn scoped_root(root: &Path, suffix: &str) -> PathBuf {
+    let base = &laravel::config().app.base_path;
+    let root = if root.is_absolute() {
+        root.to_path_buf()
+    } else {
+        base.join(root)
+    };
+    match root.strip_prefix(storage_root()) {
+        Ok(relative) => storage_root().join(suffix).join(relative),
+        Err(_) => root.join(suffix),
+    }
+}
+
+/// The tenant's storage directory, `{base_path}/storage/{suffix_base}{key}`
+/// (`suffix_storage_path`).
 #[must_use]
 pub fn tenant_storage_path(tenant: &CurrentTenant) -> PathBuf {
-    laravel::config()
-        .app
-        .base_path
-        .join("storage")
-        .join(format!("tenant{}", tenant.id))
+    storage_root().join(tenant_directory_name(tenant))
 }
 
 /// Create the tenant's storage directory (`CreateTenantStorage`).

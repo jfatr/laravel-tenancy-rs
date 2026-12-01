@@ -14,13 +14,14 @@ mod managers;
 mod migrations;
 
 pub use config::{
-    CredentialGenerator, DatabaseTenancyConfig, DriverKey, NameGenerator, TenantDatabase, driver_of,
+    CredentialGenerator, DatabaseTenancyConfig, DriverKey, NameGenerator, TenantDatabase,
+    connection_fingerprint, driver_of, register_connection,
 };
 pub use managers::{
     ALLOWED_PARAMETER_CHARACTERS, ALLOWED_PASSWORD_CHARACTERS, MySqlDatabaseManager,
     PermissionControlledMySqlDatabaseManager, PermissionControlledPostgresDatabaseManager,
     PostgresDatabaseManager, PostgresSchemaManager, SqliteDatabaseManager, TenantDatabaseManager,
-    validate_parameter,
+    derive_connection, validate_parameter,
 };
 pub use migrations::{
     MIGRATIONS_TABLE, MigrationStatus, MigrationStep, TenantMigration, TenantMigrations,
@@ -31,7 +32,7 @@ use crate::{
     BoxFuture, CurrentTenant, Error, TenancyBootstrapper, TenancyConfig, TenantModel,
     events::tenant_event, run_current,
 };
-use laravel::{config::app::Environment, context, db::AnyConnection};
+use laravel::{config::app::Environment, db::AnyConnection};
 use serde_json::{Map, Value};
 
 /// Hidden context key holding the tenant connection's name.
@@ -88,7 +89,7 @@ tenant_event!(
 /// Panics outside the application.
 #[must_use]
 pub fn tenant_connection_name() -> Option<String> {
-    context::get_hidden(CONNECTION)
+    crate::state::get(CONNECTION)
 }
 
 /// The current tenant's connection.
@@ -114,12 +115,12 @@ fn uses_database_tenancy() -> bool {
 
 /// Record the tenant connection, for bootstrappers that provide one.
 pub(crate) fn set_tenant_connection(name: &str) {
-    context::add_hidden(CONNECTION, name);
+    crate::state::set(CONNECTION, name);
 }
 
 /// Forget the tenant connection.
 pub(crate) fn forget_tenant_connection() {
-    context::forget_hidden(CONNECTION);
+    crate::state::forget(CONNECTION);
 }
 
 /// Run `future` with the current tenant's connection as the default connection, or the central

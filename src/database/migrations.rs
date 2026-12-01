@@ -6,7 +6,7 @@
 //! transaction, and supports rolling back migrations that declare a `down` step.
 
 use crate::{BoxFuture, Error};
-use laravel::db::{self, AnyConnection, AnyTransaction};
+use laravel::db::{self, AnyConnection, AnyTransaction, sqlx::AssertSqlSafe};
 
 /// One step of a migration, usually `|tx| Box::pin(module::migrate(tx))`.
 pub type MigrationStep =
@@ -258,25 +258,62 @@ impl TenantMigrations {
 pub async fn drop_all_tables(connection: &AnyConnection) -> laravel::Result<()> {
     let tables = connection.schema().tables().await?;
     let driver = connection.driver();
-    if driver == db::Driver::Sqlite {
-        connection
-            .query("PRAGMA foreign_keys = OFF")
-            .unprepared()
-            .await?;
-    }
-    for table in tables {
-        if driver == db::Driver::Sqlite && table.name.starts_with("sqlite_") {
-            continue;
+    let mysql = matches!(driver, db::Driver::MySql | db::Driver::MariaDb);
+    let mut statements: Vec<String> = Vec::new();
+    if mysql {
+        // MySQL: drop the foreign keys first instead of toggling FOREIGN_KEY_CHECKS, a session
+        // setting that would outlive a failure on the pooled connection.
+        for table in &tables {
+            for key in connection.schema().foreign_keys(&table.name).await? {
+                if let Some(name) = &key.name {
+                    statements.push(format!(
+                        "ALTER TABLE {} DROP FOREIGN KEY {}",
+                        quote(&table.name, '`'),
+                        quote(name, '`')
+                    ));
+                }
+            }
         }
-        connection.schema().drop_if_exists(&table.name).await?;
     }
-    if driver == db::Driver::Sqlite {
-        connection
-            .query("PRAGMA foreign_keys = ON")
-            .unprepared()
-            .await?;
-    }
-    Ok(())
+    statements.extend(
+        tables
+            .iter()
+            .filter(|table| !(driver == db::Driver::Sqlite && table.name.starts_with("sqlite_")))
+            .map(|table| match driver {
+                db::Driver::Postgres => format!(
+                    "DROP TABLE IF EXISTS {}.{} CASCADE",
+                    quote(&table.schema, '"'),
+                    quote(&table.name, '"')
+                ),
+                db::Driver::MySql | db::Driver::MariaDb => {
+                    format!("DROP TABLE IF EXISTS {}", quote(&table.name, '`'))
+                }
+                db::Driver::Sqlite => format!("DROP TABLE IF EXISTS {}", quote(&table.name, '"')),
+            }),
+    );
+    // One transaction runs every statement on one connection. SQLite's deferred foreign keys
+    // last until that transaction ends; PostgreSQL cascades; nothing changes session settings.
+    connection
+        .transaction(async |tx| {
+            if driver == db::Driver::Sqlite {
+                tx.query("PRAGMA defer_foreign_keys = ON")
+                    .unprepared()
+                    .await?;
+            }
+            for statement in &statements {
+                tx.query(AssertSqlSafe(statement.clone()))
+                    .unprepared()
+                    .await?;
+            }
+            Ok(())
+        })
+        .await
+}
+
+/// Quote an identifier with `quote`, doubling the quote character inside it.
+fn quote(identifier: &str, quote: char) -> String {
+    let doubled = identifier.replace(quote, &format!("{quote}{quote}"));
+    format!("{quote}{doubled}{quote}")
 }
 
 /// Build [`TenantMigrations`] from `async fn(&mut AnyTransaction<'_>) -> laravel::Result<()>`

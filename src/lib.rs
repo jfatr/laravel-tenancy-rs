@@ -28,6 +28,7 @@ pub mod rls;
 pub mod routes;
 mod schema;
 mod scope;
+pub mod state;
 mod tenancy;
 
 pub use bootstrapper::{Bootstrappers, BoxFuture, TenancyBootstrapper};
@@ -40,7 +41,7 @@ pub use events::{
 };
 pub use identification::{
     Identification, InitializeTenancy, OnFail, Payload, PreventAccessFromUnwantedDomains,
-    ScopeSessions, invalidate_domain, invalidate_tenant, resolve, resolve_with,
+    ScopeSessions, invalidate_domain, invalidate_tenant, payload, resolve, resolve_with,
 };
 pub use models::{Domain, HasPending, Tenant, TenantModel, TenantModelHandle};
 pub use provider::{TenancyServiceProvider, TenantAwareStoreSettings, service_provider};

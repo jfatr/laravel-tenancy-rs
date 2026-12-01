@@ -4,12 +4,14 @@
 //! initialized in. Queued jobs copy their dispatcher's context, so a job dispatched while a tenant
 //! is current runs for that tenant too (stancl/tenancy's `QueueTenancyBootstrapper`).
 
+use crate::database::scoped;
 use crate::{
     BootstrappingTenancy, CurrentTenant, EndingTenancy, Error, InitializingTenancy,
     RevertedToCentralContext, RevertingToCentralContext, TenancyBootstrapped, TenancyConfig,
     TenancyEnded, TenancyInitialized, TenantId, TenantModel,
 };
 use laravel::context;
+use serde_json::{Map, Value};
 
 /// Hidden context key holding the current tenant.
 const TENANT: &str = "tenancy.tenant";
@@ -18,11 +20,13 @@ const BOOTSTRAPPED: &str = "tenancy.bootstrapped";
 /// Logged context key, so every log line carries the tenant.
 const LOGGED_TENANT_ID: &str = "tenant_id";
 
-/// The tenant state of a context, as raw context values.
+/// The tenancy state of a context: the tenant, the bootstrappers that ran for it and their
+/// [state](crate::state), as raw context values that move together.
 #[derive(Clone)]
 struct Snapshot {
     tenant: CurrentTenant,
     bootstrapped: Vec<String>,
+    state: Map<String, Value>,
 }
 
 impl Snapshot {
@@ -30,12 +34,21 @@ impl Snapshot {
         Some(Self {
             tenant: context::get_hidden(TENANT)?,
             bootstrapped: context::get_hidden(BOOTSTRAPPED).unwrap_or_default(),
+            state: crate::state::all(),
         })
     }
 
     fn apply(&self) {
         set_tenant(&self.tenant);
         context::add_hidden(BOOTSTRAPPED, &self.bootstrapped);
+        crate::state::replace(&self.state);
+    }
+}
+
+/// Keep the first error of a sequence of steps that must all run.
+fn keep(first: &mut Option<laravel::Error>, result: laravel::Result<()>) {
+    if let Err(error) = result {
+        first.get_or_insert(error);
     }
 }
 
@@ -47,6 +60,7 @@ fn set_tenant(tenant: &CurrentTenant) {
 fn clear() {
     context::forget_hidden(TENANT);
     context::forget_hidden(BOOTSTRAPPED);
+    crate::state::clear();
     context::forget(LOGGED_TENANT_ID);
 }
 
@@ -161,28 +175,40 @@ pub async fn initialize_current(tenant: CurrentTenant) -> laravel::Result<()> {
     if tenant_id() == Some(tenant.id) {
         return Ok(());
     }
-    Box::pin(end()).await?;
+    // Ending the current tenant may fail (a listener); the new tenant is initialized anyway, so
+    // callers such as `run`'s restore never stay central, and the error is returned at the end.
+    let ended = Box::pin(end()).await;
 
     set_tenant(&tenant);
     context::add_hidden(BOOTSTRAPPED, Vec::<String>::new());
+    crate::state::clear();
     if let Err(error) = Box::pin(bootstrap(&tenant)).await {
-        Box::pin(revert_bootstrappers(&tenant)).await.ok();
+        if let Err(revert) = Box::pin(revert_bootstrappers(&tenant)).await {
+            laravel::report(revert);
+        }
         clear();
         return Err(error);
     }
-    TenancyInitialized { tenant }.dispatch().await
+    let initialized = Box::pin(scoped(TenancyInitialized { tenant }.dispatch())).await;
+    ended.and(initialized)
 }
 
 async fn bootstrap(tenant: &CurrentTenant) -> laravel::Result<()> {
-    InitializingTenancy {
-        tenant: tenant.clone(),
-    }
-    .dispatch()
+    // No bootstrapper ran yet: these listeners run on the central connection, even inside
+    // another tenant's `run`.
+    scoped(
+        InitializingTenancy {
+            tenant: tenant.clone(),
+        }
+        .dispatch(),
+    )
     .await?;
-    BootstrappingTenancy {
-        tenant: tenant.clone(),
-    }
-    .dispatch()
+    scoped(
+        BootstrappingTenancy {
+            tenant: tenant.clone(),
+        }
+        .dispatch(),
+    )
     .await?;
     let bootstrappers = TenancyConfig::current().bootstrappers;
     for bootstrapper in &bootstrappers.0 {
@@ -193,38 +219,49 @@ async fn bootstrap(tenant: &CurrentTenant) -> laravel::Result<()> {
             context::add_hidden(BOOTSTRAPPED, ran);
         }
     }
-    TenancyBootstrapped {
-        tenant: tenant.clone(),
-    }
-    .dispatch()
+    // Listeners from here on run on the tenant's connection.
+    scoped(
+        TenancyBootstrapped {
+            tenant: tenant.clone(),
+        }
+        .dispatch(),
+    )
     .await
 }
 
-/// Revert the bootstrappers that ran, in reverse configuration order.
+/// Revert the bootstrappers that ran, in reverse configuration order. Every bootstrapper is
+/// reverted even when a listener or another bootstrapper fails; the first error is returned.
 async fn revert_bootstrappers(tenant: &CurrentTenant) -> laravel::Result<()> {
-    RevertingToCentralContext {
-        tenant: tenant.clone(),
-    }
-    .dispatch()
-    .await?;
+    let mut first = None;
+    keep(
+        &mut first,
+        scoped(
+            RevertingToCentralContext {
+                tenant: tenant.clone(),
+            }
+            .dispatch(),
+        )
+        .await,
+    );
     let ran = bootstrapped();
-    let mut first_error = None;
     for bootstrapper in TenancyConfig::current().bootstrappers.0.iter().rev() {
-        if ran.iter().any(|name| name == bootstrapper.name())
-            && let Err(error) = bootstrapper.revert().await
-        {
-            first_error.get_or_insert(error);
+        if ran.iter().any(|name| name == bootstrapper.name()) {
+            keep(&mut first, bootstrapper.revert().await);
         }
     }
     context::add_hidden(BOOTSTRAPPED, Vec::<String>::new());
-    if let Some(error) = first_error {
-        return Err(error);
-    }
-    RevertedToCentralContext {
-        tenant: tenant.clone(),
-    }
-    .dispatch()
-    .await
+    crate::state::clear();
+    keep(
+        &mut first,
+        scoped(
+            RevertedToCentralContext {
+                tenant: tenant.clone(),
+            }
+            .dispatch(),
+        )
+        .await,
+    );
+    first.map_or(Ok(()), Err)
 }
 
 /// Return to the central context, as `tenancy()->end()`. Does nothing when no tenant is current.
@@ -242,22 +279,30 @@ pub async fn end() -> laravel::Result<()> {
     let Some(tenant) = current() else {
         return Ok(());
     };
-    let result = async {
-        EndingTenancy {
-            tenant: tenant.clone(),
-        }
-        .dispatch()
-        .await?;
-        Box::pin(revert_bootstrappers(&tenant)).await?;
-        TenancyEnded {
-            tenant: tenant.clone(),
-        }
-        .dispatch()
-        .await
-    }
-    .await;
+    let mut first = None;
+    keep(
+        &mut first,
+        Box::pin(scoped(
+            EndingTenancy {
+                tenant: tenant.clone(),
+            }
+            .dispatch(),
+        ))
+        .await,
+    );
+    keep(&mut first, Box::pin(revert_bootstrappers(&tenant)).await);
+    keep(
+        &mut first,
+        Box::pin(scoped(
+            TenancyEnded {
+                tenant: tenant.clone(),
+            }
+            .dispatch(),
+        ))
+        .await,
+    );
     clear();
-    result
+    first.map_or(Ok(()), Err)
 }
 
 /// End and initialize the current tenant again, re-running its bootstrappers, as
@@ -276,7 +321,8 @@ pub async fn reinitialize() -> laravel::Result<()> {
     initialize_current(tenant).await
 }
 
-/// Restores the context's tenant state if the callback panics or the future is dropped.
+/// Restores the context's raw tenancy state if the callback panics or the future is dropped.
+/// Every other exit restores through [`restore`], which runs the lifecycle.
 struct Restore {
     previous: Option<Snapshot>,
     armed: bool,
@@ -336,9 +382,19 @@ where
     Fut: Future,
 {
     let guard = Restore::new();
-    Box::pin(initialize(tenant)).await?;
-    let output = Box::pin(crate::database::scoped(callback())).await;
-    restore(guard.disarm()).await?;
+    let outcome = match Box::pin(initialize(tenant)).await {
+        Ok(()) => Ok(Box::pin(scoped(callback())).await),
+        Err(error) => Err(error),
+    };
+    finish(guard, outcome).await
+}
+
+/// Restore the previous context whatever the outcome, then return the outcome (or the restore
+/// error when the outcome succeeded).
+async fn finish<T>(guard: Restore, outcome: laravel::Result<T>) -> laravel::Result<T> {
+    let restored = restore(guard.disarm()).await;
+    let output = outcome?;
+    restored?;
     Ok(output)
 }
 
@@ -352,10 +408,11 @@ where
     Fut: Future,
 {
     let guard = Restore::new();
-    Box::pin(initialize_current(tenant)).await?;
-    let output = Box::pin(crate::database::scoped(callback())).await;
-    restore(guard.disarm()).await?;
-    Ok(output)
+    let outcome = match Box::pin(initialize_current(tenant)).await {
+        Ok(()) => Ok(Box::pin(scoped(callback())).await),
+        Err(error) => Err(error),
+    };
+    finish(guard, outcome).await
 }
 
 /// Run `callback` once per tenant, each time with that tenant current, then restore the previous
@@ -374,11 +431,18 @@ where
     Fut: Future<Output = laravel::Result<()>>,
 {
     let guard = Restore::new();
+    let mut outcome = Ok(());
     for tenant in tenants {
-        initialize(&tenant).await?;
-        Box::pin(crate::database::scoped(callback(tenant))).await?;
+        if let Err(error) = Box::pin(initialize(&tenant)).await {
+            outcome = Err(error);
+            break;
+        }
+        if let Err(error) = Box::pin(scoped(callback(tenant))).await {
+            outcome = Err(error);
+            break;
+        }
     }
-    restore(guard.disarm()).await
+    finish(guard, outcome).await
 }
 
 /// Run `callback` in the central context, then restore the current tenant, as
@@ -396,10 +460,11 @@ where
     Fut: Future,
 {
     let guard = Restore::new();
-    end().await?;
-    let output = Box::pin(crate::database::scoped(callback())).await;
-    restore(guard.disarm()).await?;
-    Ok(output)
+    let outcome = match Box::pin(end()).await {
+        Ok(()) => Ok(Box::pin(scoped(callback())).await),
+        Err(error) => Err(error),
+    };
+    finish(guard, outcome).await
 }
 
 /// [`run`] for a context that already carries a tenant's raw values, such as a queued job: forget

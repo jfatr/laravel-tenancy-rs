@@ -139,7 +139,11 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
     for step in steps {
         match step {
             PipelineStep::CreateDatabase => {
-                Box::pin(crate::database::create_database(tenant)).await?;
+                // A tenant that opted out of database creation stops the pipeline, as a v4 job
+                // returning false stops its JobPipeline.
+                if !Box::pin(crate::database::create_database(tenant)).await? {
+                    return Ok(());
+                }
             }
             PipelineStep::MigrateDatabase => {
                 let tenant = refreshed(tenant).await?;

@@ -115,6 +115,8 @@ type Found = BoxFuture<'static, laravel::Result<Option<CurrentTenant>>>;
 pub struct TenantModelHandle {
     /// The model's table.
     pub table: &'static str,
+    /// The model's key column.
+    pub key: &'static str,
     /// The model's name.
     pub name: &'static str,
     find: fn(TenantId) -> Found,
@@ -148,6 +150,7 @@ impl TenantModelHandle {
     pub fn of<T: TenantModel>() -> Self {
         Self {
             table: T::META.table,
+            key: T::META.key.name(),
             name: T::META.name,
             find: |id| {
                 Box::pin(async move {

@@ -108,16 +108,21 @@ fn credentials(database: &TenantDatabase) -> laravel::Result<(&str, &str)> {
     Ok((username, password))
 }
 
-/// Replace the database (path) and optionally the credentials of a server URL.
+/// Replace the database (path) and optionally the credentials of a server URL, dropping the
+/// query parameters that would override them (`dbname`, `database`, `user`, `password`).
 fn rewrite_url(
     url: &str,
-    database: &str,
+    database: Option<&str>,
     credentials: Option<(&str, &str)>,
 ) -> laravel::Result<String> {
     let mut parsed = url::Url::parse(url).map_err(|error| {
         Error::InvalidDatabaseParameter(format!("invalid connection URL: {error}"))
     })?;
-    parsed.set_path(&format!("/{database}"));
+    let mut overriding: Vec<&str> = Vec::new();
+    if let Some(database) = database {
+        parsed.set_path(&format!("/{database}"));
+        overriding.extend(["dbname", "database"]);
+    }
     if let Some((username, password)) = credentials {
         parsed
             .set_username(username)
@@ -125,20 +130,43 @@ fn rewrite_url(
             .map_err(|()| {
                 Error::InvalidDatabaseParameter("connection URL can't hold credentials".into())
             })?;
+        overriding.extend(["user", "username", "password"]);
+    }
+    let kept: Vec<(String, String)> = parsed
+        .query_pairs()
+        .filter(|(key, _)| !overriding.contains(&key.as_ref()))
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    if kept.is_empty() {
+        parsed.set_query(None);
+    } else {
+        parsed.query_pairs_mut().clear().extend_pairs(kept);
     }
     Ok(parsed.into())
 }
 
-fn with_database(
+/// Derive a tenant connection from a template: use `database` and `credentials` when given,
+/// and drop the template's read/write replica endpoints, which would keep pointing at the
+/// template's database and role. Every manager and the RLS bootstrapper derive through here.
+///
+/// # Errors
+/// Fails for URLs that can't be parsed or can't hold credentials.
+pub fn derive_connection(
     mut base: ConnectionConfig,
-    database: &TenantDatabase,
+    database: Option<&str>,
     credentials: Option<(&str, &str)>,
 ) -> laravel::Result<ConnectionConfig> {
+    base.read = None;
+    base.write = None;
+    base.sticky = false;
     base.source = match base.source {
-        Source::Url(url) => Source::Url(rewrite_url(&url, &database.name, credentials)?),
+        Source::Url(url) => Source::Url(rewrite_url(&url, database, credentials)?),
         #[cfg(feature = "database-postgres")]
         Source::Postgres(options) => {
-            let options = options.database(&database.name);
+            let options = match database {
+                Some(database) => options.database(database),
+                None => options,
+            };
             Source::Postgres(match credentials {
                 Some((username, password)) => options.username(username).password(password),
                 None => options,
@@ -146,7 +174,10 @@ fn with_database(
         }
         #[cfg(feature = "database-mysql")]
         Source::MySql(options) => {
-            let options = options.database(&database.name);
+            let options = match database {
+                Some(database) => options.database(database),
+                None => options,
+            };
             Source::MySql(match credentials {
                 Some((username, password)) => options.username(username).password(password),
                 None => options,
@@ -154,7 +185,10 @@ fn with_database(
         }
         #[cfg(feature = "database-mysql")]
         Source::MariaDb(options) => {
-            let options = options.database(&database.name);
+            let options = match database {
+                Some(database) => options.database(database),
+                None => options,
+            };
             Source::MariaDb(match credentials {
                 Some((username, password)) => options.username(username).password(password),
                 None => options,
@@ -163,6 +197,14 @@ fn with_database(
         other => other,
     };
     Ok(base)
+}
+
+fn with_database(
+    base: ConnectionConfig,
+    database: &TenantDatabase,
+    credentials: Option<(&str, &str)>,
+) -> laravel::Result<ConnectionConfig> {
+    derive_connection(base, Some(&database.name), credentials)
 }
 
 async fn exists(database: &TenantDatabase, sql: &'static str) -> laravel::Result<bool> {
@@ -260,9 +302,10 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
 
     fn make_connection_config(
         &self,
-        mut base: ConnectionConfig,
+        base: ConnectionConfig,
         database: &TenantDatabase,
     ) -> laravel::Result<ConnectionConfig> {
+        let mut base = derive_connection(base, None, None)?;
         let url = if Self::is_in_memory(&database.name) {
             format!(
                 "sqlite:file:_tenancy_inmemory_{}?mode=memory&cache=shared",
@@ -375,10 +418,12 @@ impl TenantDatabaseManager for PostgresSchemaManager {
         database: &TenantDatabase,
     ) -> laravel::Result<ConnectionConfig> {
         validate_parameter(&database.name, ALLOWED_PARAMETER_CHARACTERS)?;
-        Ok(base.initialize(AssertSqlSafe(format!(
-            "SET search_path TO \"{}\"",
-            database.name
-        ))))
+        Ok(
+            derive_connection(base, None, None)?.initialize(AssertSqlSafe(format!(
+                "SET search_path TO \"{}\"",
+                database.name
+            ))),
+        )
     }
 }
 
@@ -674,15 +719,20 @@ mod tests {
     fn urls_switch_database_and_credentials() {
         assert_eq!(
             rewrite_url(
-                "postgres://app:secret@db:5432/central?sslmode=disable",
-                "tenant1",
+                "postgres://app:secret@db:5432/central?sslmode=disable&dbname=central",
+                Some("tenant1"),
                 None
             )
             .unwrap(),
             "postgres://app:secret@db:5432/tenant1?sslmode=disable"
         );
         assert_eq!(
-            rewrite_url("mysql://root@db/central", "tenant1", Some(("u1", "p1"))).unwrap(),
+            rewrite_url(
+                "mysql://root@db/central?user=root",
+                Some("tenant1"),
+                Some(("u1", "p1"))
+            )
+            .unwrap(),
             "mysql://u1:p1@db/tenant1"
         );
     }

@@ -17,10 +17,7 @@
 //! bootstrapper does.
 
 use crate::{BoxFuture, CurrentTenant, TenancyBootstrapper};
-use laravel::{
-    cache::{Repository, Store},
-    context,
-};
+use laravel::cache::{Repository, Store};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -53,7 +50,7 @@ impl TenancyBootstrapper for CacheTenancyBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            context::add_hidden(
+            crate::state::set(
                 PREFIX,
                 self.prefix.replace("%tenant%", &tenant.id.to_string()),
             );
@@ -63,16 +60,30 @@ impl TenancyBootstrapper for CacheTenancyBootstrapper {
 
     fn revert(&self) -> BoxFuture<'_, laravel::Result<()>> {
         Box::pin(async {
-            context::forget_hidden(PREFIX);
+            crate::state::forget(PREFIX);
             Ok(())
         })
     }
 }
 
+tokio::task_local! {
+    static GLOBAL: bool;
+}
+
+/// Run `future` against the global cache: [`TenantAwareStore`] doesn't prefix the keys it
+/// handles inside it, as v4's `globalCache`. The resolver cache uses it; application code may too.
+pub async fn global<F: Future>(future: F) -> F::Output {
+    GLOBAL.scope(true, future).await
+}
+
+fn is_global() -> bool {
+    GLOBAL.try_with(|global| *global).unwrap_or(false)
+}
+
 /// The current tenant's cache prefix, while [`CacheTenancyBootstrapper`] is active.
 #[must_use]
 pub fn prefix() -> Option<String> {
-    laravel::context::Context::current().and_then(|_| context::get_hidden(PREFIX))
+    laravel::context::Context::current().and_then(|_| crate::state::get(PREFIX))
 }
 
 /// A cache store that prefixes keys with the current tenant and delegates to another store.
@@ -94,7 +105,12 @@ impl TenantAwareStore {
         laravel::cache::store(&self.inner)
     }
 
+    /// Inside [`global`], keys are never prefixed; everywhere else they get the current
+    /// tenant's prefix, whatever their name.
     fn key(key: &str) -> String {
+        if is_global() {
+            return key.to_owned();
+        }
         match prefix() {
             Some(prefix) => format!("{prefix}{key}"),
             None => key.to_owned(),
@@ -178,7 +194,7 @@ impl TenancyBootstrapper for RedisTenancyBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            context::add_hidden(
+            crate::state::set(
                 REDIS_PREFIX,
                 self.prefix.replace("%tenant%", &tenant.id.to_string()),
             );
@@ -188,7 +204,7 @@ impl TenancyBootstrapper for RedisTenancyBootstrapper {
 
     fn revert(&self) -> BoxFuture<'_, laravel::Result<()>> {
         Box::pin(async {
-            context::forget_hidden(REDIS_PREFIX);
+            crate::state::forget(REDIS_PREFIX);
             Ok(())
         })
     }
@@ -198,7 +214,7 @@ impl TenancyBootstrapper for RedisTenancyBootstrapper {
 #[must_use]
 pub fn redis_key(key: &str) -> String {
     match laravel::context::Context::current()
-        .and_then(|_| context::get_hidden::<String>(REDIS_PREFIX))
+        .and_then(|_| crate::state::get::<String>(REDIS_PREFIX))
     {
         Some(prefix) => format!("{prefix}{key}"),
         None => key.to_owned(),

@@ -55,8 +55,10 @@ pub trait Syncable: Model {
     type Central: SyncMaster<Tenant = Self>;
     /// The global id column shared with the central resource.
     const GLOBAL_ID: Column<Self, String>;
-    /// The unscoped query. Implement it as `Self::query()`.
-    fn unscoped() -> Builder<Self>;
+    /// The query of this tenant's copies, used for every tenant-side read, update and delete:
+    /// `Self::query()` with a database per tenant; `<Self as BelongsToTenant>::scoped()` with a
+    /// single database, so copies of other tenants (which share the table) are never touched.
+    fn tenant_query() -> Builder<Self>;
     /// Create the tenant copy of a central resource (`getCreationAttributes()`).
     fn from_central(central: &Self::Central) -> impl Future<Output = laravel::Result<Self>> + Send;
     /// Copy the synced attributes of the central resource onto this copy and save it.
@@ -157,7 +159,7 @@ async fn push_to_tenant<M: SyncMaster>(central: &M, tenant: CurrentTenant) -> la
     let global_id = central.global_id();
     run_current(tenant, async || {
         without_events(async {
-            let existing = M::Tenant::unscoped()
+            let existing = M::Tenant::tenant_query()
                 .filter(M::Tenant::GLOBAL_ID.eq(global_id.clone()))
                 .first()
                 .await?;
@@ -227,7 +229,7 @@ pub async fn detach<M: SyncMaster>(central: &M, tenant_id: TenantId) -> laravel:
     if let Some(tenant) = tenant(tenant_id).await? {
         let copy_global_id = global_id.clone();
         run_current(tenant, async || {
-            M::Tenant::unscoped()
+            M::Tenant::tenant_query()
                 .filter(M::Tenant::GLOBAL_ID.eq(copy_global_id))
                 .delete()
                 .await
@@ -326,7 +328,7 @@ pub async fn central_deleted<M: SyncMaster>(global_id: &str) -> laravel::Result<
             let copy_global_id = global_id.to_owned();
             run_current(tenant, async || {
                 without_events(
-                    M::Tenant::unscoped()
+                    M::Tenant::tenant_query()
                         .filter(M::Tenant::GLOBAL_ID.eq(copy_global_id))
                         .delete(),
                 )

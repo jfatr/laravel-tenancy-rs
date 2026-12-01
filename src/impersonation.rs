@@ -112,13 +112,17 @@ where
     })
     .await?
     .ok_or_else(|| laravel::abort(404))?;
-    on_central(async {
+    // Redeem atomically: only the request whose delete removed the row may log in.
+    let redeemed = on_central(async {
         ImpersonationToken::query()
             .filter(ImpersonationToken::token.eq(token.clone()))
             .delete()
             .await
     })
     .await?;
+    if redeemed != 1 {
+        return Err(laravel::abort(404));
+    }
     let age = laravel::now().timestamp().as_second() - found.created_at.as_second();
     if age > ttl.unwrap_or(DEFAULT_TTL) {
         return Err(laravel::abort(403));
