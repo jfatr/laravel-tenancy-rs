@@ -3,7 +3,7 @@
 //!
 //! laravel-rust dispatches `Created<M>`, `Updated<M>` and `Deleted<M>` after single-model writes;
 //! [`TenancyServiceProvider`](crate::TenancyServiceProvider) listens to them for the tenant model
-//! and [`Domain`](crate::Domain) and calls the functions of this module. The framework has no
+//! and [`Domain`] and calls the functions of this module. The framework has no
 //! `creating`/`saving`/`deleting` model events, so v4's `CreatingTenant`, `SavingTenant`,
 //! `DeletingTenant` (and their domain twins) don't exist; [`TenantDeleted`]'s pipeline runs
 //! `DeleteDomains` before `DeleteDatabase` instead.

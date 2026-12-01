@@ -2,8 +2,8 @@
 //!
 //! laravel-rust's cache prefix is global, so tenancy adds a cache *driver*: [`TenantAwareStore`]
 //! wraps another store and prefixes every key with the current tenant while
-//! [`CacheTenancyBootstrapper`] is active. Register it with [`register_driver`] (the service
-//! provider does) and make it the default store:
+//! [`CacheTenancyBootstrapper`] is active. The service provider registers the `tenancy`
+//! driver; add a store using it and make that store the default:
 //!
 //! ```ignore
 //! .with_config(|config, _| {

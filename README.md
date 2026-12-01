@@ -1,20 +1,15 @@
 # laravel-tenancy
 
 Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.1),
-inspired by [stancl/tenancy](https://tenancyforlaravel.com) v4.
+a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased `dev-master`).
 
-It covers **single-database tenancy**: every tenant shares one database, and the rows of each
-tenant are separated by a `tenant_id` column.
-
-- `Tenant` and `Domain` models with migrations (UUID keys), or your own tenant model.
-- The current tenant lives in Laravel's **context**: `initialize`, `end`, `run` (`Tenant::run`),
-  `central`, `tenant()`, `tenant_id()`, `initialized()`.
-- Identification middleware by **domain**, **subdomain**, **domain or subdomain**, **path** and the
-  `X-Tenant` **header**, with central domains.
-- `BelongsToTenant`: tenant-scoped queries and a `creating` hook that fills `tenant_id`.
-- **Queued jobs** run for the tenant they were dispatched for, plus a job middleware that
-  re-initializes it (`QueueTenancyBootstrapper`).
-- `TenancyInitialized` / `TenancyEnded` events.
+- **Single-database tenancy**: `tenant_id` columns, scoped queries, PostgreSQL row-level security.
+- **Multi-database tenancy**: a database (or schema) per tenant on SQLite, PostgreSQL and
+  MySQL/MariaDB, with tenant migrations, seeders, pipelines and `tenants:*` commands.
+- The v4 lifecycle: `initialize`/`end`/`run`/`central`, bootstrappers and their events.
+- Identification by domain, subdomain, path, request data and `Origin`, with a resolver cache.
+- Queues, cache, storage, sessions, maintenance mode, pending tenants, impersonation and
+  resource syncing.
 
 ## Installation
 
@@ -24,18 +19,18 @@ laravel = { package = "laravel-rust", version = "0.1", features = ["database-pos
 laravel-tenancy = { git = "…", default-features = false, features = ["database-postgres"] }
 ```
 
-The crate enables `database-sqlite` by default. Pick the same driver feature as your application
-(`database-sqlite`, `database-postgres` or `database-mysql`). It depends on `laravel-rust` with a
-caret requirement (`0.1`), so it combines with any 0.1.x application.
+The crate enables `database-sqlite` by default; select the driver features your application
+uses (`database-sqlite`, `database-postgres`, `database-mysql`). `laravel-rust` is a caret
+dependency (`0.1`), so the crate combines with any 0.1.x application.
 
-## Usage
+## Quick start (single database)
 
 ```rust,ignore
 use laravel::model::{create, model};
 use laravel::time::Timestamp;
 use laravel_tenancy::{BelongsToTenant, InitializeTenancy, TenancyConfig, Tenant, TenantId};
 
-// 1. A migration file included by `laravel::db::migrations!("database/migrations")`.
+// A central migration (included by `laravel::db::migrations!`).
 pub async fn migrate(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
     laravel_tenancy::migrate(tx).await?; // tenants + domains
     tx.schema().create("issues", |table| {
@@ -46,7 +41,6 @@ pub async fn migrate(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Resul
     }).await
 }
 
-// 2. A model that belongs to a tenant. `hooks` lets the macro fill `tenant_id` on create.
 #[model(hooks)]
 pub struct Issue {
     pub id: i64,
@@ -55,129 +49,216 @@ pub struct Issue {
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
-
+// BelongsToTenant + a `creating` hook that fills tenant_id + an `updating` guard.
 laravel_tenancy::belongs_to_tenant!(Issue, tenant_id);
 
 async fn index() -> laravel::Result<laravel::http::Json<Vec<Issue>>> {
-    // Only the current tenant's issues.
-    Ok(laravel::http::Json(Issue::scoped().get().await?))
+    Ok(laravel::http::Json(Issue::scoped().get().await?)) // the current tenant's issues
 }
 
-// 3. The application.
 fn main() -> std::process::ExitCode {
     laravel::Application::configure()
-        .with_providers(|providers| {
-            providers.add(laravel_tenancy::service_provider());
-        })
+        .with_providers(|providers| { providers.add(laravel_tenancy::service_provider()); })
         .with_config(|config, _| {
             config.set(TenancyConfig::default().central_domains(["support.test"]));
         })
         .with_routing(|routing, _| {
             routing.web(|route| {
-                // acme.support.test/issues
                 route.middleware(InitializeTenancy::by_subdomain()).group(|route| {
-                    route.get("/issues", index);
-                });
-                // support.test/{tenant}/issues
-                route.middleware(InitializeTenancy::by_path()).group(|route| {
-                    route.get("/{tenant}/issues", index);
+                    route.get("/issues", index); // acme.support.test/issues
                 });
             });
         })
         .run()
 }
 
-// 4. Anywhere in the application (requests, commands, jobs, `Application::scope`).
-async fn report(tenant: &Tenant) -> laravel::Result<u64> {
+// Anywhere (requests, commands, jobs, `Application::scope`):
+async fn open_issues(tenant: &Tenant) -> laravel::Result<u64> {
     laravel_tenancy::run(tenant, async || Issue::scoped().count().await).await?
 }
 ```
 
-### Your own tenant model
+## Tenants
 
-Support's tenant is a `Customer`. Any model with a `Uuid` key that derives `Deserialize` works:
+`Tenant` (`tenants` table) has a UUID key, a `data` JSON column for virtual columns and internal
+keys (`tenancy_db_name`, …) and a `pending_since` column. Use your own model — Support's
+`Customer` — by implementing [`TenantModel`]:
 
 ```rust,ignore
 #[model(table = "customers")]
 #[derive(serde::Deserialize)]
-pub struct Customer { pub id: TenantId, pub name: String }
+pub struct Customer { pub id: TenantId, pub name: String, /* … */ }
 
 impl laravel_tenancy::TenantModel for Customer {
     fn query() -> laravel::db::Builder<Self> { Self::query() }
+    // Only needed for multi-database credentials and maintenance mode:
+    // async fn write_internal(&mut self, values: serde_json::Map<String, Value>) -> laravel::Result<()>
 }
 
-route.middleware(InitializeTenancy::by_domain().model::<Customer>());
-let customer: Option<Customer> = laravel_tenancy::tenant();
+// Register it: the provider listens to its model events, the config resolves it.
+providers.add(laravel_tenancy::TenancyServiceProvider::<Customer>::for_model());
+config.set(TenancyConfig::default().model::<Customer>());
 ```
 
-Create its tables with `migrate_domains(tx, "customers")` and `tenant_id_column(table, "customers")`.
+Tenant queries (`TenantModel::central_query`, `Domain::central_query`) always use the central
+connection (`CentralConnection`). Domains are lowercased and can't be taken twice;
+`Domain::create_for(tenant, "acme.com")` and `Domain::of_tenant(tenant)` replace `HasDomains`.
+Single-domain tenants (`SingleDomainTenant`) use `TenancyConfig::single_domain_column`.
 
-### Scoping
+## Lifecycle, bootstrappers and events
 
-Laravel for Rust has no global scopes, so the scope is an explicit query entry point:
-
-| stancl/tenancy | laravel-tenancy |
+| Function | v4 |
 | --- | --- |
-| `Issue::query()` with `TenantScope` | `Issue::scoped()` (filters only while a tenant is current, as `TenantScope`) |
-| — | `Issue::strict()?` (fails with `Error::NotInitialized` in the central context) |
-| `Issue::withoutTenancy()` | `Issue::central()` |
-| `Issue::where('tenant_id', $id)` | `Issue::for_tenant(id)` |
-| `creating` fills `tenant_id` | `belongs_to_tenant!` (or `fill_tenant` in your own `Hooks`) |
+| `initialize(&tenant)`, `initialize_by_id::<T>(id)` | `tenancy()->initialize()` |
+| `end()`, `reinitialize()` | `end()`, `reinitialize()` |
+| `run(&tenant, async \|\| …)`, `central(async \|\| …)` | `$tenant->run()`, `tenancy()->central()` |
+| `run_for_multiple(tenants, \|t\| …)` | `runForMultiple()` |
+| `tenant::<T>()`, `tenant_or_fail::<T>()`, `tenant_id()`, `current()`, `initialized()` | `tenant()`, `Tenant::currentOrFail()` |
 
-`Issue::query()`, `Issue::find(..)` and relations stay unscoped: read tenant-owned models through
-`scoped()`/`strict()`. While a tenant is current, updates can't change `tenant_id`
-(`Error::TenantChanged`); central code can.
+The tenant lives in Laravel's context, so it is per request/command/job and appears on every
+log line (`tenant_id`). Events follow v4's order: `InitializingTenancy` → `BootstrappingTenancy`
+→ bootstrappers → `TenancyBootstrapped` → `TenancyInitialized`, and `EndingTenancy` →
+`RevertingToCentralContext` → bootstrappers revert (reverse order, only those that ran) →
+`RevertedToCentralContext` → `TenancyEnded`. A failing bootstrapper reverts the others and leaves
+the context central.
 
-### Queued jobs
+Write a bootstrapper by implementing `TenancyBootstrapper` and add it with
+`TenancyConfig::bootstrapper(..)`. Bundled:
 
-Laravel stores the dispatcher's context in every job payload, so a job dispatched while a tenant
-is current runs with that tenant's key and `scoped()` queries just work. Add the middleware to
-reload the tenant from the database and dispatch the tenancy events around the job:
+| Bootstrapper | Effect |
+| --- | --- |
+| `database::DatabaseTenancyBootstrapper` (`.harden()`) | tenant database connection |
+| `rls::PostgresRlsBootstrapper` | RLS role + `SET my.current_tenant` per pooled connection |
+| `cache::CacheTenancyBootstrapper` | tenant prefix in the `tenancy` cache store |
+| `filesystem::FilesystemTenancyBootstrapper` | tenant root for `filesystem::disk(..)` |
+| `cache::RedisTenancyBootstrapper` | tenant prefix for `cache::redis_key(..)` |
+
+Queues need no bootstrapper (see below).
+
+## Identification
 
 ```rust,ignore
-#[job]
-impl SendDigest {
-    fn middleware(&self) -> impl IntoMiddleware {
-        laravel_tenancy::InitializeTenancyForJob::<Customer>::using()
-    }
-    async fn handle(self) -> laravel::Result<()> { /* … */ Ok(()) }
-}
+InitializeTenancy::by_domain()               // acme.com
+InitializeTenancy::by_subdomain()            // acme.support.test
+InitializeTenancy::by_domain_or_subdomain()
+InitializeTenancy::by_path()                 // /{tenant}/…  (TenancyConfig::path_parameter)
+InitializeTenancy::by_request_data()         // X-Tenant header, ?tenant=, tenant cookie
+InitializeTenancy::by_origin_header()
+    .model::<Customer>()                     // the tenant model
+    .on_fail(OnFail::Continue)               // or OnFail::Respond(..); default: 404 error
+    .universal()                             // no tenant named → serve centrally
 ```
 
-Dispatch inside `laravel_tenancy::central(..)` to queue a job without a tenant.
+- `TenancyConfig::tenant_column` matches path/request data against another column (a slug).
+- `TenancyConfig::resolver_cache = Some(duration)` caches identifications; model events of
+  tenants and domains invalidate them (`invalidate_tenant`, `invalidate_domain`).
+- `PreventAccessFromUnwantedDomains::{TenantRoutes, CentralRoutes}`,
+  `maintenance::CheckTenantForMaintenanceMode` and `ScopeSessions` are route middleware.
+- `routes::clone_routes_as_tenant(route, |r| …)` registers routes centrally and under
+  `/{tenant}`; `routes::tenant_url` / `redirect_to_domain` replace `CrossDomainRedirect`.
 
-### Events
+## Single-database scoping
 
-`TenancyInitialized { tenant_id }` and `TenancyEnded { tenant_id }`, listened as any Laravel event
-(`events.listen(|event: Event<TenancyInitialized>| async move { … })`).
+laravel-rust has no global scopes, so the scope is an explicit entry point:
 
-### Configuration
+| v4 | laravel-tenancy |
+| --- | --- |
+| `Issue::query()` with `TenantScope` | `Issue::scoped()` — filters while a tenant is current |
+| — | `Issue::strict()?` — fails in the central context |
+| `withoutTenancy()` | `Issue::central()` |
+| `BelongsToPrimaryModel` + `ParentModelScope` | `belongs_to_primary_model!(Comment, issue_id, Issue)` |
+| `HasScopedValidationRules` | `scoped_unique(Issue::title, v)`, `scoped_exists(..)` |
+| `FillsCurrentTenant` | `belongs_to_tenant!` / `fill_tenant` in your own `Hooks` |
 
-`TenancyConfig { central_domains, path_parameter }`, set with `with_config` or read by
-`service_provider()` from `TENANCY_CENTRAL_DOMAINS` (comma separated) and
-`TENANCY_PATH_PARAMETER` (default `tenant`). With no central domains, the host of `APP_URL` is
-the central domain.
+`Model::query()`, `find` and relations stay unscoped. For enforcement in the database itself,
+use PostgreSQL RLS: configure `TenancyConfig::rls` (`RlsManager::Table` derives policies from
+foreign keys and `rls`/`no-rls` column comments, `RlsManager::Models` from a list), run
+`tenants:rls`, and add `PostgresRlsBootstrapper`.
 
-## Compared with stancl/tenancy
+## Multi-database tenancy
 
-Covered: tenant and domain models, `initialize`/`end`/`run`/`central`, identification by domain,
-subdomain, domain-or-subdomain, path and header with central domains, `BelongsToTenant` with
-`tenant_id` auto-fill, queue tenancy, `TenancyInitialized`/`TenancyEnded`.
+```rust,ignore
+use laravel_tenancy::{database::*, lifecycle::Pipelines};
 
-Not yet:
+config.set(
+    TenancyConfig::default()
+        .bootstrapper(DatabaseTenancyBootstrapper::default())
+        .database(
+            DatabaseTenancyConfig::default()   // prefix "tenant", SQLite/PostgreSQL/MySQL managers
+                .migrations(laravel_tenancy::tenant_migrations! {
+                    "2026_12_01_000000_create_notes" => tenant::create_notes, down = tenant::drop_notes;
+                })
+                .seeder(|| async { /* … */ Ok(()) }),
+        )
+        // TenantCreated → CreateDatabase, MigrateDatabase; TenantDeleted → DeleteDomains, DeleteDatabase
+        .pipelines(Pipelines::multi_database()),
+);
+```
 
-- Multi-database tenancy: `DatabaseTenancyBootstrapper`, tenant database creation/migration,
-  `tenants:migrate` and other commands.
-- Cache, filesystem, Redis and URL bootstrappers.
-- Identification by request data from the query string or cookie, and by `Origin` header;
-  resolver caching; `PreventAccessFromUnwantedDomains`; `onFail` customisation (failures are `404`).
-- The rest of the events (`TenantCreated`, `InitializingTenancy`, `BootstrappingTenancy`, …) and
-  the job pipelines that react to them.
-- Global scopes (the framework has none): `scoped()` must be called explicitly, relation queries
-  and `find` are unscoped. `BelongsToPrimaryModel` / nested scoping.
-- Virtual columns (`data` is a plain JSON column), `HasInternalKeys`, impersonation tokens,
-  `tenant_id` of a type other than UUID, nullable `tenant_id` columns.
-- Row-level security (`RLS`) and user impersonation.
+- Managers: `SqliteDatabaseManager` (a file per tenant, `:memory:`), `PostgresDatabaseManager`,
+  `PostgresSchemaManager` (`search_path`), `MySqlDatabaseManager`, and the permission-controlled
+  PostgreSQL/MySQL managers that create a user per tenant. Implement `TenantDatabaseManager` for
+  others. Credentials and names are stored as internal tenant attributes.
+- Each tenant gets a registered connection `tenant_{key}`. laravel-rust switches the default
+  connection per *future*, so `run`, `central`, the middleware and the job middleware run their
+  work on the tenant connection; after a bare `initialize`, wrap work in `database::scoped(..)`.
+- Pipelines run synchronously or queued (`Pipelines::queued()`); custom steps with
+  `Pipelines::step(name, |tenant| …)`.
+- Tenant migrations have their own runner (laravel-rust has no programmatic migrator or
+  rollback): `tenant_migrations` table, one transaction per migration, reversible steps.
+
+## Queues
+
+Laravel copies the dispatcher's context into each job, so a job dispatched in a tenant context
+runs with that tenant and `scoped()` queries just work. Add `InitializeTenancyForJob::<T>::using()`
+to a job's middleware to reload the tenant, run its bootstrappers (the database connection) and
+dispatch the events. Dispatch inside `central(..)` for a central job.
+
+## Cache, storage, Redis
+
+- Cache: register the `tenancy` cache store and make it the default; with
+  `CacheTenancyBootstrapper` keys are prefixed per tenant:
+  `config.cache.add_store("tenant", StoreConfig::custom("tenancy").settings(TenantAwareStoreSettings { store: "redis".into() }))`.
+- Storage: `filesystem::disk("local")` is rooted in `{root}/tenant{key}` while the bootstrapper
+  is active; `create_tenant_storage`, `delete_tenant_storage`, storage symlinks and the
+  `tenant_asset` handler mirror v4.
+- Redis: `cache::redis_key(key)` prefixes keys with `RedisTenancyBootstrapper`.
+
+## More features
+
+- **Pending tenants**: `Tenant::create_pending`, `Tenant::pull_pending_or_create`,
+  `pending::pull_pending::<T>()`, `pending::clear_pending::<T>()` (`HasPending`).
+- **Maintenance mode**: `maintenance::put_down(id, MaintenanceMode { secret, except, … })`,
+  `bring_up(id)` and the `CheckTenantForMaintenanceMode` middleware.
+- **Impersonation**: `impersonation::impersonate(tenant, user_id, redirect, remember)` and
+  `make_response(token, ttl, &auth, &session, find_user)` on a tenant route.
+- **Resource syncing**: `resource_syncing::{SyncMaster, Syncable}` with `attach`, `detach`,
+  `central_saved`, `tenant_saved` and `central_deleted` over the `tenant_resources` pivot.
+- **Events**: tenancy lifecycle, `TenantCreated/Updated/Deleted`, `DomainChanged`, database
+  (`DatabaseCreated`, `DatabaseMigrated`, …), pending, maintenance, storage symlinks, syncing.
+
+## Commands
+
+`tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:rollback [--step]`,
+`tenants:seed`, `tenants:down`, `tenants:up`, `tenants:pending-create`, `tenants:pending-clear`,
+`tenants:rls`, `tenants:purge-impersonation-tokens`, with `--tenants`, `--skip-tenants`,
+`--with-pending` and `--skip-failing`.
+
+## Not ported, and why
+
+| v4 | Reason |
+| --- | --- |
+| Global `TenantScope` | No global scopes in laravel-rust: use `scoped()` or RLS |
+| `tenants:run`, `tenants:tinker`, `tenants:dump`, `--processes` | No public API to call one command from another; no tinker/schema dump per connection |
+| `RootUrlBootstrapper`, `UrlGeneratorBootstrapper` | URL root and route defaults can't change per context |
+| `TenantConfigBootstrapper`, `MailConfigBootstrapper`, `LogChannelBootstrapper`, `BroadcastingConfigBootstrapper`, `BroadcastChannelPrefixBootstrapper` | Config, mailers, log channels and broadcasting are fixed at boot (logs already carry `tenant_id`) |
+| `CacheTagsBootstrapper` | The cache has no tags |
+| `DatabaseCacheBootstrapper` | The database cache store's connection is fixed at boot |
+| `PersistentQueueTenancyBootstrapper` | Context propagation already covers it |
+| `CreatingTenant`, `SavingTenant`, `DeletingTenant` (and domain twins) | laravel-rust only has `Created`/`Updated`/`Deleted` model events |
+| `MicrosoftSQLDatabaseManager` | laravel-rust has no SQL Server driver |
+| `DisallowSqliteAttach`, `TelescopeTags`, `ViteBundler`, Fortify/Scout integrations | No equivalent API or package |
+| Non-UUID tenant keys, ID generators | Tenant keys are UUIDs (v7 by default) |
 
 ## Development
 
@@ -185,8 +266,12 @@ Not yet:
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+# PostgreSQL managers and RLS against a server:
+TENANCY_TEST_POSTGRES_URL=postgres://… cargo test --no-default-features --features database-postgres --test postgres -- --ignored --test-threads=1
 ```
 
 ## License
 
 MIT
+
+[`TenantModel`]: https://docs.rs/laravel-tenancy/latest/laravel_tenancy/trait.TenantModel.html
