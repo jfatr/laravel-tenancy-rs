@@ -139,17 +139,19 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
     for step in steps {
         match step {
             PipelineStep::CreateDatabase => {
-                crate::database::create_database(tenant).await?;
+                Box::pin(crate::database::create_database(tenant)).await?;
             }
             PipelineStep::MigrateDatabase => {
                 let tenant = refreshed(tenant).await?;
-                crate::database::migrate_database(&tenant).await?;
+                Box::pin(crate::database::migrate_database(&tenant)).await?;
             }
             PipelineStep::SeedDatabase => {
                 let tenant = refreshed(tenant).await?;
-                crate::database::seed_database(&tenant).await?;
+                Box::pin(crate::database::seed_database(&tenant)).await?;
             }
-            PipelineStep::DeleteDatabase => crate::database::delete_database(tenant).await?,
+            PipelineStep::DeleteDatabase => {
+                Box::pin(crate::database::delete_database(tenant)).await?
+            }
             PipelineStep::DeleteDomains => {
                 let domains = Domain::central_query()
                     .filter(Domain::tenant_id.eq(tenant.id))
@@ -161,7 +163,12 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
                         .filter(Domain::id.eq(domain.id))
                         .delete()
                         .await?;
-                    domain_changed(domain.domain, tenant.id, DomainChange::Deleted).await?;
+                    Box::pin(domain_changed(
+                        domain.domain,
+                        tenant.id,
+                        DomainChange::Deleted,
+                    ))
+                    .await?;
                 }
             }
             PipelineStep::CreateStorage => crate::filesystem::create_tenant_storage(tenant)?,
@@ -214,7 +221,7 @@ async fn dispatch_pipeline(tenant: CurrentTenant, steps: Vec<PipelineStep>) -> l
         crate::central(async || RunTenantPipeline { tenant, steps }.dispatch().await).await??;
         Ok(())
     } else {
-        run_pipeline(&tenant, &steps).await
+        Box::pin(run_pipeline(&tenant, &steps)).await
     }
 }
 

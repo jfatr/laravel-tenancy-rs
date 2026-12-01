@@ -77,13 +77,13 @@ impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
             });
         let events = app.events();
         events.listen(|event: Event<Created<T>>| async move {
-            lifecycle::tenant_created(event.model.to_current()?).await
+            Box::pin(lifecycle::tenant_created(event.model.to_current()?)).await
         });
         events.listen(|event: Event<Updated<T>>| async move {
             lifecycle::tenant_updated(event.model.to_current()?).await
         });
         events.listen(|event: Event<Deleted<T>>| async move {
-            lifecycle::tenant_deleted(event.model.to_current()?).await
+            Box::pin(lifecycle::tenant_deleted(event.model.to_current()?)).await
         });
         events.listen(|event: Event<Created<Domain>>| async move {
             lifecycle::domain_changed(

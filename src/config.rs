@@ -137,6 +137,13 @@ impl TenancyConfig {
         self
     }
 
+    /// Set the tenant pipelines.
+    #[must_use]
+    pub fn pipelines(mut self, pipelines: crate::lifecycle::Pipelines) -> Self {
+        self.pipelines = pipelines;
+        self
+    }
+
     /// Add a bootstrapper after the ones already configured.
     #[must_use]
     pub fn bootstrapper(mut self, bootstrapper: impl TenancyBootstrapper) -> Self {

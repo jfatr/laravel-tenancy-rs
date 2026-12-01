@@ -161,12 +161,12 @@ pub async fn initialize_current(tenant: CurrentTenant) -> laravel::Result<()> {
     if tenant_id() == Some(tenant.id) {
         return Ok(());
     }
-    end().await?;
+    Box::pin(end()).await?;
 
     set_tenant(&tenant);
     context::add_hidden(BOOTSTRAPPED, Vec::<String>::new());
-    if let Err(error) = bootstrap(&tenant).await {
-        revert_bootstrappers(&tenant).await.ok();
+    if let Err(error) = Box::pin(bootstrap(&tenant)).await {
+        Box::pin(revert_bootstrappers(&tenant)).await.ok();
         clear();
         return Err(error);
     }
@@ -248,7 +248,7 @@ pub async fn end() -> laravel::Result<()> {
         }
         .dispatch()
         .await?;
-        revert_bootstrappers(&tenant).await?;
+        Box::pin(revert_bootstrappers(&tenant)).await?;
         TenancyEnded {
             tenant: tenant.clone(),
         }
@@ -309,8 +309,8 @@ impl Drop for Restore {
 
 async fn restore(previous: Option<Snapshot>) -> laravel::Result<()> {
     match previous {
-        Some(previous) => initialize_current(previous.tenant).await,
-        None => end().await,
+        Some(previous) => Box::pin(initialize_current(previous.tenant)).await,
+        None => Box::pin(end()).await,
     }
 }
 
@@ -336,8 +336,8 @@ where
     Fut: Future,
 {
     let guard = Restore::new();
-    initialize(tenant).await?;
-    let output = crate::database::scoped(callback()).await;
+    Box::pin(initialize(tenant)).await?;
+    let output = Box::pin(crate::database::scoped(callback())).await;
     restore(guard.disarm()).await?;
     Ok(output)
 }
@@ -352,8 +352,8 @@ where
     Fut: Future,
 {
     let guard = Restore::new();
-    initialize_current(tenant).await?;
-    let output = crate::database::scoped(callback()).await;
+    Box::pin(initialize_current(tenant)).await?;
+    let output = Box::pin(crate::database::scoped(callback())).await;
     restore(guard.disarm()).await?;
     Ok(output)
 }
@@ -376,7 +376,7 @@ where
     let guard = Restore::new();
     for tenant in tenants {
         initialize(&tenant).await?;
-        crate::database::scoped(callback(tenant)).await?;
+        Box::pin(crate::database::scoped(callback(tenant))).await?;
     }
     restore(guard.disarm()).await
 }
@@ -397,7 +397,7 @@ where
 {
     let guard = Restore::new();
     end().await?;
-    let output = crate::database::scoped(callback()).await;
+    let output = Box::pin(crate::database::scoped(callback())).await;
     restore(guard.disarm()).await?;
     Ok(output)
 }

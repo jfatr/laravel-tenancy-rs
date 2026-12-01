@@ -303,9 +303,9 @@ where
     let database = TenantDatabase::of(tenant)?;
     let name = database.register()?;
     let connection = laravel::db::connection(&name)?;
-    run_current(tenant.clone(), async || {
+    Box::pin(run_current(tenant.clone(), async || {
         laravel::db::using_connection(name.clone(), work(connection)).await
-    })
+    }))
     .await?
 }
 
