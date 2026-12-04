@@ -19,7 +19,7 @@ const TENANT: &str = "tenancy.tenant";
 /// Hidden context key holding the names of the bootstrappers that ran for the current tenant.
 const BOOTSTRAPPED: &str = "tenancy.bootstrapped";
 /// Logged context key, so every log line carries the tenant.
-const LOGGED_TENANT_ID: &str = "tenant_id";
+pub(crate) const LOGGED_TENANT_ID: &str = "tenant_id";
 /// Hidden context key marking a context that left the [process tenant](boot_process_tenant).
 const CENTRAL: &str = "tenancy.central";
 /// Hidden context key holding the tenant an empty context falls back to inside a scoped block of a

@@ -18,6 +18,7 @@ pub mod filesystem;
 mod identification;
 pub mod impersonation;
 pub mod lifecycle;
+pub mod logs;
 pub mod maintenance;
 mod models;
 pub mod pending;

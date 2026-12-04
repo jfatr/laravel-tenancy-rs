@@ -258,6 +258,31 @@ carries their keys and loads them in the handler.
   `tenant_asset` handler mirror v4.
 - Redis: `cache::redis_key(key)` prefixes keys with `RedisTenancyBootstrapper`.
 
+## Logs
+
+Every log line written while a tenant is current carries `tenant_id` in its context. Log
+channels are fixed at boot, so instead of v4's `LogChannelBootstrapper` the `logs` module adds an
+opt-in `tracing` layer that also copies tenant lines into one JSON-lines file per tenant and day;
+the application's channels still get every line, and central lines go only to them:
+
+```rust,ignore
+use laravel_tenancy::logs::TenantLogs;
+
+Application::configure().with_logging(|logging, config| {
+    // {base_path}/storage/logs/tenants/{tenant id}/{YYYY-MM-DD}.log (UTC dates)
+    logging.layer(TenantLogs::from_config(config).layer());
+    // or TenantLogs::new(dir), or TenantLogs::in_tenant_storage(config) for
+    // {base_path}/storage/tenant{id}/logs/, with .level(LevelFilter::DEBUG) and .max_open_files(n)
+});
+```
+
+A background thread writes the lines, keeping the most recently used files open; `logs::flush()`
+waits for it. Add `PipelineStep::DeleteLogs` to the `deleted` pipeline to delete a tenant's log
+files with it (`DeleteStorage` closes them first when they live in the tenant's storage).
+Tenancy opens no `tenant` span itself, because the context field already marks the lines; to
+export the tenant with OpenTelemetry spans, or to route a task spawned outside the application's
+context, instrument it with `logs::span()`.
+
 ## More features
 
 - **Pending tenants**: `Tenant::create_pending`, `Tenant::pull_pending_or_create`,
@@ -418,7 +443,7 @@ temporary directory or database.
 | Global `TenantScope` | No global scopes in laravel-rust: use `scoped()` or RLS |
 | `tenants:tinker`, `tenants:dump` | No REPL in Rust; schema dumps go through laravel-rust's internal `Migrator` |
 | `RootUrlBootstrapper`, `UrlGeneratorBootstrapper` | URL root and route defaults can't change per context |
-| `TenantConfigBootstrapper`, `MailConfigBootstrapper`, `LogChannelBootstrapper`, `BroadcastingConfigBootstrapper`, `BroadcastChannelPrefixBootstrapper` | Config, mailers, log channels and broadcasting are fixed at boot (logs already carry `tenant_id`) |
+| `TenantConfigBootstrapper`, `MailConfigBootstrapper`, `BroadcastingConfigBootstrapper`, `BroadcastChannelPrefixBootstrapper` | Config, mailers and broadcasting are fixed at boot (see [Logs](#logs) for `LogChannelBootstrapper`) |
 | `CacheTagsBootstrapper` | The cache has no tags |
 | `DatabaseCacheBootstrapper` | The database cache store's connection is fixed at boot |
 | `PersistentQueueTenancyBootstrapper` | Context propagation already covers it |

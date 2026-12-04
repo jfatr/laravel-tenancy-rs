@@ -67,6 +67,8 @@ pub enum PipelineStep {
     CreateStorage,
     /// `Jobs\DeleteTenantStorage`.
     DeleteStorage,
+    /// Delete the tenant's [log files](crate::logs).
+    DeleteLogs,
     /// A step registered with [`Pipelines::step`].
     Custom(String),
 }
@@ -176,7 +178,12 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
                 }
             }
             PipelineStep::CreateStorage => crate::filesystem::create_tenant_storage(tenant)?,
-            PipelineStep::DeleteStorage => crate::filesystem::delete_tenant_storage(tenant)?,
+            PipelineStep::DeleteStorage => {
+                // Logs kept in the tenant's storage would otherwise go to a deleted file.
+                crate::logs::close(tenant.id);
+                crate::filesystem::delete_tenant_storage(tenant)?;
+            }
+            PipelineStep::DeleteLogs => crate::logs::delete_tenant_logs(tenant.id)?,
             PipelineStep::Custom(name) => {
                 let step = TenancyConfig::current()
                     .pipelines
