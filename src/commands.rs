@@ -13,7 +13,7 @@
 //! shared by every future of the context, so two tenants can't be current in one command at once.
 
 use crate::{CurrentTenant, Domain, TenancyConfig, TenantId, database, maintenance};
-use laravel::console::{Console, clap, command};
+use laravel::console::{Console, Verbosity, clap, command};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 
@@ -37,13 +37,15 @@ impl TenantOptions {
     /// # Errors
     /// Returns database errors.
     pub async fn tenants(&self) -> laravel::Result<Vec<CurrentTenant>> {
-        let all = TenancyConfig::current()
-            .model
-            .all(self.with_pending)
-            .await?;
-        Ok(all
+        let model = TenancyConfig::current().model;
+        // `--tenants` filters in the query: a tenant's process (`--tenants <id>`) reads one row.
+        let selected = if self.tenants.is_empty() {
+            model.all(self.with_pending).await?
+        } else {
+            model.only(&self.tenants, self.with_pending).await?
+        };
+        Ok(selected
             .into_iter()
-            .filter(|tenant| self.tenants.is_empty() || self.tenants.contains(&tenant.id))
             .filter(|tenant| !self.skip_tenants.contains(&tenant.id))
             .collect())
     }
@@ -72,13 +74,23 @@ struct Processes {
 }
 
 impl Processes {
+    /// `verbosity` is the parent's, passed on so `-q` and `-v` reach every tenant's process.
     fn new(
         processes: &ProcessOptions,
+        verbosity: Verbosity,
         command: &str,
         options: &TenantOptions,
         extra: impl IntoIterator<Item = String>,
     ) -> Self {
         let mut arguments = vec![command.to_owned()];
+        let verbosity = match verbosity {
+            Verbosity::Quiet => Some("-q"),
+            Verbosity::Normal => None,
+            Verbosity::Verbose => Some("-v"),
+            Verbosity::VeryVerbose => Some("-vv"),
+            Verbosity::Debug => Some("-vvv"),
+        };
+        arguments.extend(verbosity.map(str::to_owned));
         if options.with_pending {
             arguments.push("--with-pending".into());
         }
@@ -218,8 +230,17 @@ async fn for_each_process(
             Ok(output) => {
                 // The console writes status lines (`info`, `error`) to stderr and the rest to
                 // stdout; the two streams can't be interleaved again, so status comes first.
+                // Plain stderr doesn't say which lines were errors: a failed tenant's are shown
+                // as errors, and so is everything under `-q` (the process got `-q` too, so what it
+                // wrote there is what it reports even then); otherwise they are status lines.
+                let errors = !output.status.success() || console.is_quiet();
                 for line in output.stderr.lines().filter(|line| !line.trim().is_empty()) {
-                    console.error(format!("[{tenant}] {}", line.trim_start()));
+                    let line = format!("[{tenant}] {}", line.trim_start());
+                    if errors {
+                        console.error(line);
+                    } else {
+                        console.info(line);
+                    }
                 }
                 for line in output.stdout.lines().filter(|line| !line.trim().is_empty()) {
                     console.line(format!("[{tenant}] {}", line.trim_start()));
@@ -305,6 +326,7 @@ pub struct MigrateTenants {
 #[command]
 impl MigrateTenants {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let verbosity = console.verbosity();
         for_each(
             console,
             &self.options,
@@ -312,6 +334,7 @@ impl MigrateTenants {
             "Migrating",
             Some(Processes::new(
                 &self.processes,
+                verbosity,
                 "tenants:migrate",
                 &self.options,
                 [],
@@ -347,6 +370,7 @@ pub struct MigrateFreshTenants {
 #[command]
 impl MigrateFreshTenants {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let verbosity = console.verbosity();
         for_each(
             console,
             &self.options,
@@ -354,6 +378,7 @@ impl MigrateFreshTenants {
             "Refreshing",
             Some(Processes::new(
                 &self.processes,
+                verbosity,
                 "tenants:migrate-fresh",
                 &self.options,
                 [],
@@ -390,6 +415,7 @@ pub struct RollbackTenants {
 impl RollbackTenants {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
         let step = self.step;
+        let verbosity = console.verbosity();
         for_each(
             console,
             &self.options,
@@ -397,6 +423,7 @@ impl RollbackTenants {
             "Rolling back",
             Some(Processes::new(
                 &self.processes,
+                verbosity,
                 "tenants:rollback",
                 &self.options,
                 step.map(|step| ["--step".to_owned(), step.to_string()])
@@ -428,7 +455,13 @@ pub struct SeedTenants {
 #[command]
 impl SeedTenants {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
-        let processes = Processes::new(&self.processes, "tenants:seed", &self.options, []);
+        let processes = Processes::new(
+            &self.processes,
+            console.verbosity(),
+            "tenants:seed",
+            &self.options,
+            [],
+        );
         for_each(
             console,
             &self.options,

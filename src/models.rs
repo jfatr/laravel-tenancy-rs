@@ -108,6 +108,8 @@ pub trait HasPending: TenantModel {
 
 /// A lookup that may find a tenant.
 type Found = BoxFuture<'static, laravel::Result<Option<CurrentTenant>>>;
+/// A lookup of several tenants.
+type FoundAll = BoxFuture<'static, laravel::Result<Vec<CurrentTenant>>>;
 
 /// A type-erased handle to the application's tenant model, so jobs, commands, pipelines and
 /// bootstrappers work without naming it. Register it with [`TenancyConfig::model`].
@@ -121,7 +123,8 @@ pub struct TenantModelHandle {
     pub name: &'static str,
     find: fn(TenantId) -> Found,
     find_by: fn(String, String) -> Found,
-    all: fn(bool) -> BoxFuture<'static, laravel::Result<Vec<CurrentTenant>>>,
+    /// Every tenant, or only the listed ones, with or without pending tenants, in key order.
+    all: fn(bool, Option<Vec<TenantId>>) -> FoundAll,
     write_internal:
         fn(TenantId, Map<String, Value>) -> BoxFuture<'static, laravel::Result<CurrentTenant>>,
     pull_pending: Option<fn() -> Found>,
@@ -169,9 +172,13 @@ impl TenantModelHandle {
                     Ok(tenant.map(|tenant| tenant.to_current()).transpose()?)
                 })
             },
-            all: |_include_pending| {
+            all: |_include_pending, ids| {
                 Box::pin(async move {
-                    let tenants = T::central_query().order_by(T::META.key).get().await?;
+                    let mut query = T::central_query();
+                    if let Some(ids) = ids {
+                        query = query.filter(T::META.key.is_in(ids));
+                    }
+                    let tenants = query.order_by(T::META.key).get().await?;
                     Ok(tenants
                         .iter()
                         .map(TenantModel::to_current)
@@ -196,13 +203,16 @@ impl TenantModelHandle {
     #[must_use]
     pub fn with_pending<T: HasPending>() -> Self {
         Self {
-            all: |include_pending| {
+            all: |include_pending, ids| {
                 Box::pin(async move {
-                    let query = if include_pending {
+                    let mut query = if include_pending {
                         T::central_query()
                     } else {
                         T::without_pending()
                     };
+                    if let Some(ids) = ids {
+                        query = query.filter(T::META.key.is_in(ids));
+                    }
                     let tenants = query.order_by(T::META.key).get().await?;
                     Ok(tenants
                         .iter()
@@ -240,7 +250,31 @@ impl TenantModelHandle {
     /// # Errors
     /// Returns database errors.
     pub async fn all(&self, include_pending: bool) -> laravel::Result<Vec<CurrentTenant>> {
-        (self.all)(include_pending).await
+        (self.all)(include_pending, None).await
+    }
+
+    /// The tenants of `ids` that exist, in key order, pending ones only with `include_pending`
+    /// (as [`all`](Self::all) filtered by `ids`, but in the query).
+    ///
+    /// # Errors
+    /// Returns database errors.
+    pub async fn only(
+        &self,
+        ids: &[TenantId],
+        include_pending: bool,
+    ) -> laravel::Result<Vec<CurrentTenant>> {
+        /// Ids per query: one bound parameter each, under every SQLite default limit (999 before
+        /// 3.32, 32 766 since).
+        const CHUNK: usize = 500;
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        // Chunks of sorted ids, each queried in key order, so the result stays in key order.
+        let mut tenants = Vec::new();
+        for chunk in ids.chunks(CHUNK) {
+            tenants.extend((self.all)(include_pending, Some(chunk.to_vec())).await?);
+        }
+        Ok(tenants)
     }
 
     /// Persist internal attributes and return the updated tenant.

@@ -1,0 +1,56 @@
+//! Selecting tenants by id (`TenantModelHandle::only`), whatever the number of ids.
+#![allow(missing_docs)]
+
+use laravel::{Application, db::Json, model::create, testing::prelude::*};
+use laravel_tenancy::{TenancyConfig, Tenant, TenantId, TenantModelHandle};
+
+laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
+
+#[laravel::test]
+async fn only_selects_tenants_from_more_ids_than_sqlite_binds_at_once() -> laravel::Result<()> {
+    let directory = tempfile::tempdir().unwrap();
+    let app = Application::configure()
+        .for_testing(directory.path())
+        .with_env("APP_URL", "http://support.test")
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env(
+            "DATABASE_URL",
+            format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("central.sqlite").display()
+            ),
+        )
+        .with_providers(|providers| {
+            providers.add(laravel_tenancy::service_provider());
+        })
+        .with_config(|config, _| {
+            config.set(TenancyConfig::default().central_domains(["support.test"]));
+        })
+        .with_migrations(central_migrations())
+        .create();
+    app.command("migrate --no-interaction")
+        .await
+        .assert_successful();
+
+    let selected = app
+        .scope(async || {
+            let tenant = create!(Tenant {
+                data: Json(serde_json::json!({ "name": "Acme" }))
+            })
+            .await?;
+            // SQLite binds at most 32 766 parameters in one statement.
+            let mut ids: Vec<TenantId> = (1..=32_767).map(TenantId::from_u128).collect();
+            ids.push(tenant.id);
+            let selected = TenantModelHandle::with_pending::<Tenant>()
+                .only(&ids, false)
+                .await?;
+            Ok::<_, laravel::Error>((tenant.id, selected))
+        })
+        .await?;
+    let (id, selected) = selected;
+    assert_eq!(
+        selected.iter().map(|tenant| tenant.id).collect::<Vec<_>>(),
+        vec![id]
+    );
+    Ok(())
+}

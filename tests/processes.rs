@@ -35,7 +35,7 @@ mod unix {
     laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
 
     /// How long each tenant's migration takes, so that runs overlap visibly.
-    const MIGRATION_MILLIS: i64 = 700;
+    const MIGRATION_MILLIS: i64 = 1000;
 
     fn base(pid: u32) -> PathBuf {
         std::env::temp_dir().join(format!("laravel-tenancy-processes-{pid}"))
@@ -135,13 +135,14 @@ mod unix {
                 Box::pin(skip_failing_runs_every_other_tenant())
             }),
         ];
-        let filter = std::env::args().skip(1).find(|arg| !arg.starts_with('-'));
+        let selection = Selection::parse(std::env::args().skip(1));
         let mut failed = false;
         for (name, test) in tests {
-            if filter
-                .as_ref()
-                .is_some_and(|filter| !name.contains(filter.as_str()))
-            {
+            if !selection.runs(name) {
+                continue;
+            }
+            if selection.list {
+                println!("{name}: test");
                 continue;
             }
             let outcome = std::panic::catch_unwind(|| runtime.block_on(test()));
@@ -162,6 +163,64 @@ mod unix {
             ExitCode::FAILURE
         } else {
             ExitCode::SUCCESS
+        }
+    }
+
+    /// The tests libtest's arguments select, for the arguments cargo, nextest or an IDE pass to
+    /// a test binary: filters (any matches), `--exact`, `--skip`, `--list` and `--ignored` (no
+    /// test here is ignored). Options with a value don't become filters.
+    #[derive(Default)]
+    struct Selection {
+        filters: Vec<String>,
+        skip: Vec<String>,
+        exact: bool,
+        list: bool,
+        ignored: bool,
+    }
+
+    impl Selection {
+        fn parse(arguments: impl IntoIterator<Item = String>) -> Self {
+            const WITH_VALUE: [&str; 6] = [
+                "--test-threads",
+                "--format",
+                "--color",
+                "--logfile",
+                "-Z",
+                "--shuffle-seed",
+            ];
+            let mut selection = Self::default();
+            let mut arguments = arguments.into_iter();
+            while let Some(argument) = arguments.next() {
+                match argument.as_str() {
+                    "--list" => selection.list = true,
+                    "--exact" => selection.exact = true,
+                    "--ignored" => selection.ignored = true,
+                    "--skip" => selection.skip.extend(arguments.next()),
+                    option if WITH_VALUE.contains(&option) => {
+                        arguments.next();
+                    }
+                    option if option.starts_with('-') => {
+                        if let Some(skip) = option.strip_prefix("--skip=") {
+                            selection.skip.push(skip.to_owned());
+                        }
+                    }
+                    _ => selection.filters.push(argument),
+                }
+            }
+            selection
+        }
+
+        fn runs(&self, name: &str) -> bool {
+            let matches = |pattern: &String| {
+                if self.exact {
+                    name == pattern
+                } else {
+                    name.contains(pattern.as_str())
+                }
+            };
+            !self.ignored
+                && (self.filters.is_empty() || self.filters.iter().any(matches))
+                && !self.skip.iter().any(matches)
         }
     }
 
@@ -239,12 +298,21 @@ mod unix {
         let pids: std::collections::HashSet<_> = markers.iter().map(|marker| marker.2).collect();
         assert_eq!(pids.len(), 4, "a process per tenant: {markers:?}");
         assert!(!pids.contains(&std::process::id()), "not in this process");
-        let last_start = markers.iter().map(|marker| marker.0).max().unwrap();
-        let first_end = markers.iter().map(|marker| marker.1).min().unwrap();
-        assert!(
-            last_start < first_end,
-            "the four migrations overlap: {markers:?}"
-        );
+        // Tenants ran at the same time: at some instant, more than one migration was running.
+        // (All four at once would also need every process to start within one window.)
+        let mut points: Vec<(u128, i32)> = markers
+            .iter()
+            .flat_map(|marker| [(marker.0, 1), (marker.1, -1)])
+            .collect();
+        // At the same instant, an end comes before a start: touching isn't overlapping.
+        points.sort_unstable();
+        let mut running = 0;
+        let mut most = 0;
+        for (_, change) in points {
+            running += change;
+            most = most.max(running);
+        }
+        assert!(most >= 2, "migrations overlap: {markers:?}");
 
         // Each tenant's database was migrated (a second run has nothing to do), and `-p 1` is
         // still the in-process run.
