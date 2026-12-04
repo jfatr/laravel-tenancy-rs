@@ -253,6 +253,66 @@ dispatch the events. Dispatch inside `central(..)` for a central job.
 `tenants:rls`, `tenants:purge-impersonation-tokens`, with `--tenants`, `--skip-tenants`,
 `--with-pending` and `--skip-failing`.
 
+## Testing
+
+The `testing` feature adds `laravel_tenancy::testing`. Enable it in your tests only:
+
+```toml
+[dev-dependencies]
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.2", features = ["testing"] }
+```
+
+`refresh_database` rolls back each test's writes on the central database. A tenant database is a
+separate file, database or schema, so the rollback removes the tenant's row and leaves the
+database behind. A later run that reuses the name then fails with "database already exists" in
+an unrelated test. To clean those up, register `testing::service_provider()` in the test
+application. It records every tenant database created while the test runs, and
+`TestTenants::cleanup` / `with_test_tenants` drop the ones still there, including databases of
+tenants that the code under test created.
+
+```rust,ignore
+use laravel::testing::prelude::*;
+use laravel_tenancy::testing::{TenantCommands, TenantRequest, with_test_tenants};
+
+// In the test application:
+//     providers.add(laravel_tenancy::service_provider());
+//     providers.add(laravel_tenancy::testing::service_provider());
+
+#[laravel::test(app = create)]
+async fn tenants_see_their_own_notes(app: Application) -> laravel::Result<()> {
+    with_test_tenants(async |tenants| {
+        // `acme` is a subdomain of the first central domain; `globex.com` a full host.
+        let acme = tenants.create_with_domains(json!({ "name": "Acme" }), ["acme"]).await?;
+        acme.run(async || create!(Note { body: "hello" }).await).await??;
+
+        app.get(acme.url("/notes")).await.assert_ok();        // http://acme.<central>/notes
+        app.get("/notes").on_tenant_host(&acme).await.assert_ok();
+        app.get("/api/notes").for_tenant(acme.id()).await.assert_ok(); // X-Tenant header
+        app.command_for_tenants("tenants:migrate", [acme.id()]).await.assert_successful();
+        Ok(())
+    })
+    .await // the tenants and their databases are gone, whatever the body returned
+}
+```
+
+| Helper | Use |
+|---|---|
+| `TestTenants::create(data)`, `create_with_domains(data, domains)` | Create a `Tenant`. Its `created` pipeline runs. |
+| `TestTenants::track(&model)` | Clean up a tenant created elsewhere, of any tenant model |
+| `TestTenants::cleanup()`, `with_test_tenants(body)` | Delete the tenants, then drop leftover tenant databases |
+| `drop_created_databases()` | Drop every recorded tenant database that still exists |
+| `TestTenant::{id, hosts, host, url, add_domain, run}` | Reach a test tenant |
+| `TenantRequest::{for_tenant, on_tenant_host}` | Name the tenant of a `TestRequest`, by request-data header or host |
+| `TenantCommands::command_for_tenants` | Run a `tenants:*` command with `--tenants <keys>` |
+| `ensure_tenant_database(&tenant, seed)` | Create and migrate a tenant database only if it is missing, for fixtures shared between tests |
+| `fake_tenant(attributes)` | A `CurrentTenant` for unit tests of bootstrappers and listeners, with no database |
+| `assert_tenant(id)`, `assert_central()` | Check the current context |
+
+Cleanup removes a tracked tenant's row with a query and then runs the tenancy side of the
+deletion (cache invalidation, `TenantDeleted`, the `deleted` pipeline). The application's own
+`Deleted<T>` listeners don't run. A body that panics skips cleanup, so give each test its own
+temporary directory or database.
+
 ## Not ported, and why
 
 | v4 | Reason |

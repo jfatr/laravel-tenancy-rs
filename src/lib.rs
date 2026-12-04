@@ -30,6 +30,8 @@ mod schema;
 mod scope;
 pub mod state;
 mod tenancy;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use bootstrapper::{Bootstrappers, BoxFuture, TenancyBootstrapper};
 pub use config::{RequestDataConfig, TenancyConfig};
