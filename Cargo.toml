@@ -27,7 +27,7 @@ laravel = { package = "laravel-rust", version = "0.2", default-features = false 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", default-features = false, features = ["rt"] }
+tokio = { version = "1", default-features = false, features = ["rt", "process"] }
 url = "2"
 
 [dev-dependencies]
@@ -45,3 +45,8 @@ unsafe_code = "forbid"
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 module_name_repetitions = "allow"
+
+# Re-runs itself as the application for each tenant process, so it has no libtest harness.
+[[test]]
+name = "processes"
+harness = false

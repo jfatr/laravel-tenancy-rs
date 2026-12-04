@@ -253,6 +253,36 @@ dispatch the events. Dispatch inside `central(..)` for a central job.
 `tenants:rls`, `tenants:purge-impersonation-tokens`, with `--tenants`, `--skip-tenants`,
 `--with-pending` and `--skip-failing`.
 
+### Several tenants at once: `-p/--processes`
+
+`tenants:migrate`, `tenants:migrate-fresh`, `tenants:rollback` and `tenants:seed` take
+`-p/--processes <N>` (alias `--parallel`), as v4. The default, `1`, runs the tenants one by one in
+the command's own process. With `N > 1` each tenant runs in a process of its own, up to `N` at
+once: the command runs the application's binary again (`current_exe() tenants:migrate --tenants
+<id>`, plus `--step` / `--with-pending`). Each tenant's output is printed when its process ends,
+every line prefixed with `[<tenant id>]`, then the failed tenants are listed. Without
+`--skip-failing`, no tenant starts after the first failure (the running ones finish); with it,
+every tenant runs. The command fails when any tenant failed.
+
+They are processes rather than async tasks because laravel-rust's context values, where the
+current tenant lives, are shared by every future of one command, so two tenants can't be current
+in one process at once. `commands::spawn_for_tenant` runs one tenant's process, for commands of
+your own.
+
+What to check before raising `N`:
+
+- **Binary**: the command must run from the application's binary (`cargo run -- tenants:migrate
+  -p 4` or the built binary). Every process boots the application and reads `.env` again.
+- **Connections**: each process has its own pools, so up to `N` × the pool size of the central
+  connection and of a tenant connection are open at once. Keep that under the server's
+  `max_connections` (PostgreSQL, MySQL).
+- **SQLite**: tenant databases are separate files, so tenants don't block each other. The tenancy code
+  only reads the central database in the tenant processes; a listener, seeder or migration that
+  writes to it from several processes at once can get `database is locked`.
+- **Shared resources**: the processes share the cache, queue and filesystem, as separate
+  `artisan` runs do in v4. Migrations that touch something global (a shared schema, a lock) must
+  be safe to run concurrently.
+
 ## Testing
 
 The `testing` feature adds `laravel_tenancy::testing`. Enable it in your tests only:
@@ -319,7 +349,7 @@ temporary directory or database.
 | v4 | Reason |
 | --- | --- |
 | Global `TenantScope` | No global scopes in laravel-rust: use `scoped()` or RLS |
-| `tenants:run`, `tenants:tinker`, `tenants:dump`, `--processes` | No public API to call one command from another; no tinker/schema dump per connection |
+| `tenants:run`, `tenants:tinker`, `tenants:dump` | No public API to call one command from another; no tinker/schema dump per connection |
 | `RootUrlBootstrapper`, `UrlGeneratorBootstrapper` | URL root and route defaults can't change per context |
 | `TenantConfigBootstrapper`, `MailConfigBootstrapper`, `LogChannelBootstrapper`, `BroadcastingConfigBootstrapper`, `BroadcastChannelPrefixBootstrapper` | Config, mailers, log channels and broadcasting are fixed at boot (logs already carry `tenant_id`) |
 | `CacheTagsBootstrapper` | The cache has no tags |

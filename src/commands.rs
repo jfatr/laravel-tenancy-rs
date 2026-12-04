@@ -5,9 +5,17 @@
 //! command of your own instead.
 //!
 //! [`run_for_multiple`]: crate::run_for_multiple
+//!
+//! `tenants:migrate`, `tenants:migrate-fresh`, `tenants:rollback` and `tenants:seed` take
+//! `-p/--processes <N>` (alias `--parallel`), as stancl/tenancy v4: with `N > 1` each tenant runs
+//! in a process of its own, a new run of this binary (see [`spawn_for_tenant`]), up to `N` at once.
+//! Processes rather than tasks, because a context's values (where the current tenant lives) are
+//! shared by every future of the context, so two tenants can't be current in one command at once.
 
 use crate::{CurrentTenant, Domain, TenancyConfig, TenantId, database, maintenance};
 use laravel::console::{Console, clap, command};
+use std::path::Path;
+use std::process::{ExitStatus, Stdio};
 
 /// Tenant selection shared by the commands (`HasTenantOptions`).
 #[derive(Debug, Clone, clap::Args)]
@@ -41,16 +49,104 @@ impl TenantOptions {
     }
 }
 
+/// How many tenants run at once (`-p/--processes`, as stancl/tenancy v4's `HasProcessesOption`).
+#[derive(Debug, Clone, clap::Args)]
+pub struct ProcessOptions {
+    /// Run this many tenants at once, each in a process of its own. 1 runs them one by one in
+    /// this process.
+    #[arg(
+        short = 'p',
+        long = "processes",
+        visible_alias = "parallel",
+        default_value_t = 1,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    pub processes: u16,
+}
+
+/// The tenant processes of a command: how many run at once, and the command line each one runs
+/// (before `--tenants <id>`).
+struct Processes {
+    count: usize,
+    arguments: Vec<String>,
+}
+
+impl Processes {
+    fn new(
+        processes: &ProcessOptions,
+        command: &str,
+        options: &TenantOptions,
+        extra: impl IntoIterator<Item = String>,
+    ) -> Self {
+        let mut arguments = vec![command.to_owned()];
+        if options.with_pending {
+            arguments.push("--with-pending".into());
+        }
+        arguments.extend(extra);
+        Self {
+            count: usize::from(processes.processes),
+            arguments,
+        }
+    }
+}
+
+/// What a tenant's process printed, and how it exited.
+#[derive(Debug)]
+pub struct TenantProcessOutput {
+    /// The tenant the process ran for.
+    pub tenant: TenantId,
+    /// The process's exit status.
+    pub status: ExitStatus,
+    /// Its standard output.
+    pub stdout: String,
+    /// Its standard error.
+    pub stderr: String,
+}
+
+/// Run `executable` (normally this binary, [`std::env::current_exe`]) for one tenant:
+/// `<executable> <arguments…> --tenants <tenant>`, without standard input and with `NO_COLOR` set,
+/// and wait for it, keeping its output. The process is killed if the returned future is dropped.
+///
+/// # Errors
+/// Returns the error of starting or waiting for the process. A process that fails is not an
+/// error: check [`TenantProcessOutput::status`].
+pub async fn spawn_for_tenant(
+    executable: &Path,
+    arguments: &[String],
+    tenant: TenantId,
+) -> std::io::Result<TenantProcessOutput> {
+    let output = tokio::process::Command::new(executable)
+        .args(arguments)
+        .arg("--tenants")
+        .arg(tenant.to_string())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    Ok(TenantProcessOutput {
+        tenant,
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    })
+}
+
 async fn for_each<F>(
     console: &mut Console,
     options: &TenantOptions,
     skip_failing: bool,
     verb: &str,
+    processes: Option<Processes>,
     mut work: F,
 ) -> laravel::Result<()>
 where
     F: AsyncFnMut(&CurrentTenant) -> laravel::Result<Vec<String>>,
 {
+    if let Some(processes) = processes.filter(|processes| processes.count > 1) {
+        let tenants = options.tenants().await?;
+        return for_each_process(console, tenants, skip_failing, verb, &processes).await;
+    }
     let mut failed = 0;
     for tenant in options.tenants().await? {
         console.info(format!("{verb} tenant {}", tenant.id));
@@ -74,6 +170,98 @@ where
         ));
     }
     Ok(())
+}
+
+/// [`for_each`] with each tenant in a process of its own, up to `processes.count` at once. Each
+/// tenant's output is printed when its process ends, every line prefixed with the tenant's id.
+/// Without `skip_failing`, no tenant starts after the first failure; the running ones finish.
+async fn for_each_process(
+    console: &mut Console,
+    tenants: Vec<CurrentTenant>,
+    skip_failing: bool,
+    verb: &str,
+    processes: &Processes,
+) -> laravel::Result<()> {
+    let executable = std::env::current_exe().map_err(|error| {
+        laravel::abort_with(
+            500,
+            format!("Can't find this binary to run tenants in processes: {error}"),
+        )
+    })?;
+    let total = tenants.len();
+    let mut waiting = tenants.into_iter().map(|tenant| tenant.id);
+    let mut running = tokio::task::JoinSet::new();
+    let start = |running: &mut tokio::task::JoinSet<_>, tenant: TenantId| {
+        let executable = executable.clone();
+        let arguments = processes.arguments.clone();
+        running.spawn(async move {
+            (
+                tenant,
+                spawn_for_tenant(&executable, &arguments, tenant).await,
+            )
+        });
+    };
+    console.info(format!(
+        "{verb} {total} tenant(s), {} at a time.",
+        processes.count.min(total.max(1))
+    ));
+    for tenant in waiting.by_ref().take(processes.count) {
+        start(&mut running, tenant);
+    }
+    let mut failed = Vec::new();
+    let mut finished = 0;
+    while let Some(joined) = running.join_next().await {
+        let (tenant, outcome) =
+            joined.map_err(|error| laravel::abort_with(500, error.to_string()))?;
+        finished += 1;
+        match outcome {
+            Ok(output) => {
+                // The console writes status lines (`info`, `error`) to stderr and the rest to
+                // stdout; the two streams can't be interleaved again, so status comes first.
+                for line in output.stderr.lines().filter(|line| !line.trim().is_empty()) {
+                    console.error(format!("[{tenant}] {}", line.trim_start()));
+                }
+                for line in output.stdout.lines().filter(|line| !line.trim().is_empty()) {
+                    console.line(format!("[{tenant}] {}", line.trim_start()));
+                }
+                if !output.status.success() {
+                    console.error(format!(
+                        "[{tenant}] {verb} failed for tenant {tenant} ({}).",
+                        output.status
+                    ));
+                    failed.push(tenant);
+                }
+            }
+            Err(error) => {
+                console.error(format!(
+                    "[{tenant}] Can't run {}: {error}",
+                    executable.display()
+                ));
+                failed.push(tenant);
+            }
+        }
+        if (failed.is_empty() || skip_failing)
+            && let Some(next) = waiting.next()
+        {
+            start(&mut running, next);
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = failed.iter().map(ToString::to_string).collect();
+    let not_started = total - finished;
+    let not_started = if not_started > 0 {
+        format!(" {not_started} tenant(s) not started.")
+    } else {
+        String::new()
+    };
+    let message = format!(
+        "{} tenant(s) failed: {}.{not_started}",
+        failed.len(),
+        ids.join(", ")
+    );
+    Err(laravel::abort_with(500, message))
 }
 
 /// List tenants and their domains.
@@ -107,6 +295,8 @@ impl ListTenants {
 pub struct MigrateTenants {
     #[command(flatten)]
     options: TenantOptions,
+    #[command(flatten)]
+    processes: ProcessOptions,
     /// Continue with the next tenant when one fails.
     #[arg(long = "skip-failing")]
     skip_failing: bool,
@@ -120,6 +310,12 @@ impl MigrateTenants {
             &self.options,
             self.skip_failing,
             "Migrating",
+            Some(Processes::new(
+                &self.processes,
+                "tenants:migrate",
+                &self.options,
+                [],
+            )),
             async |tenant| {
                 let ran = database::migrate_database(tenant).await?;
                 Ok(if ran.is_empty() {
@@ -141,6 +337,8 @@ impl MigrateTenants {
 pub struct MigrateFreshTenants {
     #[command(flatten)]
     options: TenantOptions,
+    #[command(flatten)]
+    processes: ProcessOptions,
     /// Continue with the next tenant when one fails.
     #[arg(long = "skip-failing")]
     skip_failing: bool,
@@ -154,6 +352,12 @@ impl MigrateFreshTenants {
             &self.options,
             self.skip_failing,
             "Refreshing",
+            Some(Processes::new(
+                &self.processes,
+                "tenants:migrate-fresh",
+                &self.options,
+                [],
+            )),
             async |tenant| {
                 let ran = database::migrate_fresh_database(tenant).await?;
                 Ok(ran
@@ -172,6 +376,8 @@ impl MigrateFreshTenants {
 pub struct RollbackTenants {
     #[command(flatten)]
     options: TenantOptions,
+    #[command(flatten)]
+    processes: ProcessOptions,
     /// Roll back this many migrations instead of the last batch.
     #[arg(long)]
     step: Option<usize>,
@@ -189,6 +395,14 @@ impl RollbackTenants {
             &self.options,
             self.skip_failing,
             "Rolling back",
+            Some(Processes::new(
+                &self.processes,
+                "tenants:rollback",
+                &self.options,
+                step.map(|step| ["--step".to_owned(), step.to_string()])
+                    .into_iter()
+                    .flatten(),
+            )),
             async move |tenant| {
                 let reverted = database::rollback_database(tenant, 1, step).await?;
                 Ok(reverted
@@ -207,15 +421,25 @@ impl RollbackTenants {
 pub struct SeedTenants {
     #[command(flatten)]
     options: TenantOptions,
+    #[command(flatten)]
+    processes: ProcessOptions,
 }
 
 #[command]
 impl SeedTenants {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
-        for_each(console, &self.options, false, "Seeding", async |tenant| {
-            database::seed_database(tenant).await?;
-            Ok(vec!["Seeded.".into()])
-        })
+        let processes = Processes::new(&self.processes, "tenants:seed", &self.options, []);
+        for_each(
+            console,
+            &self.options,
+            false,
+            "Seeding",
+            Some(processes),
+            async |tenant| {
+                database::seed_database(tenant).await?;
+                Ok(vec!["Seeded.".into()])
+            },
+        )
         .await
     }
 }
@@ -262,6 +486,7 @@ impl DownTenants {
             &self.options,
             false,
             "Putting down",
+            None,
             async move |tenant| {
                 maintenance::put_down(tenant.id.clone(), mode.clone()).await?;
                 Ok(vec!["Tenant is now in maintenance mode.".into()])
@@ -287,6 +512,7 @@ impl UpTenants {
             &self.options,
             false,
             "Bringing up",
+            None,
             async |tenant| {
                 maintenance::bring_up(tenant.id.clone()).await?;
                 Ok(vec!["Tenant is now live.".into()])
