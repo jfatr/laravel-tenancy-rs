@@ -421,4 +421,4 @@ TENANCY_TEST_POSTGRES_URL=postgres://… cargo test --no-default-features --feat
 
 MIT
 
-[`TenantModel`]: https://docs.rs/laravel-tenancy/latest/laravel_tenancy/trait.TenantModel.html
+[`TenantModel`]: https://docs.rs/laravel-tenancy-rs/latest/laravel_tenancy/trait.TenantModel.html

@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  # Cargo.lock pins laravel-rust 0.2.0, the oldest release the `0.2` requirement accepts,
+  # so these jobs (all `--locked`) test the minimal supported laravel-rust.
+  check:
+    name: clippy + test (${{ matrix.driver }}, laravel-rust locked 0.2.0)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - driver: sqlite
+            features: ""
+          - driver: postgres
+            features: --no-default-features --features database-postgres
+          - driver: mysql
+            features: --no-default-features --features database-mysql
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.driver }}
+      - name: Check that laravel-rust is locked to 0.2.0
+        run: cargo tree --locked -i laravel-rust ${{ matrix.features }} --depth 0 | grep -q 'laravel-rust v0.2.0'
+      - run: cargo clippy --locked --all-targets ${{ matrix.features }} -- -D warnings
+      - run: cargo test --locked ${{ matrix.features }}
+
+  # PostgreSQL managers, user-per-tenant and row-level security against a real server
+  # (the ignored tests in tests/postgres.rs; see the README's Development section).
+  postgres:
+    name: PostgreSQL ${{ matrix.postgres }} server suite
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["17"]
+    services:
+      postgres:
+        image: postgres:${{ matrix.postgres }}
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: tenancy_central
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TENANCY_TEST_POSTGRES_URL: postgres://postgres:secret@127.0.0.1:5432/tenancy_central
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: postgres
+      - run: >-
+          cargo test --locked --no-default-features --features database-postgres
+          --test postgres -- --ignored --test-threads=1
+
+  # The newest semver-compatible dependencies (laravel-rust 0.2.x and everything else), so a
+  # new laravel-rust patch release that breaks the crate shows up here rather than in users'
+  # builds.
+  latest-deps:
+    name: test (${{ matrix.driver }}, latest laravel-rust 0.2.x)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - driver: sqlite
+            features: ""
+          - driver: postgres
+            features: --no-default-features --features database-postgres
+          - driver: mysql
+            features: --no-default-features --features database-mysql
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: latest-${{ matrix.driver }}
+      - run: cargo update
+      - run: cargo tree -i laravel-rust ${{ matrix.features }} --depth 0
+      - run: cargo test ${{ matrix.features }}
+
+  # The crate declares rust-version = "1.99"; make sure it still builds there.
+  msrv:
+    name: MSRV (1.99)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - run: cargo check --locked --all-targets
