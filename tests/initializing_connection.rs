@@ -12,6 +12,8 @@ use laravel_tenancy::{
 };
 use std::sync::Mutex;
 
+laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
+
 #[derive(Default)]
 pub struct Seen(Mutex<Vec<String>>);
 
@@ -72,7 +74,7 @@ async fn listeners_before_bootstrapping_use_the_central_connection_inside_anothe
                 },
             );
         })
-        .with_migrations(laravel::db::migrations!("tests/central_migrations"))
+        .with_migrations(central_migrations())
         .create();
     app.command("migrate --no-interaction")
         .await

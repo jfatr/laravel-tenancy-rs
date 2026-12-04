@@ -6,6 +6,8 @@ use laravel::{Application, event::Event, testing::prelude::*};
 use laravel_tenancy::{TenancyConfig, Tenant, lifecycle::TenantUpdated};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
 static FAIL: AtomicBool = AtomicBool::new(false);
 
 #[laravel::test]
@@ -42,7 +44,7 @@ async fn a_recovered_pull_returns_the_committed_tenant_with_a_read_replica() -> 
                 Ok(())
             });
         })
-        .with_migrations(laravel::db::migrations!("tests/migrations"))
+        .with_migrations(migrations())
         .create();
     app.command("migrate --no-interaction")
         .await

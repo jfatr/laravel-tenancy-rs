@@ -19,6 +19,8 @@ use serde::Deserialize;
 use std::sync::Mutex;
 use tempfile::TempDir;
 
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
 pub const CENTRAL: &str = "support.test";
 
 #[model(hooks)]
@@ -147,7 +149,7 @@ pub fn application(directory: &TempDir) -> Application {
                 },
             );
         })
-        .with_migrations(laravel::db::migrations!("tests/migrations"))
+        .with_migrations(migrations())
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route

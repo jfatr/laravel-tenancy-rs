@@ -21,6 +21,8 @@ use laravel_tenancy::{
 use std::sync::Mutex;
 use tempfile::TempDir;
 
+laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
+
 mod tenant_schema {
     use laravel::db::AnyTransaction;
 
@@ -204,7 +206,7 @@ fn application(directory: &TempDir) -> Application {
                 audit.push(format!("created {}", event.tenant_id()));
             });
         })
-        .with_migrations(laravel::db::migrations!("tests/central_migrations"))
+        .with_migrations(central_migrations())
         .with_routing(|routing, _| {
             routing.web(|route| {
                 route

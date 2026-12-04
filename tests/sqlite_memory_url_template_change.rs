@@ -18,6 +18,8 @@ use laravel_tenancy::{
     lifecycle::{PipelineStep, Pipelines},
 };
 
+laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
+
 /// SQLite's own manager, but the in-memory database is named with sqlx's `//:memory:` form.
 struct MemoryUrlManager;
 
@@ -90,7 +92,7 @@ async fn replacing_the_template_keeps_a_sqlite_memory_url_tenant_database() -> l
                     }),
             );
         })
-        .with_migrations(laravel::db::migrations!("tests/central_migrations"))
+        .with_migrations(central_migrations())
         .create();
     app.command("migrate --no-interaction")
         .await

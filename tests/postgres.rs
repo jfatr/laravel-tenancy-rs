@@ -25,6 +25,8 @@ use laravel_tenancy::{
 };
 use tempfile::TempDir;
 
+laravel::db::migrations!(fn postgres_migrations = "tests/postgres_migrations");
+
 mod tenant_schema {
     pub async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
         tx.schema()
@@ -106,7 +108,7 @@ fn application(directory: &TempDir, mode: Mode) -> Application {
                 }
             });
         })
-        .with_migrations(laravel::db::migrations!("tests/postgres_migrations"))
+        .with_migrations(postgres_migrations())
         .create()
 }
 

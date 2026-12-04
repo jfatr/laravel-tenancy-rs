@@ -6,6 +6,8 @@ use laravel::{Application, event::Event, testing::prelude::*};
 use laravel_tenancy::{HasPending, TenancyConfig, Tenant, lifecycle::TenantUpdated};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
 static FAIL: AtomicBool = AtomicBool::new(true);
 
 #[laravel::test]
@@ -36,7 +38,7 @@ async fn a_failed_pull_keeps_the_pending_tenant_or_returns_it() -> laravel::Resu
                 Ok(())
             });
         })
-        .with_migrations(laravel::db::migrations!("tests/migrations"))
+        .with_migrations(migrations())
         .create();
     app.command("migrate --no-interaction")
         .await

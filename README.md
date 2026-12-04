@@ -1,6 +1,6 @@
 # laravel-tenancy
 
-Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.1),
+Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.2),
 a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased `dev-master`).
 
 - **Single-database tenancy**: `tenant_id` columns, scoped queries, PostgreSQL row-level security.
@@ -15,13 +15,13 @@ a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.1", features = ["database-postgres"] }
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.1", default-features = false, features = ["database-postgres"] }
+laravel = { package = "laravel-rust", version = "0.2", features = ["database-postgres"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.2", default-features = false, features = ["database-postgres"] }
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
 uses (`database-sqlite`, `database-postgres`, `database-mysql`). `laravel-rust` is a caret
-dependency (`0.1`), so the crate combines with any 0.1.x application.
+dependency (`0.2`), so the crate combines with any 0.2.x application.
 
 ## Quick start (single database)
 

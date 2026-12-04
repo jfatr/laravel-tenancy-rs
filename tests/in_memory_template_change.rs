@@ -8,6 +8,8 @@ use laravel_tenancy::{
     lifecycle::{PipelineStep, Pipelines},
 };
 
+laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
+
 #[laravel::test]
 async fn replacing_the_template_keeps_an_in_memory_tenant_database() -> laravel::Result<()> {
     let directory = tempfile::tempdir().unwrap();
@@ -41,7 +43,7 @@ async fn replacing_the_template_keeps_an_in_memory_tenant_database() -> laravel:
                     }),
             );
         })
-        .with_migrations(laravel::db::migrations!("tests/central_migrations"))
+        .with_migrations(central_migrations())
         .create();
     app.command("migrate --no-interaction")
         .await

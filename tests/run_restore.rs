@@ -8,6 +8,8 @@ use laravel::{
 use laravel_tenancy::{EndingTenancy, TenancyConfig, Tenant, TenantId};
 use std::sync::Mutex;
 
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
 /// The tenant whose `EndingTenancy` listener fails.
 #[derive(Default)]
 pub struct FailEnding(Mutex<Option<TenantId>>);
@@ -45,7 +47,7 @@ async fn run_restores_the_previous_tenant_when_ending_the_inner_one_fails() -> l
                 },
             );
         })
-        .with_migrations(laravel::db::migrations!("tests/migrations"))
+        .with_migrations(migrations())
         .create();
     app.command("migrate --no-interaction")
         .await

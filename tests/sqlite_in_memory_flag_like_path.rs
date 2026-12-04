@@ -9,6 +9,8 @@ use laravel_tenancy::{
     lifecycle::{PipelineStep, Pipelines},
 };
 
+laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
+
 #[laravel::test]
 async fn a_disk_database_in_an_in_memory_flag_directory_follows_template() -> laravel::Result<()> {
     let directory = tempfile::tempdir().unwrap();
@@ -42,7 +44,7 @@ async fn a_disk_database_in_an_in_memory_flag_directory_follows_template() -> la
                     }),
             );
         })
-        .with_migrations(laravel::db::migrations!("tests/central_migrations"))
+        .with_migrations(central_migrations())
         .create();
     app.command("migrate --no-interaction")
         .await

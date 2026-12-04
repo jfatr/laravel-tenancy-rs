@@ -9,6 +9,8 @@ use laravel_tenancy::{
     TenancyConfig, Tenant, TenantAwareStoreSettings, cache::CacheTenancyBootstrapper,
 };
 
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
 #[laravel::test]
 async fn application_keys_with_any_name_are_prefixed_per_tenant_without_a_cache_prefix()
 -> laravel::Result<()> {
@@ -42,7 +44,7 @@ async fn application_keys_with_any_name_are_prefixed_per_tenant_without_a_cache_
             config.cache.default = "tenant".into();
             config.cache.prefix = String::new();
         })
-        .with_migrations(laravel::db::migrations!("tests/migrations"))
+        .with_migrations(migrations())
         .create();
     app.command("migrate --no-interaction")
         .await

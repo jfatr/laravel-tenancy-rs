@@ -1,6 +1,6 @@
 //! Tenant migrations.
 //!
-//! laravel-rust 0.1 exposes no programmatic migrator and no rollback, and it merges every
+//! laravel-rust 0.2 exposes no programmatic migrator and no rollback, and it merges every
 //! registered migration into one set, so tenant migrations have their own runner. It records
 //! ran migrations in each tenant database's `tenant_migrations` table, runs each migration in a
 //! transaction, and supports rolling back migrations that declare a `down` step.

@@ -29,6 +29,8 @@ use std::sync::{
 };
 use tempfile::TempDir;
 
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
 #[model(hooks)]
 pub struct Issue {
     pub id: i64,
@@ -169,7 +171,7 @@ fn application(directory: &TempDir, cache: bool) -> Application {
                 TenancyEnded
             );
         })
-        .with_migrations(laravel::db::migrations!("tests/migrations"))
+        .with_migrations(migrations())
         .with_routing(|routing, _| {
             routing.web(routes);
         })

@@ -3,6 +3,8 @@
 use laravel::{Application, db::Json, model::create, testing::prelude::*};
 use laravel_tenancy::{TenancyConfig, Tenant};
 
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
 async fn whoami() -> String {
     laravel_tenancy::tenant_id().map_or_else(|| "central".to_owned(), |id| id.to_string())
 }
@@ -29,7 +31,7 @@ async fn cloned_routes_use_the_configured_path_parameter() -> laravel::Result<()
             tenancy.path_parameter = "team".into();
             config.set(tenancy);
         })
-        .with_migrations(laravel::db::migrations!("tests/migrations"))
+        .with_migrations(migrations())
         .with_routing(|routing, _| {
             routing.web(|route| {
                 laravel_tenancy::routes::clone_routes_as_tenant(route, "team", |route| {
