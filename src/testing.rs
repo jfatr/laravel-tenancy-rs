@@ -39,7 +39,7 @@
 
 use crate::{
     CurrentTenant, Domain, TenancyConfig, Tenant, TenantId, TenantModel,
-    database::{self, DatabaseCreated, DatabaseDeleted, TenantDatabase},
+    database::{self, DatabaseCreated, DatabaseDeleted, SqliteDatabaseManager, TenantDatabase},
     lifecycle,
 };
 use laravel::{
@@ -50,12 +50,28 @@ use laravel::{
     testing::{MakesConsoleRequests, TestCommand, TestRequest},
 };
 use serde_json::{Map, Value};
-use std::{fmt, future::Future, pin::Pin, sync::Mutex};
+use std::{
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+/// Orders the entries of every [`CreatedDatabases`], so a [`TestTenants`] can tell the databases
+/// created during its life from older ones.
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// The tenant databases created while the application ran and not deleted since, as a typical app's
 /// `DropsTestTenantDatabases` records them. Registered by [`service_provider`].
+///
+/// The listeners run when the event is dispatched, also inside a database transaction (such as
+/// `refresh_database`'s), so a database is recorded even when the transaction that created its
+/// tenant row rolls back.
 #[derive(Debug, Default)]
-pub struct CreatedDatabases(Mutex<Vec<CurrentTenant>>);
+pub struct CreatedDatabases(Mutex<Vec<(u64, CurrentTenant)>>);
 
 impl CreatedDatabases {
     /// The tenants whose database was created and not deleted yet, oldest first.
@@ -64,21 +80,43 @@ impl CreatedDatabases {
     /// Panics when another thread panicked while holding the list.
     #[must_use]
     pub fn tenants(&self) -> Vec<CurrentTenant> {
-        self.0.lock().unwrap().clone()
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, tenant)| tenant.clone())
+            .collect()
     }
 
     fn created(&self, tenant: CurrentTenant) {
         let mut tenants = self.0.lock().unwrap();
-        tenants.retain(|known| known.id != tenant.id);
-        tenants.push(tenant);
+        tenants.retain(|(_, known)| known.id != tenant.id);
+        tenants.push((SEQUENCE.fetch_add(1, Ordering::Relaxed), tenant));
     }
 
     fn deleted(&self, id: TenantId) {
-        self.0.lock().unwrap().retain(|known| known.id != id);
+        self.0.lock().unwrap().retain(|(_, known)| known.id != id);
     }
 
-    fn take(&self) -> Vec<CurrentTenant> {
-        std::mem::take(&mut *self.0.lock().unwrap())
+    /// Remove and return the entries recorded at or after `mark`.
+    fn take_since(&self, mark: u64) -> Vec<(u64, CurrentTenant)> {
+        let mut tenants = self.0.lock().unwrap();
+        let (taken, kept) = std::mem::take(&mut *tenants)
+            .into_iter()
+            .partition(|(sequence, _)| *sequence >= mark);
+        *tenants = kept;
+        taken
+    }
+
+    /// Put back entries whose database could not be dropped, so a later call retries them.
+    fn restore(&self, entries: Vec<(u64, CurrentTenant)>) {
+        let mut tenants = self.0.lock().unwrap();
+        for entry in entries {
+            if !tenants.iter().any(|(_, known)| known.id == entry.1.id) {
+                tenants.push(entry);
+            }
+        }
+        tenants.sort_by_key(|(sequence, _)| *sequence);
     }
 }
 
@@ -99,13 +137,15 @@ impl ServiceProvider for TestTenancyServiceProvider {
         let events = app.events();
         // The event carries the tenant with its generated credentials, which is what
         // `delete_database` needs to find the database again.
-        events.listen(
+        // At dispatch: a listener deferred to the commit would be discarded with a rolled-back
+        // transaction, while the database it should record stays.
+        events.listen_at_dispatch(
             |event: Event<DatabaseCreated>, created: Inject<CreatedDatabases>| async move {
                 created.created(event.tenant.clone());
                 Ok::<_, laravel::Error>(())
             },
         );
-        events.listen(
+        events.listen_at_dispatch(
             |event: Event<DatabaseDeleted>, created: Inject<CreatedDatabases>| async move {
                 created.deleted(event.tenant_id());
                 Ok::<_, laravel::Error>(())
@@ -118,7 +158,9 @@ impl ServiceProvider for TestTenancyServiceProvider {
 /// of the tenants whose database was dropped. Does nothing when [`service_provider`] isn't
 /// registered.
 ///
-/// Every database is attempted; the first error is returned after the others were dropped.
+/// Every database is attempted; the first error is returned after the others were dropped, and
+/// the databases that failed stay recorded, so a later call retries them. To drop only the
+/// databases created during one test body, use [`TestTenants::cleanup`].
 ///
 /// # Errors
 /// Returns database manager errors.
@@ -126,20 +168,27 @@ impl ServiceProvider for TestTenancyServiceProvider {
 /// # Panics
 /// Panics outside the application.
 pub async fn drop_created_databases() -> laravel::Result<Vec<TenantId>> {
+    drop_created_since(0).await
+}
+
+async fn drop_created_since(mark: u64) -> laravel::Result<Vec<TenantId>> {
     let Ok(created) = laravel::container::resolve::<CreatedDatabases>().await else {
         return Ok(Vec::new());
     };
     let mut dropped = Vec::new();
+    let mut failed = Vec::new();
     let mut first = None;
-    for tenant in created.take().into_iter().rev() {
+    for (sequence, tenant) in created.take_since(mark).into_iter().rev() {
         match drop_if_exists(&tenant).await {
             Ok(true) => dropped.push(tenant.id),
             Ok(false) => {}
             Err(error) => {
                 first.get_or_insert(error);
+                failed.push((sequence, tenant));
             }
         }
     }
+    created.restore(failed);
     first.map_or(Ok(dropped), Err)
 }
 
@@ -153,11 +202,18 @@ async fn drop_if_exists(tenant: &CurrentTenant) -> laravel::Result<bool> {
     Ok(true)
 }
 
-/// Create the tenant's database when it doesn't exist yet, then run its pending migrations, and
-/// seed it when `seed` is set and the database was just created. Returns whether it was created.
+/// Create the tenant's database when it doesn't exist yet, run its pending migrations, and seed
+/// it when `seed` is set and the database is new. Returns whether it was new: created now, an
+/// in-memory SQLite database without tables, or one that had none of the configured migrations
+/// before this call.
 ///
 /// This is a typical app's `MaterialisesTenants`: a fixture tenant shared by several tests is built once,
-/// and later tests find it ready. Migrations are idempotent; seeding is not, hence the flag.
+/// and later tests find it ready. Migrations are idempotent; seeding is not, hence the flag. The
+/// database is a fixture, so [`TestTenants::cleanup`] keeps it once built. When the migration or
+/// seeding of a database this call started fails, the database is dropped again before the
+/// error is returned, so the next call starts over. A tenant whose internal
+/// `create_database` is `false` is left alone and returns `false`, as the `created` pipeline
+/// stops for it.
 ///
 /// # Errors
 /// Returns database manager, migration and seeder errors.
@@ -165,19 +221,61 @@ async fn drop_if_exists(tenant: &CurrentTenant) -> laravel::Result<bool> {
 /// # Panics
 /// Panics outside the application.
 pub async fn ensure_tenant_database(tenant: &CurrentTenant, seed: bool) -> laravel::Result<bool> {
-    let tenant = database::make_credentials(tenant).await?;
+    // The stored tenant, so credentials written by an earlier call are reused, not regenerated.
+    let tenant = lifecycle::refreshed(tenant).await?;
+    if tenant.internal("create_database") == Some(&Value::Bool(false)) {
+        return Ok(false);
+    }
+    let tenant = database::make_credentials(&tenant).await?;
     let target = TenantDatabase::of(&tenant)?;
     let created = if target.manager.database_exists(&target).await? {
         false
     } else {
-        database::create_database(&tenant).await?;
+        if !database::create_database(&tenant).await? {
+            return Ok(false);
+        }
         true
     };
-    database::migrate_database(&tenant).await?;
-    if created && seed {
-        database::seed_database(&tenant).await?;
+    // An in-memory database always "exists"; it is new when it has no schema objects yet.
+    let empty_in_memory =
+        SqliteDatabaseManager::is_in_memory(&target.name) && schema_is_empty(&target).await?;
+    let started = created || empty_in_memory;
+    let built = async {
+        let ran = database::migrate_database(&tenant).await?;
+        let configured = TenancyConfig::current().database.migrations.all().len();
+        let fresh = started || (configured > 0 && ran.len() == configured);
+        if fresh && seed {
+            database::seed_database(&tenant).await?;
+        }
+        Ok::<_, laravel::Error>(fresh)
     }
-    Ok(created)
+    .await;
+    let fresh = match built {
+        Ok(fresh) => fresh,
+        Err(error) => {
+            // A half-built database this call started is dropped again, so the next call
+            // builds it whole. If the drop fails, the registry keeps it for cleanup.
+            if started {
+                drop_if_exists(&tenant).await.ok();
+            }
+            return Err(error);
+        }
+    };
+    // Built whole: a fixture from now on.
+    if created && let Ok(registry) = laravel::container::resolve::<CreatedDatabases>().await {
+        registry.deleted(tenant.id);
+    }
+    Ok(fresh)
+}
+
+/// Whether the tenant's database has no tables, views, indexes or triggers yet.
+async fn schema_is_empty(database: &TenantDatabase) -> laravel::Result<bool> {
+    let name = database.register()?;
+    let objects = laravel::db::connection(&name)?
+        .query("SELECT count(*) FROM sqlite_master")
+        .scalar::<i64>()
+        .await?;
+    Ok(objects.unwrap_or(0) == 0)
 }
 
 type Deleter =
@@ -189,9 +287,20 @@ type Deleter =
 /// Create it inside the application (a `#[laravel::test]` body or `Application::scope`).
 /// Rust has no async `Drop`: call [`cleanup`](Self::cleanup), or use [`with_test_tenants`],
 /// which calls it however the body returns.
-#[derive(Default)]
+///
+/// Values nest (a helper may use its own inside a test's), but two of one application must not
+/// run concurrently (for example with `join!`): each one's cleanup drops the databases created
+/// while it lived.
 pub struct TestTenants {
     tracked: Vec<(TenantId, Deleter)>,
+    /// The [`SEQUENCE`] when this value was created.
+    mark: u64,
+}
+
+impl Default for TestTenants {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Debug for TestTenants {
@@ -201,6 +310,7 @@ impl fmt::Debug for TestTenants {
                 "tenants",
                 &self.tracked.iter().map(|(id, _)| id).collect::<Vec<_>>(),
             )
+            .field("mark", &self.mark)
             .finish()
     }
 }
@@ -209,7 +319,10 @@ impl TestTenants {
     /// No tenants yet.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            tracked: Vec::new(),
+            mark: SEQUENCE.load(Ordering::Relaxed),
+        }
     }
 
     /// The keys of the tenants this value will delete, oldest first.
@@ -249,14 +362,22 @@ impl TestTenants {
             Value::Null => Value::Object(Map::new()),
             data => data,
         };
-        let tenant = crate::database::on_central(async move {
-            laravel::model::create!(Tenant { data: Json(data) }).await
+        // Track the key before the insert: the `created` pipeline runs inside `create!`, and when
+        // it fails the row is already stored.
+        let id = laravel::str::uuid7();
+        self.track_key::<Tenant>(id);
+        let model = crate::database::on_central(async move {
+            laravel::model::create!(Tenant {
+                id,
+                data: Json(data)
+            })
+            .await
         })
-        .await;
-        // Track before anything else can fail, so cleanup still removes the tenant.
-        let mut tenant = match tenant {
-            Ok(tenant) => self.track(&tenant)?,
-            Err(error) => return Err(error),
+        .await?;
+        let mut tenant = TestTenant {
+            model,
+            domains: Vec::new(),
+            central_domains: TenancyConfig::current_or_default().resolved_central_domains(),
         };
         for domain in domains {
             tenant.add_domain(domain.as_ref()).await?;
@@ -276,28 +397,40 @@ impl TestTenants {
     /// pipeline), so `Deleted<T>` listeners of the application don't run.
     ///
     /// # Errors
-    /// Returns serialization errors.
+    /// Returns database errors.
     ///
     /// # Panics
     /// Panics outside the application.
-    pub fn track<T: TenantModel + Clone + Send + Sync + 'static>(
+    pub async fn track<T: TenantModel + Clone + Send + Sync + 'static>(
         &mut self,
         tenant: &T,
     ) -> laravel::Result<TestTenant<T>> {
-        let current = tenant.to_current()?;
-        let id = current.id;
-        self.tracked
-            .push((id, Box::new(move || Box::pin(delete_tenant::<T>(id)))));
+        let id = tenant.tenant_key();
+        self.track_key::<T>(id);
+        let domains = Domain::of_tenant(id)
+            .await?
+            .into_iter()
+            .map(|domain| domain.domain)
+            .collect();
         Ok(TestTenant {
             model: tenant.clone(),
-            domains: Vec::new(),
+            domains,
             central_domains: TenancyConfig::current_or_default().resolved_central_domains(),
         })
     }
 
-    /// Delete the tracked tenants, newest first, then drop any tenant database
-    /// [`service_provider`] recorded that still exists (tenants the code under test created and
-    /// nobody tracked, or a `deleted` pipeline without `DeleteDatabase`).
+    fn track_key<T: TenantModel>(&mut self, id: TenantId) {
+        if !self.tracked.iter().any(|(known, _)| *known == id) {
+            self.tracked
+                .push((id, Box::new(move || Box::pin(delete_tenant::<T>(id)))));
+        }
+    }
+
+    /// Delete the tracked tenants, newest first, then drop every tenant database
+    /// [`service_provider`] recorded since this value was created that still exists (tenants the
+    /// code under test created and nobody tracked, rows a transaction rolled back, or a `deleted`
+    /// pipeline without `DeleteDatabase`). Databases created before, or by
+    /// [`ensure_tenant_database`], are kept.
     ///
     /// Every step is attempted; the first error is returned at the end.
     ///
@@ -316,7 +449,7 @@ impl TestTenants {
                 first.get_or_insert(error);
             }
         }
-        if let Err(error) = drop_created_databases().await {
+        if let Err(error) = drop_created_since(self.mark).await {
             first.get_or_insert(error);
         }
         first.map_or(Ok(()), Err)
@@ -456,6 +589,10 @@ pub trait TenantRequest: Sized {
     ///
     /// The header name is read from the application's configuration when the request is built
     /// inside it (a `#[laravel::test]` body); outside, the default name is used.
+    ///
+    /// # Panics
+    /// Panics when the configuration disables the header (`RequestDataConfig::header` is
+    /// `None`): the middleware would ignore it.
     #[must_use]
     fn for_tenant(self, tenant: TenantId) -> Self;
 
@@ -469,11 +606,14 @@ pub trait TenantRequest: Sized {
 }
 
 impl TenantRequest for TestRequest {
+    #[track_caller]
     fn for_tenant(self, tenant: TenantId) -> Self {
-        let header = TenancyConfig::current_or_default()
-            .request_data
-            .header
-            .unwrap_or_else(|| "X-Tenant".to_owned());
+        let Some(header) = TenancyConfig::current_or_default().request_data.header else {
+            panic!(
+                "for_tenant sends the request-data header, but `RequestDataConfig::header` is None; \
+                 name the tenant with the configured query parameter or cookie instead"
+            );
+        };
         self.header(&header, tenant.to_string())
     }
 
@@ -489,7 +629,8 @@ pub trait TenantCommands {
     /// `--tenants <keys…>` appended.
     ///
     /// # Panics
-    /// Panics when the command line has an unmatched quote or escape.
+    /// Panics when `tenants` is empty (the command would run for every tenant; use `command`
+    /// for that), or when the command line has an unmatched quote or escape.
     fn command_for_tenants(
         &self,
         command: &str,
@@ -506,11 +647,12 @@ impl<A: MakesConsoleRequests> TenantCommands for A {
     ) -> TestCommand {
         // Tenant keys are UUIDs, which need no quoting.
         let ids: Vec<String> = tenants.into_iter().map(|id| id.to_string()).collect();
-        if ids.is_empty() {
-            self.command(command)
-        } else {
-            self.command(&format!("{command} --tenants {}", ids.join(" ")))
-        }
+        assert!(
+            !ids.is_empty(),
+            "command_for_tenants needs at least one tenant; use `command` to run `{command}` for \
+             every tenant"
+        );
+        self.command(&format!("{command} --tenants {}", ids.join(" ")))
     }
 }
 

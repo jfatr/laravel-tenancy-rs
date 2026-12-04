@@ -266,9 +266,10 @@ laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.2", features = 
 separate file, database or schema, so the rollback removes the tenant's row and leaves the
 database behind. A later run that reuses the name then fails with "database already exists" in
 an unrelated test. To clean those up, register `testing::service_provider()` in the test
-application. It records every tenant database created while the test runs, and
-`TestTenants::cleanup` / `with_test_tenants` drop the ones still there, including databases of
-tenants that the code under test created.
+application. It records every tenant database created while the test runs, also inside a
+transaction that later rolls back. `TestTenants::cleanup` and `with_test_tenants` drop the ones
+created while that `TestTenants` lived and still there, including databases of tenants that the
+code under test created.
 
 ```rust,ignore
 use laravel::testing::prelude::*;
@@ -298,13 +299,13 @@ async fn tenants_see_their_own_notes(app: Application) -> laravel::Result<()> {
 | Helper | Use |
 |---|---|
 | `TestTenants::create(data)`, `create_with_domains(data, domains)` | Create a `Tenant`. Its `created` pipeline runs. |
-| `TestTenants::track(&model)` | Clean up a tenant created elsewhere, of any tenant model |
-| `TestTenants::cleanup()`, `with_test_tenants(body)` | Delete the tenants, then drop leftover tenant databases |
+| `TestTenants::track(&model).await` | Clean up a tenant created elsewhere, of any tenant model. Its existing domains are loaded. |
+| `TestTenants::cleanup()`, `with_test_tenants(body)` | Delete the tenants, then drop the tenant databases created while the `TestTenants` lived. Scopes nest but must not run concurrently. |
 | `drop_created_databases()` | Drop every recorded tenant database that still exists |
 | `TestTenant::{id, hosts, host, url, add_domain, run}` | Reach a test tenant |
-| `TenantRequest::{for_tenant, on_tenant_host}` | Name the tenant of a `TestRequest`, by request-data header or host |
-| `TenantCommands::command_for_tenants` | Run a `tenants:*` command with `--tenants <keys>` |
-| `ensure_tenant_database(&tenant, seed)` | Create and migrate a tenant database only if it is missing, for fixtures shared between tests |
+| `TenantRequest::{for_tenant, on_tenant_host}` | Name the tenant of a `TestRequest`, by request-data header or host. `for_tenant` panics when the header is disabled. |
+| `TenantCommands::command_for_tenants` | Run a `tenants:*` command with `--tenants <keys>`. It panics on an empty list. |
+| `ensure_tenant_database(&tenant, seed)` | Create and migrate a tenant database only if it is missing, and seed it when new, for fixtures shared between tests. Cleanup keeps it. |
 | `fake_tenant(attributes)` | A `CurrentTenant` for unit tests of bootstrappers and listeners, with no database |
 | `assert_tenant(id)`, `assert_central()` | Check the current context |
 

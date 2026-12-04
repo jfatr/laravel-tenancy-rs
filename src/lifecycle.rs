@@ -192,7 +192,7 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
 }
 
 /// The tenant as stored now, so later steps see credentials written by `CreateDatabase`.
-async fn refreshed(tenant: &CurrentTenant) -> laravel::Result<CurrentTenant> {
+pub(crate) async fn refreshed(tenant: &CurrentTenant) -> laravel::Result<CurrentTenant> {
     Ok(TenancyConfig::current()
         .model
         .find(tenant.id.clone())

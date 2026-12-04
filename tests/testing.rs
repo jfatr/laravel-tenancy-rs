@@ -19,6 +19,7 @@ use laravel_tenancy::{
     },
 };
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tempfile::TempDir;
 
 laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
@@ -77,7 +78,11 @@ fn application(directory: &TempDir, seed: bool) -> Application {
             let migrations = laravel_tenancy::tenant_migrations! {
                 "2026_12_01_000000_create_notes" => tenant_schema::create_notes, down = tenant_schema::drop_notes;
             };
-            let mut created = vec![PipelineStep::CreateDatabase, PipelineStep::MigrateDatabase];
+            let mut created = vec![
+                PipelineStep::CreateDatabase,
+                PipelineStep::MigrateDatabase,
+                PipelineStep::Custom("fail_on_request".into()),
+            ];
             if seed {
                 created.push(PipelineStep::SeedDatabase);
             }
@@ -91,15 +96,32 @@ fn application(directory: &TempDir, seed: bool) -> Application {
                             .migrations(migrations)
                             .seeder(|| async {
                                 create!(Note { body: "seeded" }).await?;
+                                let fail = laravel_tenancy::tenant::<Tenant>()
+                                    .and_then(|tenant| tenant.get("fail_seed").cloned());
+                                if fail == Some(serde_json::json!(true))
+                                    && !SEED_FAILED.swap(true, Ordering::SeqCst)
+                                {
+                                    // Once, after writing, as a seeder failing halfway.
+                                    return Err(laravel::abort_with(500, "the seeder failed"));
+                                }
                                 Ok(())
                             })
                     })
-                    .pipelines(Pipelines {
-                        created,
-                        // No `DeleteDatabase`, as in the reference app: deleting a row must not drop data.
-                        deleted: vec![PipelineStep::DeleteDomains],
-                        ..Pipelines::default()
-                    }),
+                    .pipelines(
+                        Pipelines {
+                            created,
+                            // No `DeleteDatabase`, as in the reference app: deleting a row must not drop data.
+                            deleted: vec![PipelineStep::DeleteDomains],
+                            ..Pipelines::default()
+                        }
+                        // A broken step, for tenants created with `"fail": true`.
+                        .step("fail_on_request", |tenant| async move {
+                            if tenant.get("fail") == Some(&serde_json::json!(true)) {
+                                return Err(laravel::abort_with(500, "the created pipeline failed"));
+                            }
+                            Ok(())
+                        }),
+                    ),
             );
         })
         .with_migrations(central_migrations())
@@ -128,6 +150,9 @@ async fn setup(seed: bool) -> (TempDir, Application) {
         .assert_successful();
     (directory, app)
 }
+
+/// The test seeder fails once for a `fail_seed` tenant: the retry succeeds.
+static SEED_FAILED: AtomicBool = AtomicBool::new(false);
 
 fn tenant_files(directory: &Path) -> usize {
     std::fs::read_dir(directory.join("tenants")).map_or(0, Iterator::count)
@@ -250,9 +275,15 @@ async fn tracked_tenants_from_the_code_under_test_are_deleted() -> laravel::Resu
                 data: Json(serde_json::json!({}))
             })
             .await?;
-            let mut tracked = tenants.track(&tenant)?;
-            tracked.add_domain("tracked.com").await?;
-            assert_eq!(tracked.host(), "tracked.com");
+            laravel_tenancy::Domain::create_for(tenant.id, "existing.com").await?;
+            let mut tracked = tenants.track(&tenant).await?;
+            assert_eq!(
+                tracked.hosts(),
+                ["existing.com"],
+                "existing domains are loaded"
+            );
+            tracked.add_domain("tracked").await?;
+            assert_eq!(tracked.hosts(), ["existing.com", "tracked.support.test"]);
             Ok(())
         })
         .await?;
@@ -288,9 +319,54 @@ async fn ensure_tenant_database_builds_a_missing_database_once() -> laravel::Res
             .to_current()?;
         assert!(!ensure_tenant_database(&current, true).await?);
         let count =
-            laravel_tenancy::run_current(current, async || Note::query().count().await).await??;
+            laravel_tenancy::run_current(current.clone(), async || Note::query().count().await)
+                .await??;
         assert_eq!(count, 1, "seeded once");
-        assert_eq!(testing::drop_created_databases().await?.len(), 1);
+
+        // The stale value, without the credentials the first call stored, finds the same database.
+        let stale = tenant.to_current()?;
+        assert!(!ensure_tenant_database(&stale, true).await?);
+
+        // A fixture database outlives test cleanup.
+        with_test_tenants(async |_| Ok(())).await?;
+        assert_eq!(testing::drop_created_databases().await?.len(), 0);
+        assert_eq!(tenant_files(directory.path()), 1);
+
+        // A database whose seeding fails halfway is dropped again, and the next call builds it
+        // whole, without the rows of the failed attempt.
+        let broken = laravel::model::without_events(async {
+            create!(Tenant {
+                data: Json(serde_json::json!({ "fail_seed": true }))
+            })
+            .await
+        })
+        .await?;
+        assert!(
+            ensure_tenant_database(&broken.to_current()?, true)
+                .await
+                .is_err()
+        );
+        assert_eq!(tenant_files(directory.path()), 1);
+        assert_eq!(testing::drop_created_databases().await?.len(), 0);
+        let repaired = broken.to_current()?;
+        assert!(ensure_tenant_database(&repaired, true).await?);
+        let count =
+            laravel_tenancy::run_current(repaired.clone(), async || Note::query().count().await)
+                .await??;
+        assert_eq!(count, 1, "seeded once, on the rebuilt database");
+        assert_eq!(testing::drop_created_databases().await?.len(), 0);
+        assert_eq!(tenant_files(directory.path()), 2);
+
+        // A tenant whose database is managed elsewhere is left alone.
+        let external = laravel::model::without_events(async {
+            create!(Tenant {
+                data: Json(serde_json::json!({ "tenancy_create_database": false }))
+            })
+            .await
+        })
+        .await?;
+        assert!(!ensure_tenant_database(&external.to_current()?, true).await?);
+        assert_eq!(tenant_files(directory.path()), 2);
         Ok(())
     })
     .await
@@ -313,10 +389,90 @@ async fn tenant_commands_can_target_test_tenants() -> laravel::Result<()> {
         .assert_successful()
         .assert_output_contains(&acme.to_string())
         .assert_output_missing(&globex.to_string());
-    app.command_for_tenants("tenants:list", [])
+    Ok(())
+}
+
+#[laravel::test]
+#[should_panic(expected = "needs at least one tenant")]
+async fn tenant_commands_refuse_an_empty_selection() {
+    let (_directory, app) = setup(false).await;
+    let _ = app.command_for_tenants("tenants:list", []);
+}
+
+#[laravel::test]
+async fn nested_test_tenants_keep_the_outer_databases() -> laravel::Result<()> {
+    let (directory, app) = setup(false).await;
+    app.scope(async || {
+        with_test_tenants(async |outer| {
+            let acme = outer.create(serde_json::json!({})).await?;
+            with_test_tenants(async |inner| {
+                inner.create(serde_json::json!({})).await?;
+                // A tenant the code under test creates inside the inner scope.
+                create!(Tenant {
+                    data: Json(serde_json::json!({}))
+                })
+                .await?;
+                Ok(())
+            })
+            .await?;
+            assert_eq!(
+                tenant_files(directory.path()),
+                1,
+                "only the outer database is left"
+            );
+            acme.run(async || Note::query().count().await).await??;
+            Ok(())
+        })
         .await
-        .assert_successful()
-        .assert_output_contains(&globex.to_string());
+    })
+    .await?;
+    assert_eq!(tenant_files(directory.path()), 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn databases_of_rolled_back_tenants_are_dropped() -> laravel::Result<()> {
+    let (directory, app) = setup(false).await;
+    app.scope(async || {
+        with_test_tenants(async |_| {
+            let rolled_back: laravel::Result<()> = laravel::db::transaction(async |_tx| {
+                // The `created` pipeline waits for the commit; the database is created here,
+                // inside the transaction, as code under refresh_database's transaction would.
+                let tenant = create!(Tenant {
+                    data: Json(serde_json::json!({}))
+                })
+                .await?;
+                laravel_tenancy::database::create_database(&tenant.to_current()?).await?;
+                Err(laravel::abort_with(500, "roll back"))
+            })
+            .await;
+            assert!(rolled_back.is_err());
+            assert_eq!(Tenant::query().count().await?, 0, "the row is gone");
+            assert_eq!(tenant_files(directory.path()), 1, "the database is not");
+            Ok(())
+        })
+        .await
+    })
+    .await?;
+    assert_eq!(tenant_files(directory.path()), 0);
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_failing_created_pipeline_is_still_cleaned_up() -> laravel::Result<()> {
+    let (directory, app) = setup(false).await;
+    app.scope(async || {
+        let outcome = with_test_tenants(async |tenants| {
+            tenants.create(serde_json::json!({ "fail": true })).await?;
+            Ok(())
+        })
+        .await;
+        assert!(outcome.is_err());
+        assert_eq!(Tenant::query().count().await?, 0);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    assert_eq!(tenant_files(directory.path()), 0);
     Ok(())
 }
 

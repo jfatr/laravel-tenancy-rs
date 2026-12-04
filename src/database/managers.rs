@@ -234,7 +234,7 @@ pub struct SqliteDatabaseManager;
 impl SqliteDatabaseManager {
     const ALLOWED: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.";
 
-    fn is_in_memory(name: &str) -> bool {
+    pub(crate) fn is_in_memory(name: &str) -> bool {
         name == ":memory:"
     }
 
