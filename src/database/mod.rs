@@ -102,8 +102,9 @@ pub fn tenant_connection_name() -> Option<String> {
 /// Returns [`Error::NotInitialized`] when no tenant database is active.
 pub fn tenant_connection() -> laravel::Result<AnyConnection> {
     let name = tenant_connection_name().ok_or(Error::NotInitialized)?;
-    // Reopens the connection if the cap evicted it since the tenant was initialized.
-    drop(lease_connection(&name));
+    // Reopens the connection if the cap evicted it since the tenant was initialized, and keeps
+    // it registered until the handle (which holds its pools) is taken.
+    let _lease = lease_connection(&name);
     laravel::db::connection(&name)
 }
 
@@ -124,7 +125,7 @@ pub(crate) fn uses_database_tenancy() -> bool {
 pub(crate) fn in_memory(name: &str) -> bool {
     laravel::db::manager()
         .configuration(name)
-        .is_ok_and(|config| config::in_memory_sqlite(&config.source))
+        .is_ok_and(|config| config::in_memory_sqlite(&config.source, &laravel::config().app.base_path))
 }
 
 /// Whether [`DatabaseTenancyBootstrapper`] gives `tenant` an in-memory SQLite database.
@@ -139,7 +140,7 @@ pub(crate) fn tenant_database_in_memory(tenant: &CurrentTenant) -> laravel::Resu
         return Ok(false);
     }
     let config = TenantDatabase::of(tenant)?.connection_config()?;
-    Ok(config::in_memory_sqlite(&config.source))
+    Ok(config::in_memory_sqlite(&config.source, &laravel::config().app.base_path))
 }
 
 /// Record the tenant connection, for bootstrappers that provide one.

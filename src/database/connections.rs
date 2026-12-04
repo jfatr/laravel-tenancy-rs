@@ -12,15 +12,21 @@
 //!
 //! When every open connection is in use, the registry temporarily exceeds the cap instead of
 //! waiting or failing: waiting could deadlock nested or interdependent scopes (a scope of one
-//! tenant running work for another), and failing would turn load into errors. The extra
-//! connections are closed as soon as their leases end, so the overshoot lasts only while the
-//! busy scopes run and never exceeds their number.
+//! tenant running work for another), and failing would turn load into errors. A connection
+//! whose lease just ended is never evicted by that same release, since its caller may be about
+//! to use it again (as the tenancy events around a request do); the next registration or
+//! lease release of another connection closes it if it is then the least recently used idle
+//! one. The overshoot is therefore at most the busy connections plus one.
 //!
 //! In-memory SQLite connections are never evicted (closing them would destroy their only copy)
 //! and don't count against the cap.
 
 use super::config::{connection_fingerprint, in_memory_sqlite, source_text};
-use laravel::{config::database::ConnectionConfig, db::DatabaseManager};
+use laravel::{
+    config::{Config, database::ConnectionConfig},
+    context::Context,
+    db::DatabaseManager,
+};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
@@ -30,7 +36,9 @@ use std::{
 /// [`max_open_connections`](super::DatabaseTenancyConfig::max_open_connections). Its
 /// registration is remembered: the next scope or registration that needs it opens it again.
 ///
-/// Dispatched in the background, like [`laravel::event::dispatch_background`].
+/// Dispatched in the background, like [`laravel::event::dispatch_background`], in the application
+/// that owns the connection. An eviction made by releasing a [`ConnectionLease`] outside that
+/// application's context is announced at its next tenant connection registration or lease.
 #[derive(Debug, Clone, laravel::event::Event)]
 pub struct TenantConnectionEvicted {
     /// The evicted connection's name (`tenant_{key}` or `tenant_rls_{key}`).
@@ -45,8 +53,11 @@ struct Entry {
     open: bool,
     /// Live [`ConnectionLease`]s.
     leases: usize,
-    /// The registry's clock when the connection was last registered or leased.
+    /// The registry's clock when the connection was last registered, leased or released.
     last_used: u64,
+    /// The registry's clock when this registration began: a lease taken before
+    /// [`forget_connection`] doesn't count against a later registration under the same name.
+    generation: u64,
     /// In-memory SQLite: never evicted, not counted.
     pinned: bool,
 }
@@ -56,6 +67,9 @@ struct Registry {
     manager: Weak<DatabaseManager>,
     entries: HashMap<String, Entry>,
     clock: u64,
+    /// Evictions made outside the application's context, announced by its next registration
+    /// or lease.
+    pending: Vec<String>,
 }
 
 impl Registry {
@@ -64,9 +78,9 @@ impl Registry {
         self.clock
     }
 
-    /// Close idle, unpinned connections, least recently used first, until at most `cap` are
-    /// open. Connections in use are skipped, so the result may stay above the cap.
-    fn evict(&mut self, manager: &DatabaseManager, cap: Option<usize>) -> Vec<String> {
+    /// Close idle, unpinned connections other than `keep`, least recently used first, until at
+    /// most `cap` are open. Connections in use are skipped, so the result may stay above the cap.
+    fn evict(&mut self, manager: &DatabaseManager, cap: Option<usize>, keep: &str) -> Vec<String> {
         let Some(cap) = cap else {
             return Vec::new();
         };
@@ -87,7 +101,9 @@ impl Registry {
         let mut idle: Vec<(u64, String)> = self
             .entries
             .iter()
-            .filter(|(_, entry)| entry.open && !entry.pinned && entry.leases == 0)
+            .filter(|(name, entry)| {
+                entry.open && !entry.pinned && entry.leases == 0 && name.as_str() != keep
+            })
             .map(|(name, entry)| (entry.last_used, name.clone()))
             .collect();
         idle.sort_unstable();
@@ -127,12 +143,14 @@ fn registry<'a>(
         manager: Arc::downgrade(manager),
         entries: HashMap::new(),
         clock: 0,
+        pending: Vec::new(),
     });
     if !std::ptr::eq(registry.manager.as_ptr(), Arc::as_ptr(manager)) {
         *registry = Registry {
             manager: Arc::downgrade(manager),
             entries: HashMap::new(),
             clock: 0,
+            pending: Vec::new(),
         };
     }
     registry
@@ -148,9 +166,11 @@ fn cap() -> Option<usize> {
         .max_open_connections
 }
 
-/// Announce evictions, when there's an application context to dispatch in.
+/// Announce evictions in the current application context, when there is one. Registrations
+/// and leases run in the context of the application whose manager they use; a released lease
+/// announces only in its own application's context (see [`ConnectionLease`]'s `Drop`).
 fn announce(evicted: Vec<String>) {
-    if evicted.is_empty() || laravel::context::Context::current().is_none() {
+    if evicted.is_empty() || Context::current().is_none() {
         return;
     }
     for connection in evicted {
@@ -174,7 +194,7 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
     let cap = cap();
     let fingerprint = connection_fingerprint(&config);
     let source = source_text(&config);
-    let pinned = in_memory_sqlite(&config.source);
+    let pinned = in_memory_sqlite(&config.source, &laravel::config().app.base_path);
     let evicted = {
         let mut registries = lock();
         let registry = registry(&mut registries, &manager);
@@ -185,7 +205,7 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
             && previous.as_ref().is_some_and(|previous| {
                 previous.fingerprint == fingerprint || (pinned && previous.source == source)
             });
-        let mut entry = match previous {
+        let entry = match previous {
             Some(mut previous) if keep => {
                 previous.open = true;
                 previous.last_used = now;
@@ -193,24 +213,26 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
             }
             previous => {
                 manager.add_connection(name.to_owned(), config.clone());
+                // A replaced configuration keeps its leases and generation: the scopes holding
+                // them use the same name.
+                let (leases, generation) =
+                    previous.map_or((0, now), |previous| (previous.leases, previous.generation));
                 Entry {
                     fingerprint,
                     source,
                     config,
                     open: true,
-                    leases: previous.map_or(0, |previous| previous.leases),
+                    leases,
                     last_used: now,
+                    generation,
                     pinned,
                 }
             }
         };
-        // The connection being registered is about to be used: protect it while making room.
-        entry.leases += 1;
         registry.entries.insert(name.to_owned(), entry);
-        let evicted = registry.evict(&manager, cap);
-        if let Some(entry) = registry.entries.get_mut(name) {
-            entry.leases -= 1;
-        }
+        // The connection being registered is about to be used: never make room with it.
+        let mut evicted = std::mem::take(&mut registry.pending);
+        evicted.extend(registry.evict(&manager, cap, name));
         evicted
     };
     announce(evicted);
@@ -234,6 +256,14 @@ pub(crate) fn forget_connection(name: &str) {
 pub struct ConnectionLease {
     manager: Arc<DatabaseManager>,
     name: String,
+    /// The registration leased: see [`Entry::generation`].
+    generation: u64,
+    /// The cap when the lease was taken, enforced on release even outside the application
+    /// context.
+    cap: Option<usize>,
+    /// The configuration of the application the lease was taken in, which identifies it
+    /// without keeping anything alive.
+    config: Weak<Config>,
 }
 
 impl ConnectionLease {
@@ -246,23 +276,35 @@ impl ConnectionLease {
 
 impl Drop for ConnectionLease {
     fn drop(&mut self) {
-        let cap = cap_outside_context();
+        // Announce now only in the lease's own application (`laravel::config()` needs just a
+        // context, unlike a service lookup); elsewhere, leave the notice to that application.
+        let owner_current = Context::current().is_some()
+            && self
+                .config
+                .upgrade()
+                .is_some_and(|config| Arc::ptr_eq(&config, &laravel::config()));
         let evicted = {
             let mut registries = lock();
             let registry = registry(&mut registries, &self.manager);
-            if let Some(entry) = registry.entries.get_mut(&self.name) {
+            let now = registry.tick();
+            if let Some(entry) = registry.entries.get_mut(&self.name)
+                && entry.generation == self.generation
+            {
                 entry.leases = entry.leases.saturating_sub(1);
+                entry.last_used = now;
             }
-            registry.evict(&self.manager, cap)
+            // The released connection may be used again right away: leave it to the next
+            // registration or release.
+            let evicted = registry.evict(&self.manager, self.cap, &self.name);
+            if owner_current {
+                evicted
+            } else {
+                registry.pending.extend(evicted);
+                Vec::new()
+            }
         };
         announce(evicted);
     }
-}
-
-/// The cap, when there's an application context to read it from (a lease can be dropped while
-/// a task is torn down).
-fn cap_outside_context() -> Option<usize> {
-    laravel::context::Context::current().and_then(|_| cap())
 }
 
 /// Lease the tenant connection `name`, opening it again if the cap evicted it, and mark it as
@@ -275,7 +317,7 @@ fn cap_outside_context() -> Option<usize> {
 pub fn lease_connection(name: &str) -> Option<ConnectionLease> {
     let manager = manager();
     let cap = cap();
-    let evicted = {
+    let (evicted, generation) = {
         let mut registries = lock();
         let registry = registry(&mut registries, &manager);
         let now = registry.tick();
@@ -286,11 +328,17 @@ pub fn lease_connection(name: &str) -> Option<ConnectionLease> {
             manager.add_connection(name.to_owned(), entry.config.clone());
             entry.open = true;
         }
-        registry.evict(&manager, cap)
+        let generation = entry.generation;
+        let mut evicted = std::mem::take(&mut registry.pending);
+        evicted.extend(registry.evict(&manager, cap, name));
+        (evicted, generation)
     };
     announce(evicted);
     Some(ConnectionLease {
         manager,
         name: name.to_owned(),
+        generation,
+        cap,
+        config: Arc::downgrade(&laravel::config()),
     })
 }

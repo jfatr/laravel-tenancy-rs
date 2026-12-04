@@ -74,7 +74,7 @@ pub(super) fn source_text(config: &ConnectionConfig) -> String {
 
 /// An in-memory SQLite database lives only in its connections: replacing its pools would
 /// destroy it.
-pub(crate) fn in_memory_sqlite(source: &Source) -> bool {
+pub(crate) fn in_memory_sqlite(source: &Source, base_path: &std::path::Path) -> bool {
     #[cfg(feature = "database-sqlite")]
     {
         use laravel::db::sqlx::sqlite::SqliteConnectOptions;
@@ -83,7 +83,7 @@ pub(crate) fn in_memory_sqlite(source: &Source) -> bool {
         // framework parses them.
         let options = match source {
             Source::Url(url) if url.starts_with("sqlite:") => {
-                SqliteConnectOptions::from_str(url).ok()
+                SqliteConnectOptions::from_str(&without_framework_pragmas(url)).ok()
             }
             Source::Sqlite(options) => Some(options.clone()),
             _ => None,
@@ -92,6 +92,13 @@ pub(crate) fn in_memory_sqlite(source: &Source) -> bool {
             // SQLite opens a database named `:memory:` in memory even when sqlx's flag is off,
             // as for `sqlite://%3Amemory%3A`.
             if options.get_filename() == std::path::Path::new(":memory:") {
+                return true;
+            }
+            let debug = format!("{options:?}");
+            // `vfs=memdb` keeps a shared database in memory until its last connection closes.
+            // sqlx exposes the VFS only through Debug; strings there are escaped and quoted, so
+            // text inside a path or a pragma can't print this unquoted field.
+            if debug.contains(", vfs: Some(\"memdb\")") {
                 return true;
             }
             // sqlx exposes its flag only through Debug; `filename` is the first field and
@@ -105,14 +112,107 @@ pub(crate) fn in_memory_sqlite(source: &Source) -> bool {
                 "SqliteConnectOptions {{ filename: {:?}, in_memory: true,",
                 options.get_filename()
             );
-            format!("{options:?}").starts_with(&expected)
+            if debug.starts_with(&expected) {
+                return true;
+            }
+            // With a VFS or `immutable` set, sqlx wraps the name into its own URI: only its VFS
+            // matters then, checked above. Otherwise SQLite opens the name laravel-rust passes
+            // as a URI: laravel-rust joins every name other than `:memory:` that isn't absolute to
+            // the application's base path, so a `file:` name stays a URI only under an empty
+            // base path.
+            if debug.contains(", vfs: Some(") || debug.contains(", immutable: true") {
+                return false;
+            }
+            let filename = options.get_filename();
+            let opened = if filename.is_absolute() {
+                filename.to_path_buf()
+            } else {
+                base_path.join(filename)
+            };
+            opened.to_str().is_some_and(sqlite_uri_in_memory)
         })
     }
     #[cfg(not(feature = "database-sqlite"))]
     {
-        let _ = source;
+        let _ = (source, base_path);
         false
     }
+}
+
+/// Whether SQLite opens `filename`, passed with `SQLITE_OPEN_URI`, in memory: a `file:` URI
+/// whose path is `:memory:`, or whose last `mode` is `memory` or last `vfs` is `memdb`. Parsed
+/// as `sqlite3ParseUri` does: the URI ends at the first `#`, and the path, keys and values are
+/// percent-decoded.
+#[cfg(feature = "database-sqlite")]
+fn sqlite_uri_in_memory(filename: &str) -> bool {
+    let Some(uri) = filename.strip_prefix("file:") else {
+        return false;
+    };
+    let uri = uri.split_once('#').map_or(uri, |(uri, _)| uri);
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    if percent_decode(path, false) == ":memory:" {
+        return true;
+    }
+    let (mut mode, mut vfs) = (None, None);
+    for parameter in query.split('&').filter(|parameter| !parameter.is_empty()) {
+        let (key, value) = parameter.split_once('=').unwrap_or((parameter, ""));
+        match percent_decode(key, false).as_str() {
+            "mode" => mode = Some(percent_decode(value, false)),
+            "vfs" => vfs = Some(percent_decode(value, false)),
+            _ => {}
+        }
+    }
+    mode.as_deref() == Some("memory") || vfs.as_deref() == Some("memdb")
+}
+
+/// `url` without the `journal_mode`, `synchronous` and `busy_timeout` parameters, which
+/// laravel-rust applies itself and removes before sqlx parses the rest (sqlx rejects them).
+#[cfg(feature = "database-sqlite")]
+fn without_framework_pragmas(url: &str) -> String {
+    const PRAGMAS: [&str; 3] = ["journal_mode", "synchronous", "busy_timeout"];
+    let Some((database, query)) = url.split_once('?') else {
+        return url.to_owned();
+    };
+    let rest: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
+            !PRAGMAS.contains(&percent_decode(key, true).as_str())
+        })
+        .collect();
+    if rest.is_empty() {
+        database.to_owned()
+    } else {
+        format!("{database}?{}", rest.join("&"))
+    }
+}
+
+/// Decode `%HH` escapes (and `+` as a space when `plus` is set, as form-urlencoded does);
+/// invalid escapes stay as they are.
+#[cfg(feature = "database-sqlite")]
+fn percent_decode(text: &str, plus: bool) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escape = (bytes[index] == b'%')
+            .then(|| bytes.get(index + 1..index + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        if let Some(byte) = escape {
+            decoded.push(byte);
+            index += 3;
+        } else {
+            decoded.push(if plus && bytes[index] == b'+' {
+                b' '
+            } else {
+                bytes[index]
+            });
+            index += 1;
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// Generates a tenant database (or schema) name.
@@ -457,7 +557,8 @@ pub fn driver_of(config: &ConnectionConfig) -> Driver {
 #[cfg(all(test, feature = "database-sqlite"))]
 mod tests {
     use super::in_memory_sqlite;
-    use laravel::config::database::Source;
+    use laravel::{config::database::Source, db::sqlx::sqlite::SqliteConnectOptions};
+    use std::path::Path;
 
     #[test]
     fn in_memory_sqlite_follows_sqlx() {
@@ -467,17 +568,61 @@ mod tests {
             "sqlite://?mode=memory",
             "sqlite:file:_tenancy_inmemory_x?mode=memory&cache=shared",
             "sqlite://%3Amemory%3A",
+            "sqlite:///tmp/tenant?vfs=memdb&mode=rwc",
+            "sqlite:file:/tenant?vfs=memdb",
+            "sqlite:///tenant?mode=rwc&vfs=memdb&busy_timeout=5000",
+            "sqlite::memory:?busy_timeout=5000",
+            "sqlite:///tenant?journal_mode=wal&mode=memory",
         ] {
-            assert!(in_memory_sqlite(&Source::Url(url.into())), "{url}");
+            assert!(
+                in_memory_sqlite(&Source::Url(url.into()), Path::new("/app")),
+                "{url}"
+            );
         }
         for url in [
             "sqlite:///tmp/mode=memory/tenant.sqlite?mode=rw",
             "sqlite:///tmp/in_memory: true/tenant.sqlite?mode=rw",
             "sqlite://tenant.sqlite",
+            "sqlite:///tmp/vfs=memdb/tenant.sqlite?mode=rw",
+            "sqlite:file::memory:?cache=shared",
+            "sqlite:///tenant?mode=rwc&busy_timeout=5000",
             "postgres://localhost/app",
             "postgres://tenant:secret@localhost/tenant_db?mode=memory",
         ] {
-            assert!(!in_memory_sqlite(&Source::Url(url.into())), "{url}");
+            assert!(
+                !in_memory_sqlite(&Source::Url(url.into()), Path::new("/app")),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_names_follow_the_base_path_join() {
+        let typed = |filename: &str| SqliteConnectOptions::new().filename(filename);
+        let memory = |options: SqliteConnectOptions, base: &str| {
+            in_memory_sqlite(&Source::Sqlite(options), Path::new(base))
+        };
+        assert!(memory(typed("/tmp/tenant.sqlite").vfs("memdb"), "/app"));
+        let uris = [
+            "file:/tenant?vfs=%6demdb",
+            "file:%3Amemory%3A",
+            "file:/t?mode=memory#x",
+        ];
+        for filename in uris {
+            // Joined to a base path, these are files on disk.
+            assert!(!memory(typed(filename), "/app"), "{filename}");
+            assert!(!memory(typed(filename), "."), "{filename}");
+            // Under an empty base path SQLite opens them as URIs.
+            assert!(memory(typed(filename), ""), "{filename}");
+        }
+        for options in [
+            typed("file:/tmp/t.sqlite#note?vfs=memdb"),
+            typed("file:/tmp/t.sqlite?mode=memory&mode=rwc"),
+            typed("file:/tmp/t.sqlite?mode=memory").immutable(true),
+            typed("file:/tmp/t.sqlite?vfs=memdb").vfs("unix"),
+            typed("file:/tmp/tenant.sqlite?mode=rwc"),
+        ] {
+            assert!(!memory(options.clone(), ""), "{options:?}");
         }
     }
 }

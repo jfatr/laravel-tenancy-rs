@@ -210,9 +210,10 @@ config.set(
   credentials). In-memory SQLite tenant databases are the exception: while their source stays
   the same they keep their connection, and so their previous pool settings, because replacing it
   would destroy the database. This works for the forms v4 supports and a few more: `:memory:` (also percent-encoded), `?mode=memory` (the built-in
-  `file:_tenancy_inmemory_<id>?mode=memory&cache=shared`) and options sqlx flags as in-memory.
-  A custom manager returning other in-memory forms (`file::memory:`, `vfs=memdb`) loses the
-  database when the template changes, as v4 does without `persistInMemoryConnectionUsing`.
+  `file:_tenancy_inmemory_<id>?mode=memory&cache=shared`), options sqlx flags as in-memory,
+  and `vfs=memdb`. A `file:` filename (`file::memory:`) is a URI only under an empty base
+  path: laravel-rust puts the base path in front of every relative filename, which makes it a
+  file on disk.
 - Tenant connections stay registered (each with its own pool) until their configuration
   changes, so by default every tenant served keeps one. To bound them, set
   `DatabaseTenancyConfig::max_open_connections(Some(n))` (or `TENANCY_MAX_OPEN_CONNECTIONS`;
@@ -223,7 +224,9 @@ config.set(
   running scope never loses its connection; an evicted connection is registered again the
   next time a scope or `tenant_connection()` needs it. When every open connection is busy, the
   cap is exceeded temporarily rather than waiting (which could deadlock nested scopes) or
-  failing; the extra connections close as soon as their scopes end. In-memory SQLite tenant
+  failing; a connection whose scope just ended stays open until the next registration or scope
+  end of another connection closes it as the least recently used idle one, so the overshoot is
+  at most the busy connections plus one. In-memory SQLite tenant
   connections are never evicted and don't count against the cap. Outside those scopes, hold
   `database::lease_connection(name)` while using a tenant connection directly.
 - Tenant migrations have their own runner (laravel-rust has no programmatic migrator or

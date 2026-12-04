@@ -5,7 +5,9 @@
 use laravel::{Application, db::Json, model::create, testing::prelude::*};
 use laravel_tenancy::{
     TenancyConfig, Tenant, TenantModel,
-    database::{DatabaseTenancyBootstrapper, DatabaseTenancyConfig, TenantDatabase},
+    database::{
+        DatabaseTenancyBootstrapper, DatabaseTenancyConfig, TenantDatabase, lease_connection,
+    },
     lifecycle::{PipelineStep, Pipelines},
 };
 use tempfile::TempDir;
@@ -179,7 +181,7 @@ async fn a_connection_in_use_is_not_evicted() -> laravel::Result<()> {
                 assert_eq!(open(), sorted(&[&ca, &cb]));
             })
             .await?;
-            // b's scope ended: the overshoot is trimmed, and a survives.
+            // b's scope ended and restoring a re-registered it: that made room by closing b.
             assert_eq!(open(), vec![ca.clone()]);
             touch(&c).await?;
             assert_eq!(open(), vec![ca.clone()]);
@@ -232,6 +234,88 @@ async fn in_memory_databases_are_never_evicted() -> laravel::Result<()> {
         })
         .await??;
         assert_eq!(notes, 1);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn tenant_connection_keeps_the_connection_it_returns() -> laravel::Result<()> {
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(&directory, 1).await;
+    app.scope(async || {
+        let a = tenant("a").await?;
+        let b = tenant("b").await?;
+        let (ca, cb) = (connection(&a), connection(&b));
+        touch(&a).await?;
+        let busy = lease_connection(&ca).expect("a is registered");
+
+        // Over the cap while a is busy: releasing tenant_connection()'s own lease must not
+        // close b before or after the handle is taken.
+        laravel_tenancy::initialize(&b).await?;
+        let handle = laravel_tenancy::database::tenant_connection()?;
+        handle.query("SELECT 1").select().await?;
+        assert_eq!(open(), sorted(&[&ca, &cb]));
+
+        // a's release closes b, the idle one; the handle keeps b's pools.
+        drop(busy);
+        assert_eq!(open(), vec![ca.clone()]);
+        handle.query("SELECT 1").select().await?;
+        laravel_tenancy::end().await
+    })
+    .await
+}
+
+#[laravel::test]
+async fn recency_counts_from_the_end_of_a_scope() -> laravel::Result<()> {
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(&directory, 2).await;
+    app.scope(async || {
+        let [a, b, c, d] = [
+            tenant("a").await?,
+            tenant("b").await?,
+            tenant("c").await?,
+            tenant("d").await?,
+        ];
+        let [ca, _, _, cd] = [&a, &b, &c, &d].map(connection);
+        touch(&a).await?;
+        // A long scope of a starts first and ends after b and c were used.
+        let long = lease_connection(&ca).expect("a is registered");
+        touch(&b).await?;
+        touch(&c).await?;
+        drop(long);
+
+        touch(&d).await?;
+        assert_eq!(
+            open(),
+            sorted(&[&ca, &cd]),
+            "c was used before a's scope ended"
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_lease_from_before_a_purge_does_not_release_the_new_registration() -> laravel::Result<()>
+{
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(&directory, 1).await;
+    app.scope(async || {
+        let a = tenant("a").await?;
+        let b = tenant("b").await?;
+        let ca = connection(&a);
+        touch(&a).await?;
+        let stale = lease_connection(&ca).expect("a is registered");
+        TenantDatabase::of(&a.to_current()?)?.purge();
+        touch(&a).await?;
+        let current = lease_connection(&ca).expect("a is registered again");
+        drop(stale);
+
+        touch(&b).await?;
+        assert!(open().contains(&ca), "a is still leased");
+        drop(current);
+        assert_eq!(open(), vec![ca.clone()]);
         Ok::<_, laravel::Error>(())
     })
     .await
