@@ -276,9 +276,26 @@ Application::configure().with_logging(|logging, config| {
 });
 ```
 
-A background thread writes the lines, keeping the most recently used files open; `logs::flush()`
-waits for it. Add `PipelineStep::DeleteLogs` to the `deleted` pipeline to delete a tenant's log
-files with it (`DeleteStorage` closes them first when they live in the tenant's storage).
+A background thread writes the lines, keeping the most recently used files open. It lives as
+long as the process, so call `logs::flush()` once the application has stopped, or the last lines
+are lost:
+
+```rust,ignore
+fn main() -> std::process::ExitCode {
+    let code = application().run();
+    if let Err(error) = laravel_tenancy::logs::flush() {
+        eprintln!("tenant logs couldn't be flushed: {error}");
+    }
+    code
+}
+```
+
+Add `PipelineStep::DeleteLogs` to the `deleted` pipeline to delete a tenant's log files with it;
+the process running the pipeline (the queue worker too, when it's queued) needs the `TenantLogs`
+layer, or the step fails rather than leave the files behind.
+`DeleteStorage` closes the files kept in the tenant's storage, and holds the tenant's lines until
+the directory is gone. Lines a tenant logs after its logs were deleted (requests still running)
+start new files.
 Tenancy opens no `tenant` span itself, because the context field already marks the lines; to
 export the tenant with OpenTelemetry spans, or to route a task spawned outside the application's
 context, instrument it with `logs::span()`.

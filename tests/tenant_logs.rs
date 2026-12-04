@@ -104,6 +104,8 @@ async fn tenant_lines_go_to_the_tenants_own_file() -> laravel::Result<()> {
         tracing::info!("central before");
         laravel_tenancy::run(&acme, async || {
             laravel::context::add("user_id", 7);
+            // The public context value is diagnostic: overwriting it doesn't move the line.
+            laravel::context::add("tenant_id", globex.id.to_string());
             tracing::warn!(order_id = 42, "acme order");
             tracing::trace!("below the level");
             laravel_tenancy::central(async || tracing::info!("central inside acme")).await
@@ -127,7 +129,7 @@ async fn tenant_lines_go_to_the_tenants_own_file() -> laravel::Result<()> {
         .in_scope(|| tracing::info!("globex detached"));
     tracing::info!("outside everything");
 
-    logs::flush();
+    logs::flush().unwrap();
 
     let mut tenant_directories: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
@@ -169,7 +171,7 @@ async fn tenant_lines_go_to_the_tenants_own_file() -> laravel::Result<()> {
         laravel_tenancy::run(&globex, async || tracing::info!("globex again")).await
     })
     .await?;
-    logs::flush();
+    logs::flush().unwrap();
     assert_eq!(
         messages(&lines(&sink.directory(globex.id))).last(),
         Some(&"globex again")

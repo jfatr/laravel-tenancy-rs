@@ -18,7 +18,8 @@ use std::sync::OnceLock;
 const TENANT: &str = "tenancy.tenant";
 /// Hidden context key holding the names of the bootstrappers that ran for the current tenant.
 const BOOTSTRAPPED: &str = "tenancy.bootstrapped";
-/// Logged context key, so every log line carries the tenant.
+/// Logged context key, so every log line carries the tenant. The application may overwrite it,
+/// so nothing reads it to decide the tenant: [`current_id`] reads the hidden entry.
 pub(crate) const LOGGED_TENANT_ID: &str = "tenant_id";
 /// Hidden context key marking a context that left the [process tenant](boot_process_tenant).
 const CENTRAL: &str = "tenancy.central";
@@ -183,6 +184,19 @@ pub fn initialized() -> bool {
 #[must_use]
 pub fn tenant_id() -> Option<TenantId> {
     current().map(|tenant| tenant.id)
+}
+
+/// The current tenant's key, read from the hidden entry without its attributes.
+///
+/// # Panics
+/// Panics outside the application.
+pub(crate) fn current_id() -> Option<TenantId> {
+    /// The key of the hidden tenant entry; serde skips the attributes.
+    #[derive(serde::Deserialize)]
+    struct TenantKey {
+        id: TenantId,
+    }
+    context::get_hidden::<TenantKey>(TENANT).map(|tenant| tenant.id)
 }
 
 /// The current tenant as stored in the context, without naming its model.

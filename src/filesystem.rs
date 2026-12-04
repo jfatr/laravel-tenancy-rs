@@ -159,13 +159,18 @@ pub fn create_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
 
 /// Delete the tenant's storage directory (`DeleteTenantStorage`).
 ///
+/// Tenant log files kept there ([`TenantLogs::in_tenant_storage`](crate::logs::TenantLogs::in_tenant_storage))
+/// are closed first, and the tenant's lines wait until the directory is gone. It blocks, so
+/// async code calls it through `laravel::task::spawn_blocking`.
+///
 /// # Errors
 /// Returns filesystem errors other than a missing directory.
 pub fn delete_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
-    match std::fs::remove_dir_all(tenant_storage_path(tenant)) {
+    let path = tenant_storage_path(tenant);
+    crate::logs::while_closed(tenant.id, || match std::fs::remove_dir_all(path) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
-    }
+    })
 }
 
 /// The public symlink of a tenant's public storage, `public/public-{key}`.
