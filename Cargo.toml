@@ -13,6 +13,9 @@ categories = ["web-programming"]
 [lib]
 name = "laravel_tenancy"
 
+[package.metadata.docs.rs]
+features = ["mail-smtp"]
+
 [features]
 default = ["database-sqlite"]
 # laravel-rust needs exactly the drivers the application uses; enable the matching one.
@@ -22,7 +25,7 @@ database-mysql = ["laravel/database-mysql"]
 # Helpers for the application's tests: `laravel_tenancy::testing`.
 testing = []
 # Send tenants' mail over SMTP (`laravel_tenancy::mail::Smtp`).
-mail-smtp = ["dep:lettre", "tokio/net"]
+mail-smtp = ["dep:lettre", "tokio/net", "tokio/time"]
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.2", default-features = false }

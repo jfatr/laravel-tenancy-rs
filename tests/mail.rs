@@ -10,10 +10,10 @@ use laravel::{
 };
 use laravel_tenancy::{
     Error, TenancyConfig, TenantModel,
-    mail::{MailSettings, TenantMailer, TenantTransport},
+    mail::{MailSettings, TenantMailer, TenantTransport, pinned},
 };
 use std::sync::{Arc, Mutex};
-use support::{CENTRAL, World, migrations, world};
+use support::{CENTRAL, Customer, World, migrations, world};
 use tempfile::TempDir;
 
 /// Every email any transport sent, as `transport host subject`.
@@ -96,6 +96,25 @@ async fn setup() -> (TempDir, Application, Outbox) {
         .await
         .assert_successful();
     (directory, app, outbox)
+}
+
+/// Wait until `count` background emails were sent, failing after ten seconds.
+async fn wait_for(outbox: &Outbox, count: usize) {
+    let sent = async {
+        while outbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sent| sent.ends_with("background"))
+            .count()
+            < count
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), sent)
+        .await
+        .expect("the background emails weren't sent within ten seconds");
 }
 
 fn message(subject: &str) -> Message {
@@ -195,23 +214,18 @@ async fn queued_mail_uses_the_tenant_that_queued_it() -> laravel::Result<()> {
             mail::to("a@acme.test").queue(message("acme queued")).await
         })
         .await??;
-        // Background work shares the live context: it sees the tenant while it is still current.
+        // A pinned background send keeps its tenant after `run` returns, even when it returns
+        // into another tenant's `run`.
         laravel_tenancy::run(&globex, async || {
-            mail::to("g@globex.test").send_background(message("globex background"))?;
-            for _ in 0..200 {
-                if outbox
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|sent| sent.ends_with("background"))
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+            mail::to("g@globex.test").send_background(pinned(message("globex background")))?;
+            laravel_tenancy::run(&acme, async || {
+                mail::to("a@acme.test").send_background(pinned(message("acme nested background")))
+            })
+            .await??;
             Ok::<_, laravel::Error>(())
         })
         .await??;
+        wait_for(&outbox, 2).await;
         mail::to("admin@central.test")
             .queue(message("central queued"))
             .await?;
@@ -225,6 +239,7 @@ async fn queued_mail_uses_the_tenant_that_queued_it() -> laravel::Result<()> {
         sent,
         [
             "fallback central queued",
+            "tenant smtp.acme.test:587 - acme nested background",
             "tenant smtp.acme.test:587 - acme queued",
             "tenant smtp.globex.test:2525 - globex background",
         ]
@@ -251,5 +266,23 @@ async fn invalid_settings_are_refused() -> laravel::Result<()> {
         error.downcast_ref::<Error>(),
         Some(Error::InvalidMailSettings(_))
     ));
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_tenant_of_another_model_falls_back_without_failing() -> laravel::Result<()> {
+    let (_directory, app, outbox) = setup().await;
+
+    app.scope(async || {
+        let customer = laravel::model::create!(Customer { name: "Initech" }).await?;
+        laravel_tenancy::run(&customer, async || {
+            mail::to("c@initech.test").send(message("customer")).await
+        })
+        .await??;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    assert_eq!(take(&outbox), ["fallback customer"]);
     Ok(())
 }

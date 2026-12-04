@@ -276,17 +276,33 @@ mail::mail(tenant.id).await?;        // Option<MailSettings>
 mail::forget_mail(tenant.id).await?; // back to the fallback mailer
 ```
 
-- Settings are read from the tenant's row on every send, so changes apply at once. Queued mail
-  carries the dispatcher's context, so the worker sends with the tenant that queued it.
-  `send_background` shares the live context and sees the tenant only while it is still current:
-  queue mail sent from inside `run(..)` rather than sending it in the background.
+- Settings are read from the tenant's row on every send, so changes apply at once. A tenant
+  identified with another model than `TenancyConfig::model` (a route's `.model::<Customer>()`)
+  uses the settings the context holds instead. Queued mail carries the dispatcher's context, so
+  the worker sends with the tenant that queued it.
+- `send_background` shares the live context: an unpinned background email uses whichever tenant
+  is current when its transport runs, possibly the central context or another tenant after a
+  nested `run(..)` restores it. Wrap such mailables in `mail::pinned(..)`, which fixes the tenant
+  while the email is rendered:
+  `mail::to(to).send_background(laravel_tenancy::mail::pinned(message))?`.
+- `set_mail` checks only what needs no network (host, port, credentials). The transport's own
+  rules, such as `Smtp`'s ports and private-host checks, apply when sending: settings it refuses
+  make that tenant's mail fall through to the fallback, with the reason in the failover's warning.
 - SMTP needs the `mail-smtp` feature (`lettre` over rustls). `Smtp` refuses private or local
   hosts, ports other than 25/465/587/2525 and unencrypted connections unless built with
-  `Smtp::default().allow_private_hosts()` (for Mailpit and the like). Any other sender, or a
-  recording one in tests, implements `TenantTransport` and goes in `TenantMailer::new(..)`.
+  `Smtp::default().allow_private_hosts()` (for Mailpit and the like). It tries every checked
+  address of the host and gives each step (reaching the server up to its acceptance of the
+  recipients, then the message itself) `Smtp::timeout`, twenty seconds by default. Any other
+  sender, or a recording one in tests, implements `TenantTransport` and goes in
+  `TenantMailer::new(..)`; a `tenant` mailer configured by hand takes `TenantMailer` or `Smtp`
+  settings.
 - The email keeps its rendered sender (`MAIL_FROM_ADDRESS` or `Message::from`). The failover logs
-  a warning each time the `tenant` mailer passes an email on, including central mail, and a
-  tenant server that rejects an email also falls through to the fallback.
+  a warning each time the `tenant` mailer passes an email on, including central mail. A tenant
+  server that refuses an email, or fails before the message is sent, falls through to the
+  fallback. With `Smtp`, a lost connection or a missing reply after the message was sent is
+  reported to the error handler and counts as sent, so the email is never sent twice; a
+  `TenantTransport` of your own should do the same, since any error makes the failover try the
+  next mailer.
 
 ## Cache, storage, Redis
 

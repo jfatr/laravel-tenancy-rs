@@ -21,26 +21,37 @@
 //! ```
 //!
 //! The settings are read from the tenant's row on every send, so a change takes effect at once.
+//! A tenant identified with a model other than [`TenancyConfig::model`] (such as a route's
+//! `InitializeTenancy::by_path().model::<Customer>()`) is not in that model's table; its settings
+//! are then those the context holds, as of when tenancy was initialized.
+//!
 //! Queued mail runs with the context of the code that queued it, so a queued email is sent with
 //! the settings of the tenant that was current when it was queued, even though the worker runs
-//! centrally. `send_background` shares the live context instead: it sees the tenant only while
-//! the tenant is still current, so an email sent in the background from inside
-//! [`run`](crate::run) that is still in flight when `run` returns goes through the fallback. Queue
-//! such mail instead.
+//! centrally. `send_background` shares the live context instead: an unpinned email sent in the
+//! background uses whichever tenant is current when its transport runs, which can be the central
+//! context, or another tenant after a nested [`run`](crate::run) restores it. Wrap mailables sent
+//! with `send_background` from tenant code in [`pinned`], which fixes the tenant while the email is
+//! rendered, before `send_background` returns:
+//!
+//! ```ignore
+//! mail::to("customer@acme.test").send_background(laravel_tenancy::mail::pinned(message))?;
+//! ```
 //!
 //! The failover mailer logs a warning (`Mailer failed, trying the next one`) each time the
 //! `tenant` mailer passes an email on, which includes every email sent from the central context.
-//! A tenant's server that rejects an email also falls through to the next mailer.
+//! A tenant's server that refuses an email, or a failure before the message is sent, also falls
+//! through to the next mailer; with `Smtp`, an unknown outcome after the message was sent doesn't,
+//! so an email is never sent twice.
 //!
 //! The settings choose the server; the email keeps the sender it was rendered with
 //! (`MAIL_FROM_ADDRESS` or [`Message::from`](laravel::mail::Message::from)).
 //!
-//! Sending over SMTP needs the `mail-smtp` feature, which brings [`Smtp`]. Without it, give the
+//! Sending over SMTP needs the `mail-smtp` feature, which brings `Smtp`. Without it, give the
 //! mailer a [`TenantTransport`] of your own with [`TenantMailer::new`].
 
-use crate::{BoxFuture, CurrentTenant, Error, TenancyConfig, TenantId, tenant_id};
-use laravel::config::mail::{Mail, MailerConfig};
-use laravel::mail::{Email, SentMessage, Transport};
+use crate::{BoxFuture, CurrentTenant, Error, TenancyConfig, TenantId};
+use laravel::config::mail::{CustomMailer, Mail, MailerConfig};
+use laravel::mail::{Email, Mailable, Message, SentMessage, Transport, TransportOption};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{fmt, future::Future, sync::Arc};
@@ -63,7 +74,7 @@ pub enum Encryption {
     StartTls,
     /// TLS from the first byte (usually port 465).
     Tls,
-    /// No encryption. [`Smtp`] accepts it only for hosts it trusts.
+    /// No encryption. `Smtp` (feature `mail-smtp`) accepts it only for hosts it trusts.
     None,
 }
 
@@ -173,6 +184,10 @@ impl fmt::Debug for MailSettings {
 /// The tenant model must support [`write_internal`](crate::TenantModel::write_internal), as
 /// [`Tenant`](crate::Tenant) does.
 ///
+/// Only what needs no network is checked here. The transport's own rules, such as `Smtp`'s
+/// allowed ports and hosts, apply when an email is sent: settings it refuses make the tenant's
+/// mail fall through to the next mailer of the failover.
+///
 /// # Errors
 /// [`Error::InvalidMailSettings`] when [`MailSettings::validate`] fails, [`Error::TenantNotFound`]
 /// when no tenant has the key, and database or encryption errors.
@@ -237,13 +252,15 @@ async fn write(tenant: TenantId, value: Value) -> laravel::Result<()> {
     Ok(())
 }
 
-/// Sends an email with a tenant's [`MailSettings`]. [`Smtp`] is the one this crate provides;
-/// tests may record emails instead.
+/// Sends an email with a tenant's [`MailSettings`]. `Smtp` (feature `mail-smtp`) is the one this
+/// crate provides; tests may record emails instead.
 pub trait TenantTransport: Send + Sync + 'static {
     /// Send the email through the server the settings describe.
     ///
     /// # Errors
-    /// Fails when the server can't be reached or doesn't accept the email.
+    /// Fails when the server can't be reached or doesn't accept the email. Any error makes the
+    /// failover try the next mailer, so return `Ok` when the outcome is unknown after the message
+    /// was transmitted, or the email may be sent twice.
     fn send(
         &self,
         settings: &MailSettings,
@@ -272,8 +289,9 @@ impl<T: TenantTransport> ErasedTenantTransport for T {
 /// The settings of a mailer that uses the [`DRIVER`]: the [`TenantTransport`] that sends its
 /// email.
 ///
-/// A mailer configured as `MailerConfig::custom("tenant")` without settings uses [`Smtp`] when the
-/// `mail-smtp` feature is enabled.
+/// A mailer configured as `MailerConfig::custom("tenant")` takes these settings. With the
+/// `mail-smtp` feature it also takes an `Smtp` as its settings, and uses `Smtp::default()` when it
+/// has none. Settings of any other type fail when the mailer is built.
 #[derive(Clone)]
 pub struct TenantMailer {
     transport: Arc<dyn ErasedTenantTransport>,
@@ -316,28 +334,24 @@ impl TenantMailer {
         FAILOVER_MAILER.clone_into(&mut mail.default);
     }
 
-    #[cfg_attr(
-        feature = "mail-smtp",
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "fails without the `mail-smtp` feature"
-        )
-    )]
     fn from_definition(definition: &laravel::mail::MailerDefinition) -> laravel::Result<Self> {
-        if let Ok(mailer) = definition.settings::<Self>() {
-            return Ok(mailer.clone());
-        }
-        #[cfg(feature = "mail-smtp")]
-        {
-            Ok(Self::smtp())
-        }
-        #[cfg(not(feature = "mail-smtp"))]
-        {
-            Err(laravel::Error::msg(format!(
+        if matches!(
+            definition.config(),
+            MailerConfig::Custom(CustomMailer { settings: None, .. })
+        ) {
+            #[cfg(feature = "mail-smtp")]
+            return Ok(Self::smtp());
+            #[cfg(not(feature = "mail-smtp"))]
+            return Err(laravel::Error::msg(format!(
                 "mailer `{}` needs `TenantMailer` settings, or the `mail-smtp` feature",
                 definition.name()
-            )))
+            )));
         }
+        #[cfg(feature = "mail-smtp")]
+        if let Ok(smtp) = definition.settings::<Smtp>() {
+            return Ok(Self::new(smtp.clone()));
+        }
+        definition.settings::<Self>().cloned()
     }
 }
 
@@ -350,17 +364,89 @@ pub(crate) fn register(drivers: &mut laravel::mail::Drivers) {
     });
 }
 
-/// The transport of the [`DRIVER`]: the current tenant's settings, or a refusal.
+/// The tenant an email was rendered for, which [`pinned`] attaches to it.
+#[derive(Serialize, Deserialize)]
+struct TenantPin {
+    /// The tenant's key, or `None` for the central context.
+    tenant: Option<TenantId>,
+    /// The tenant's encrypted settings as the context held them, for a tenant that isn't in
+    /// [`TenancyConfig::model`].
+    settings: Option<String>,
+}
+
+impl TransportOption for TenantPin {
+    const NAME: &'static str = "tenancy.mail";
+}
+
+/// A mailable whose email is sent for the tenant that is current while it is rendered. See
+/// [`pinned`].
+#[derive(Debug, Clone)]
+pub struct Pinned<M>(M);
+
+/// Send `mailable` for the tenant that is current when it is rendered, whatever is current when
+/// its transport runs.
+///
+/// `send_background` renders the email before it returns, but its transport runs later, in the
+/// live context, which can be the central context or another tenant by then. Queued mail doesn't
+/// need this: the queue keeps the context of the code that queued it.
+///
+/// ```ignore
+/// mail::to("customer@acme.test").send_background(laravel_tenancy::mail::pinned(message))?;
+/// ```
+pub const fn pinned<M: Mailable>(mailable: M) -> Pinned<M> {
+    Pinned(mailable)
+}
+
+impl<M: Mailable> Mailable for Pinned<M> {
+    fn build(&self) -> laravel::Result<Message> {
+        let current = crate::current();
+        let settings = current
+            .as_ref()
+            .and_then(|tenant| tenant.internal(SETTINGS_KEY))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Ok(self.0.build()?.with(TenantPin {
+            tenant: current.map(|tenant| tenant.id),
+            settings,
+        }))
+    }
+}
+
+/// The settings an email is sent with: those of the tenant it was pinned to, or of the current
+/// tenant, read fresh from [`TenancyConfig::model`]. A tenant that model doesn't have was
+/// identified with another model; its settings are then those the pin or the context holds.
+async fn settings_for(email: &Email) -> laravel::Result<Option<MailSettings>> {
+    let held = match email.option::<TenantPin>()? {
+        Some(pin) => pin.tenant.map(|id| {
+            let mut attributes = Map::new();
+            attributes.insert(
+                format!("{}{SETTINGS_KEY}", crate::INTERNAL_PREFIX),
+                pin.settings.map_or(Value::Null, Value::String),
+            );
+            CurrentTenant {
+                id,
+                attributes: Value::Object(attributes),
+            }
+        }),
+        None => crate::current(),
+    };
+    let Some(held) = held else {
+        return Ok(None);
+    };
+    match TenancyConfig::current().model.find(held.id).await? {
+        Some(fresh) => settings_of(&fresh),
+        None => settings_of(&held),
+    }
+}
+
+/// The transport of the [`DRIVER`]: the tenant's settings, or a refusal.
 struct TenantTransportDriver {
     mailer: TenantMailer,
 }
 
 impl Transport for TenantTransportDriver {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
-        let Some(id) = tenant_id() else {
-            return Err(Error::MailNotConfigured.into());
-        };
-        let settings = mail(id).await?.ok_or(Error::MailNotConfigured)?;
+        let settings = settings_for(email).await?.ok_or(Error::MailNotConfigured)?;
         self.mailer.transport.send(&settings, email).await
     }
 }
@@ -373,11 +459,15 @@ mod smtp {
     use super::{Encryption, MailSettings, TenantTransport};
     use crate::Error;
     use laravel::mail::{Email, SentMessage};
-    use lettre::address::Envelope;
-    use lettre::transport::smtp::authentication::Credentials;
-    use lettre::transport::smtp::client::{Tls, TlsParameters};
-    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor};
-    use std::net::IpAddr;
+    use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+    use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
+    use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
+    use lettre::transport::smtp::extension::{
+        ClientId, Extension, MailBodyParameter, MailParameter,
+    };
+    use std::fmt::Display;
+    use std::future::Future;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::Duration;
 
     /// Ports that carry mail submission.
@@ -388,8 +478,14 @@ mod smtp {
     /// Tenants choose the host, so by default it is checked as any address a user supplies: the
     /// name is resolved once, a private, loopback or link-local address is refused, only the
     /// submission ports (25, 465, 587, 2525) are allowed, the connection must be encrypted, and the
-    /// connection goes to the address that was checked. [`allow_private_hosts`] lifts these
-    /// checks, for a development server such as Mailpit on `localhost:1025`.
+    /// connection goes to the addresses that were checked, in order. [`allow_private_hosts`] lifts
+    /// these checks, for a development server such as Mailpit on `localhost:1025`.
+    ///
+    /// A send fails, so the failover can use the next mailer, while nothing was transmitted: when
+    /// the host can't be reached, refuses the sender or a recipient, or takes too long before the
+    /// message is sent. Once the message has been sent, a refusal from the server fails too, but a
+    /// lost connection or a missing reply leaves the outcome unknown: that is reported to the
+    /// error handler and the send counts as done, so the failover doesn't send a second copy.
     ///
     /// [`allow_private_hosts`]: Smtp::allow_private_hosts
     #[derive(Debug, Clone)]
@@ -415,7 +511,9 @@ mod smtp {
             self
         }
 
-        /// Give up on a server after this long. Twenty seconds by default.
+        /// How long each step may take: reaching the server and getting it to accept the
+        /// recipients, then sending the message and getting the server's reply. Twenty seconds by
+        /// default.
         #[must_use]
         pub const fn timeout(mut self, timeout: Duration) -> Self {
             self.timeout = timeout;
@@ -441,8 +539,8 @@ mod smtp {
             Ok(())
         }
 
-        /// Resolve the host once and check the address it points at.
-        async fn resolve(&self, settings: &MailSettings) -> Result<IpAddr, Error> {
+        /// Resolve the host once and check every address it points at.
+        async fn resolve(&self, settings: &MailSettings) -> Result<Vec<SocketAddr>, Error> {
             let invalid = |reason: &str| Error::InvalidMailSettings(reason.to_owned());
             let addresses: Vec<IpAddr> = match settings.host.parse::<IpAddr>() {
                 Ok(address) => vec![address],
@@ -452,47 +550,60 @@ mod smtp {
                     .map(|address| address.ip())
                     .collect(),
             };
+            if addresses.is_empty() {
+                return Err(invalid("the host has no address"));
+            }
             if !self.allow_private_hosts && addresses.iter().any(|address| !is_public(*address)) {
                 return Err(invalid("the host points at a private or local address"));
             }
-            addresses
-                .first()
-                .copied()
-                .ok_or_else(|| invalid("the host has no address"))
+            Ok(addresses
+                .into_iter()
+                .map(|address| SocketAddr::new(address, settings.port))
+                .collect())
         }
-    }
 
-    impl TenantTransport for Smtp {
-        async fn send(
+        /// Connect, secure, authenticate and get the server to accept the sender, the recipients
+        /// and the start of the message: everything before the message itself is transmitted.
+        async fn prepare(
             &self,
             settings: &MailSettings,
             email: &Email,
-        ) -> laravel::Result<SentMessage> {
-            self.check(settings)?;
-            let address = self.resolve(settings).await?;
-            // lettre's errors carry no credentials.
-            let failed = |what: &str, error: &dyn std::fmt::Display| {
-                laravel::Error::msg(format!("tenant mail: {what}: {error}"))
+            raw: &[u8],
+        ) -> laravel::Result<AsyncSmtpConnection> {
+            let addresses = self.resolve(settings).await?;
+            let tls = || TlsParameters::new(settings.host.clone()).map_err(failed("tls"));
+            let hello = ClientId::default();
+            let wrapper = match settings.encryption {
+                Encryption::Tls => Some(tls()?),
+                Encryption::StartTls | Encryption::None => None,
             };
-            let tls =
-                || TlsParameters::new(settings.host.clone()).map_err(|error| failed("tls", &error));
-            let mut builder =
-                AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(address.to_string())
-                    .port(settings.port)
-                    .timeout(Some(self.timeout));
-            builder = match settings.encryption {
-                Encryption::StartTls => builder.tls(Tls::Required(tls()?)),
-                Encryption::Tls => builder.tls(Tls::Wrapper(tls()?)),
-                Encryption::None => builder.tls(Tls::None),
-            };
+            let mut conn = AsyncSmtpConnection::connect_tokio1(
+                &addresses[..],
+                Some(self.timeout),
+                &hello,
+                wrapper,
+                None,
+            )
+            .await
+            .map_err(failed("connect"))?;
+            if settings.encryption == Encryption::StartTls {
+                conn.starttls(tls()?, &hello)
+                    .await
+                    .map_err(failed("starttls"))?;
+            }
             if let (Some(user), Some(password)) = (&settings.username, &settings.password) {
-                builder = builder.credentials(Credentials::new(user.clone(), password.clone()));
+                conn.auth(
+                    &[Mechanism::Plain, Mechanism::Login],
+                    &Credentials::new(user.clone(), password.clone()),
+                )
+                .await
+                .map_err(failed("authentication"))?;
             }
 
             let parse = |address: &str| {
                 address
                     .parse::<lettre::Address>()
-                    .map_err(|error| failed("address", &error))
+                    .map_err(failed("address"))
             };
             let from = parse(email.from().email())?;
             let recipients = email
@@ -502,50 +613,131 @@ mod smtp {
                 .chain(email.bcc())
                 .map(|recipient| parse(recipient.email()))
                 .collect::<laravel::Result<Vec<_>>>()?;
-            let envelope = Envelope::new(Some(from), recipients)
-                .map_err(|error| failed("envelope", &error))?;
-            let raw = email.to_mime().await?;
-
-            builder
-                .build()
-                .send_raw(&envelope, &raw)
+            let refused = |reason: &str| laravel::Error::msg(format!("tenant mail: {reason}"));
+            let mut parameters = Vec::new();
+            let ascii = std::iter::once(&from)
+                .chain(&recipients)
+                .all(|address| AsRef::<str>::as_ref(address).is_ascii());
+            if !ascii {
+                if !conn.server_info().supports_feature(Extension::SmtpUtfEight) {
+                    return Err(refused("the server doesn't support SMTPUTF8 addresses"));
+                }
+                parameters.push(MailParameter::SmtpUtfEight);
+            }
+            if !raw.is_ascii() {
+                if !conn.server_info().supports_feature(Extension::EightBitMime) {
+                    return Err(refused("the server doesn't support 8BITMIME"));
+                }
+                parameters.push(MailParameter::Body(MailBodyParameter::EightBitMime));
+            }
+            conn.command(Mail::new(Some(from), parameters))
                 .await
-                .map_err(|error| failed("the server refused the email", &error))?;
-            Ok(SentMessage::default())
+                .map_err(failed("sender"))?;
+            for recipient in recipients {
+                conn.command(Rcpt::new(recipient, Vec::new()))
+                    .await
+                    .map_err(failed("recipient"))?;
+            }
+            let data = conn.command(Data).await.map_err(failed("data"))?;
+            if !data.has_code(354) {
+                return Err(refused("the server didn't accept the message data"));
+            }
+            Ok(conn)
         }
     }
 
-    /// Whether an address is reachable on the public internet.
-    fn is_public(address: IpAddr) -> bool {
-        match address {
-            IpAddr::V4(v4) => {
-                let [a, b, ..] = v4.octets();
-                !(v4.is_private()
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_documentation()
-                    || v4.is_multicast()
-                    || a == 0
-                    // Shared address space (100.64.0.0/10) and benchmarking (198.18.0.0/15).
-                    || (a == 100 && (64..128).contains(&b))
-                    || (a == 198 && (18..20).contains(&b))
-                    || a >= 240)
-            }
-            IpAddr::V6(v6) => {
-                if let Some(v4) = v6.to_ipv4_mapped() {
-                    return is_public(IpAddr::V4(v4));
+    /// Map a `lettre` error to a send failure. `lettre`'s errors carry no credentials.
+    fn failed<E: Display>(what: &'static str) -> impl Fn(E) -> laravel::Error {
+        move |error| laravel::Error::msg(format!("tenant mail: {what}: {error}"))
+    }
+
+    /// Run `step` for at most `limit`.
+    async fn within<T>(
+        limit: Duration,
+        step: impl Future<Output = laravel::Result<T>>,
+    ) -> laravel::Result<T> {
+        tokio::time::timeout(limit, step)
+            .await
+            .unwrap_or_else(|_| Err(laravel::Error::msg("tenant mail: the server timed out")))
+    }
+
+    impl TenantTransport for Smtp {
+        async fn send(
+            &self,
+            settings: &MailSettings,
+            email: &Email,
+        ) -> laravel::Result<SentMessage> {
+            self.check(settings)?;
+            let raw = email.to_mime().await?;
+            let mut conn = within(self.timeout, self.prepare(settings, email, &raw)).await?;
+            let outcome = tokio::time::timeout(self.timeout, conn.message(&raw)).await;
+            conn.abort().await;
+            match outcome {
+                Ok(Ok(_)) => Ok(SentMessage::default()),
+                Ok(Err(error)) if error.is_permanent() || error.is_transient() => {
+                    Err(failed("the server refused the email")(error))
                 }
-                let first = v6.segments()[0];
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    // Unique local (fc00::/7) and link-local (fe80::/10).
-                    || (first & 0xfe00) == 0xfc00
-                    || (first & 0xffc0) == 0xfe80)
+                Ok(Err(error)) => {
+                    laravel::report(failed("outcome unknown after the message was sent")(error));
+                    Ok(SentMessage::default())
+                }
+                Err(_) => {
+                    laravel::report(laravel::Error::msg(
+                        "tenant mail: outcome unknown after the message was sent: the server timed out",
+                    ));
+                    Ok(SentMessage::default())
+                }
             }
         }
+    }
+
+    /// Whether an IPv4 address is reachable on the public internet.
+    fn is_public_v4(v4: Ipv4Addr) -> bool {
+        let [a, b, ..] = v4.octets();
+        !(v4.is_private()
+            || v4.is_loopback()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_broadcast()
+            || v4.is_documentation()
+            || v4.is_multicast()
+            || a == 0
+            // Shared address space (100.64.0.0/10) and benchmarking (198.18.0.0/15).
+            || (a == 100 && (64..128).contains(&b))
+            || (a == 198 && (18..20).contains(&b))
+            || a >= 240)
+    }
+
+    /// Whether an address is reachable on the public internet. IPv6 is an allowlist: an address
+    /// that carries an IPv4 one is judged by it, and otherwise only global unicast (`2000::/3`)
+    /// outside the special blocks is public.
+    fn is_public(address: IpAddr) -> bool {
+        let v6 = match address {
+            IpAddr::V4(v4) => return is_public_v4(v4),
+            IpAddr::V6(v6) => v6,
+        };
+        let s = v6.segments();
+        let embedded = |high: u16, low: u16| {
+            is_public_v4(Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)))
+        };
+        // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::/96), including :: and ::1.
+        if let Some(v4) = v6.to_ipv4() {
+            return is_public_v4(v4);
+        }
+        // NAT64 (64:ff9b::/96).
+        if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+            return embedded(s[6], s[7]);
+        }
+        // 6to4 (2002::/16).
+        if s[0] == 0x2002 {
+            return embedded(s[1], s[2]);
+        }
+        (s[0] & 0xe000) == 0x2000
+            // IETF protocol assignments (2001::/23), including Teredo and benchmarking.
+            && !(s[0] == 0x2001 && s[1] < 0x0200)
+            // Documentation (2001:db8::/32 and 3fff::/20).
+            && !(s[0] == 0x2001 && s[1] == 0x0db8)
+            && (s[0] & 0xfff0) != 0x3ff0
     }
 
     #[cfg(test)]
@@ -566,10 +758,25 @@ mod smtp {
                 "fd00::1",
                 "fe80::1",
                 "::ffff:127.0.0.1",
+                "::a00:8",
+                "64:ff9b::a00:5",
+                "2002:a00:5::1",
+                "fec0::1",
+                "2001:db8::1",
+                "2001::1",
+                "3fff::1",
+                "64:ff9b:1::1",
+                "100::1",
+                "ff02::1",
             ] {
                 assert!(!is_public(address.parse().unwrap()), "{address}");
             }
-            for address in ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+            for address in [
+                "93.184.216.34",
+                "2606:2800:220:1:248:1893:25c8:1946",
+                "64:ff9b::5db8:d822",
+                "2002:5db8:d822::1",
+            ] {
                 assert!(is_public(address.parse().unwrap()), "{address}");
             }
         }
