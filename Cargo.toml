@@ -1,13 +1,14 @@
 [package]
-name = "laravel-tenancy"
+name = "laravel-tenancy-rs"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Multi-tenancy for Laravel for Rust, inspired by stancl/tenancy"
+repository = "https://github.com/jfatr/laravel-tenancy-rs"
+readme = "README.md"
 license = "MIT"
 keywords = ["laravel", "tenancy", "multi-tenant", "saas"]
 categories = ["web-programming"]
-publish = false
 
 [lib]
 name = "laravel_tenancy"
