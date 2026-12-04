@@ -213,6 +213,19 @@ config.set(
   `file:_tenancy_inmemory_<id>?mode=memory&cache=shared`) and options sqlx flags as in-memory.
   A custom manager returning other in-memory forms (`file::memory:`, `vfs=memdb`) loses the
   database when the template changes, as v4 does without `persistInMemoryConnectionUsing`.
+- Tenant connections stay registered (each with its own pool) until their configuration
+  changes, so by default every tenant served keeps one. To bound them, set
+  `DatabaseTenancyConfig::max_open_connections(Some(n))` (or `TENANCY_MAX_OPEN_CONNECTIONS`;
+  off by default, which keeps the previous behaviour). Beyond `n`, registering a tenant
+  connection closes the least recently used one that no scope is using and dispatches
+  `database::TenantConnectionEvicted` (in the background). `run`, `scoped`, the identification
+  and job middleware and the database jobs hold a `ConnectionLease` while they run, so a
+  running scope never loses its connection; an evicted connection is registered again the
+  next time a scope or `tenant_connection()` needs it. When every open connection is busy, the
+  cap is exceeded temporarily rather than waiting (which could deadlock nested scopes) or
+  failing; the extra connections close as soon as their scopes end. In-memory SQLite tenant
+  connections are never evicted and don't count against the cap. Outside those scopes, hold
+  `database::lease_connection(name)` while using a tenant connection directly.
 - Tenant migrations have their own runner (laravel-rust has no programmatic migrator or
   rollback): `tenant_migrations` table, one transaction per migration, reversible steps.
 

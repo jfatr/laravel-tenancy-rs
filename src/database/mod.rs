@@ -10,12 +10,16 @@
 //! [`Domain`](crate::Domain) always use the central connection.
 
 mod config;
+mod connections;
 mod managers;
 mod migrations;
 
 pub use config::{
     CredentialGenerator, DatabaseTenancyConfig, DriverKey, NameGenerator, TenantDatabase,
-    connection_fingerprint, driver_of, register_connection,
+    connection_fingerprint, driver_of,
+};
+pub use connections::{
+    ConnectionLease, TenantConnectionEvicted, lease_connection, register_connection,
 };
 pub use managers::{
     ALLOWED_PARAMETER_CHARACTERS, ALLOWED_PASSWORD_CHARACTERS, MySqlDatabaseManager,
@@ -98,6 +102,8 @@ pub fn tenant_connection_name() -> Option<String> {
 /// Returns [`Error::NotInitialized`] when no tenant database is active.
 pub fn tenant_connection() -> laravel::Result<AnyConnection> {
     let name = tenant_connection_name().ok_or(Error::NotInitialized)?;
+    // Reopens the connection if the cap evicted it since the tenant was initialized.
+    drop(lease_connection(&name));
     laravel::db::connection(&name)
 }
 
@@ -152,7 +158,11 @@ pub async fn scoped<F: Future>(future: F) -> F::Output {
     let connection =
         tenant_connection_name().or_else(|| uses_database_tenancy().then(central_connection_name));
     match connection {
-        Some(name) => laravel::db::using_connection(name, future).await,
+        Some(name) => {
+            // Keeps the tenant connection open (and reopens it if evicted) while `future` runs.
+            let _lease = lease_connection(&name);
+            laravel::db::using_connection(name, future).await
+        }
         None => future.await,
     }
 }
@@ -207,6 +217,7 @@ impl TenancyBootstrapper for DatabaseTenancyBootstrapper {
             }
             let name = database.register()?;
             if self.harden {
+                let _lease = lease_connection(&name);
                 let table = TenancyConfig::current().model.table;
                 let connection = laravel::db::connection(&name)?;
                 if connection.schema().has_table(table).await? {
@@ -326,6 +337,7 @@ where
 {
     let database = TenantDatabase::of(tenant)?;
     let name = database.register()?;
+    let _lease = lease_connection(&name);
     let connection = laravel::db::connection(&name)?;
     Box::pin(run_current(tenant.clone(), async || {
         laravel::db::using_connection(name.clone(), work(connection)).await

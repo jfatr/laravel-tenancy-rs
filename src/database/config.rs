@@ -6,18 +6,7 @@ use laravel::{
     config::database::{ConnectionConfig, Host, Source},
     db::{AnyConnection, Driver},
 };
-use std::{
-    collections::{BTreeMap, HashMap},
-    fmt,
-    path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
-};
-
-/// The fingerprint and source text each tenant connection was registered with, by name.
-fn registrations() -> &'static Mutex<HashMap<String, (u64, String)>> {
-    static REGISTRATIONS: OnceLock<Mutex<HashMap<String, (u64, String)>>> = OnceLock::new();
-    REGISTRATIONS.get_or_init(Mutex::default)
-}
+use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
 
 /// FNV-1a over the parts, each followed by a separator: stable across runs and Rust versions.
 fn fnv<'a>(parts: impl IntoIterator<Item = &'a str>) -> u64 {
@@ -69,7 +58,7 @@ pub fn connection_fingerprint(config: &ConnectionConfig) -> u64 {
 }
 
 /// The source's real text: the URL, or the typed options with their credentials.
-fn source_text(config: &ConnectionConfig) -> String {
+pub(super) fn source_text(config: &ConnectionConfig) -> String {
     #[allow(unreachable_patterns)]
     match &config.source {
         Source::Url(url) => url.clone(),
@@ -126,36 +115,6 @@ pub(crate) fn in_memory_sqlite(source: &Source) -> bool {
     }
 }
 
-/// Register `config` under `name` unless the same configuration is already registered there;
-/// otherwise `add_connection` replaces the entry and closes its old pools. Tenant database and
-/// RLS connections register through it, so a changed template or tenant setting takes effect.
-///
-/// An in-memory SQLite database is kept as long as its source is the same, whatever else
-/// changed, because replacing its pools would destroy its only copy.
-pub fn register_connection(name: &str, config: ConnectionConfig) {
-    let manager = laravel::db::manager();
-    let fingerprint = connection_fingerprint(&config);
-    let source = source_text(&config);
-    let mut registered = registrations()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let exists = manager
-        .connection_names()
-        .iter()
-        .any(|existing| existing == name);
-    let keep = exists
-        && registered
-            .get(name)
-            .is_some_and(|(previous, previous_source)| {
-                *previous == fingerprint
-                    || (in_memory_sqlite(&config.source) && *previous_source == source)
-            });
-    if !keep {
-        manager.add_connection(name.to_owned(), config);
-        registered.insert(name.to_owned(), (fingerprint, source));
-    }
-}
-
 /// Generates a tenant database (or schema) name.
 pub type NameGenerator = Arc<dyn Fn(&CurrentTenant, Driver) -> String + Send + Sync>;
 /// Generates credentials for permission-controlled managers.
@@ -190,6 +149,11 @@ pub struct DatabaseTenancyConfig {
     pub seeder: Option<super::TenantSeeder>,
     /// Treat an existing database or user as created instead of failing (`CreateDatabase::$ignoreExisting`).
     pub ignore_existing: bool,
+    /// The most tenant connections kept open at once (`TENANCY_MAX_OPEN_CONNECTIONS`). `None`
+    /// (the default) keeps every tenant connection registered until its configuration changes.
+    /// Beyond the cap, the least recently used connection that no scope is using is closed; see
+    /// [`register_connection`](super::register_connection).
+    pub max_open_connections: Option<usize>,
 }
 
 /// A [`Driver`] usable as a map key.
@@ -245,6 +209,7 @@ impl Default for DatabaseTenancyConfig {
             migrations: super::TenantMigrations::default(),
             seeder: None,
             ignore_existing: false,
+            max_open_connections: None,
         }
     }
 }
@@ -275,6 +240,14 @@ impl DatabaseTenancyConfig {
         self
     }
 
+    /// Keep at most `max` tenant connections open, closing the least recently used idle one
+    /// beyond it. `None` removes the cap.
+    #[must_use]
+    pub const fn max_open_connections(mut self, max: Option<usize>) -> Self {
+        self.max_open_connections = max;
+        self
+    }
+
     /// The central connection's name.
     #[must_use]
     pub fn central_connection_name(&self) -> String {
@@ -297,6 +270,7 @@ impl fmt::Debug for DatabaseTenancyConfig {
             .field("sqlite_path", &self.sqlite_path)
             .field("migrations", &self.migrations)
             .field("ignore_existing", &self.ignore_existing)
+            .field("max_open_connections", &self.max_open_connections)
             .field("managers", &self.managers.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
@@ -414,7 +388,7 @@ impl TenantDatabase {
     /// closes its old pools.
     pub fn register(&self) -> laravel::Result<String> {
         let name = self.connection_name();
-        register_connection(&name, self.connection_config()?);
+        super::register_connection(&name, self.connection_config()?);
         Ok(name)
     }
 
@@ -425,10 +399,7 @@ impl TenantDatabase {
         if manager.connection_names().contains(&name) {
             manager.remove_connection(&name);
         }
-        registrations()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&name);
+        super::connections::forget_connection(&name);
     }
 
     /// Whether the manager creates a database user for the tenant.

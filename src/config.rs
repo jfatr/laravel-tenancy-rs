@@ -60,7 +60,8 @@ impl Default for TenancyConfig {
 }
 
 impl TenancyConfig {
-    /// Read `TENANCY_CENTRAL_DOMAINS` (comma separated) and `TENANCY_PATH_PARAMETER`.
+    /// Read `TENANCY_CENTRAL_DOMAINS` (comma separated), `TENANCY_PATH_PARAMETER` and the other
+    /// `TENANCY_*` variables, such as `TENANCY_MAX_OPEN_CONNECTIONS`.
     #[must_use]
     pub fn from_env(env: &Env) -> Self {
         let defaults = Self::default();
@@ -101,6 +102,7 @@ impl TenancyConfig {
                 suffix: env
                     .get("TENANCY_DATABASE_SUFFIX")
                     .unwrap_or(defaults.database.suffix),
+                max_open_connections: env.get("TENANCY_MAX_OPEN_CONNECTIONS"),
                 ..defaults.database
             },
             rls: crate::rls::RlsConfig {
