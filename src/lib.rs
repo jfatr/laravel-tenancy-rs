@@ -19,6 +19,7 @@ mod identification;
 pub mod impersonation;
 pub mod lifecycle;
 pub mod logs;
+pub mod mail;
 pub mod maintenance;
 mod models;
 pub mod pending;

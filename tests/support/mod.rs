@@ -19,7 +19,7 @@ use serde::Deserialize;
 use std::sync::Mutex;
 use tempfile::TempDir;
 
-laravel::db::migrations!(fn migrations = "tests/migrations");
+laravel::db::migrations!(pub fn migrations = "tests/migrations");
 
 pub const CENTRAL: &str = "support.test";
 

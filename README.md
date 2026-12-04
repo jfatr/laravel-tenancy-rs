@@ -20,7 +20,8 @@ laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.3", default-fea
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
-uses (`database-sqlite`, `database-postgres`, `database-mysql`). `laravel-rust` is a caret
+uses (`database-sqlite`, `database-postgres`, `database-mysql`), and `mail-smtp` to send tenants'
+mail over SMTP. `laravel-rust` is a caret
 dependency (`0.2`), so the crate combines with any 0.2.x application.
 
 ## Quick start (single database)
@@ -254,6 +255,38 @@ The middleware scopes the handler only. laravel-rust restores a job's model fiel
 middleware, on the worker's default connection, and runs `failed` hooks and a chain's `catch`
 callbacks outside it: a job whose models live in another database than the worker's default
 carries their keys and loads them in the handler.
+
+## Mail
+
+`MailConfigBootstrapper` rewrites the mailer's configuration per tenant; laravel-rust builds its
+mailers at boot, so the service provider registers a `tenant` mail driver instead. Its transport
+sends with the current tenant's mail server and refuses the email when no tenant is current or the
+tenant has none, so a failover mailer falls through to the application's mailer:
+
+```rust,ignore
+use laravel_tenancy::mail::{self, MailSettings, TenantMailer};
+
+// In `with_config`: adds the `tenant` mailer and a `tenancy` failover (`tenant`, then `resend`),
+// and makes `tenancy` the default mailer.
+TenantMailer::smtp().register(&mut config.mail, "resend");
+
+// Stored encrypted in the tenant's internal `tenancy_mail` attribute.
+mail::set_mail(tenant.id, &MailSettings::new("smtp.acme.test", 587).credentials("acme", "secret")).await?;
+mail::mail(tenant.id).await?;        // Option<MailSettings>
+mail::forget_mail(tenant.id).await?; // back to the fallback mailer
+```
+
+- Settings are read from the tenant's row on every send, so changes apply at once. Queued mail
+  carries the dispatcher's context, so the worker sends with the tenant that queued it.
+  `send_background` shares the live context and sees the tenant only while it is still current:
+  queue mail sent from inside `run(..)` rather than sending it in the background.
+- SMTP needs the `mail-smtp` feature (`lettre` over rustls). `Smtp` refuses private or local
+  hosts, ports other than 25/465/587/2525 and unencrypted connections unless built with
+  `Smtp::default().allow_private_hosts()` (for Mailpit and the like). Any other sender, or a
+  recording one in tests, implements `TenantTransport` and goes in `TenantMailer::new(..)`.
+- The email keeps its rendered sender (`MAIL_FROM_ADDRESS` or `Message::from`). The failover logs
+  a warning each time the `tenant` mailer passes an email on, including central mail, and a
+  tenant server that rejects an email also falls through to the fallback.
 
 ## Cache, storage, Redis
 
@@ -515,7 +548,7 @@ temporary directory or database.
 | Global `TenantScope` | No global scopes in laravel-rust: use `scoped()` or RLS |
 | `tenants:tinker`, `tenants:dump` | No REPL in Rust; schema dumps go through laravel-rust's internal `Migrator` |
 | `RootUrlBootstrapper`, `UrlGeneratorBootstrapper` | URL root and route defaults can't change per context |
-| `MailConfigBootstrapper`, `BroadcastingConfigBootstrapper`, `BroadcastChannelPrefixBootstrapper` | Config, mailers and broadcasting are fixed at boot (see [Logs](#logs) for `LogChannelBootstrapper`) |
+| `BroadcastingConfigBootstrapper`, `BroadcastChannelPrefixBootstrapper` | Broadcasting is fixed at boot (see [Logs](#logs) for `LogChannelBootstrapper` and [Mail](#mail) for `MailConfigBootstrapper`) |
 | `CacheTagsBootstrapper` | The cache has no tags |
 | `DatabaseCacheBootstrapper` | The database cache store's connection is fixed at boot |
 | `PersistentQueueTenancyBootstrapper` | Context propagation already covers it |

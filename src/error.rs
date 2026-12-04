@@ -81,4 +81,13 @@ pub enum Error {
     #[error("Tenant configuration doesn't fit its section: {0}.")]
     #[status(500)]
     TenantConfigMismatch(String),
+    /// The current tenant has no mail settings, or no tenant is current, so the `tenant` mailer
+    /// passes the email on to the next mailer of its failover.
+    #[error("No tenant mail server is configured.")]
+    #[status(500)]
+    MailNotConfigured,
+    /// A tenant's mail settings are invalid or point at a host that isn't allowed.
+    #[error("Invalid tenant mail settings: {0}.")]
+    #[status(422)]
+    InvalidMailSettings(String),
 }

@@ -28,6 +28,7 @@ pub struct TenantAwareStoreSettings {
 /// - registers the `tenants:*` [commands](crate::commands), the
 ///   [tenant-aware commands](Self::tenant_command) `tenants:run` runs in-process, and the
 ///   `tenancy` cache driver ([`TenantAwareStore`]);
+/// - registers the `tenant` mail driver ([`mail`](crate::mail));
 /// - in a `tenants:run` subprocess (the [`RUN_TENANT_ENV`] variable is set), initializes that
 ///   tenant at boot for the whole process.
 ///
@@ -92,6 +93,7 @@ impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
         crate::commands::register(app.commands());
         app.commands().add::<crate::commands::RunTenants>();
         app.instance(self.commands.clone());
+        crate::mail::register(app.mail());
         app.cache()
             .extend("tenancy", |_app, definition| async move {
                 let store = definition
