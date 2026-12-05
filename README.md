@@ -101,9 +101,13 @@ config.set(TenancyConfig::default().model::<Customer>());
 ```
 
 Tenant queries (`TenantModel::central_query`, `Domain::central_query`) always use the central
-connection (`CentralConnection`). A model that overrides `find_tenant` must also override
-`find_tenant_fresh`, reading the same rows with `use_write_connection()`: `central`, `run` and
-`reinitialize` reload the tenant they restore with it, from the writer even with a read replica.
+connection (`CentralConnection`). A model that overrides `find_tenant` (or whose `query()` reads
+other rows, another table, view or connection) must also override `find_tenant_fresh` and
+`find_tenant_committed`, reading the same rows on the writer (`use_write_connection()`):
+writes through the crate are published with `find_tenant_fresh` once they commit, and `central`,
+`run` and `reinitialize` reload the tenant they restore with `find_tenant_committed`, which also
+reads outside any open transaction (`outside_transaction()` on the central connection), so a
+restore never picks up rows that may still roll back.
 Domains are lowercased and can't be taken twice;
 `Domain::create_for(tenant, "acme.com")` and `Domain::of_tenant(tenant)` replace `HasDomains`.
 Single-domain tenants (`SingleDomainTenant`) use `TenancyConfig::single_domain_column`.

@@ -97,3 +97,57 @@ async fn reinitialize_stays_central_when_ending_fails() -> laravel::Result<()> {
     })
     .await
 }
+
+#[laravel::test]
+async fn reinitialize_inside_a_transaction_works_with_a_one_connection_pool() -> laravel::Result<()>
+{
+    use laravel::time::ToSpan;
+
+    let directory = tempfile::tempdir().unwrap();
+    let app = Application::configure()
+        .for_testing(directory.path())
+        .with_env("APP_URL", "http://support.test")
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env(
+            "DATABASE_URL",
+            format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("app.sqlite").display()
+            ),
+        )
+        .with_env("DB_MAX_CONNECTIONS", "1")
+        .with_providers(|providers| {
+            providers.add(laravel_tenancy::service_provider());
+        })
+        .with_config(|config, _| {
+            config.set(TenancyConfig::default().central_domains(["support.test"]));
+            let sqlite = config.database.connections.remove("sqlite").unwrap();
+            config
+                .database
+                .connections
+                .insert("sqlite".into(), sqlite.acquire_timeout(2.seconds()));
+        })
+        .with_migrations(migrations())
+        .create();
+    app.command("migrate --no-interaction")
+        .await
+        .assert_successful();
+    app.scope(async || {
+        let acme = create!(Tenant {
+            data: Json(serde_json::json!({ "name": "Acme" }))
+        })
+        .await?;
+        laravel_tenancy::initialize(&acme).await?;
+        let central =
+            laravel::db::connection(&laravel_tenancy::database::central_connection_name())?;
+
+        let reinitialized = central
+            .transaction(async |_| laravel_tenancy::reinitialize().await)
+            .await;
+
+        assert!(reinitialized.is_ok(), "{reinitialized:?}");
+        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id));
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}

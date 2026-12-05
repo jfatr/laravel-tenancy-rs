@@ -10,6 +10,10 @@ use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
+/// How long a restore waits for [`TenantModel::find_tenant_committed`] before reading through
+/// [`TenantModel::find_tenant_fresh`] instead.
+const COMMITTED_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// A model whose rows are tenants, the equivalent of stancl/tenancy's `Tenant` contract.
 ///
 /// The crate ships [`Tenant`], but an application may use its own model, such as a `Customer`,
@@ -47,7 +51,8 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
     /// Find a tenant by key.
     ///
     /// A model that overrides this must override
-    /// [`find_tenant_fresh`](Self::find_tenant_fresh) too.
+    /// [`find_tenant_fresh`](Self::find_tenant_fresh) and
+    /// [`find_tenant_committed`](Self::find_tenant_committed) too.
     ///
     /// # Errors
     /// Returns database errors unchanged.
@@ -88,9 +93,7 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
     /// ([`outside_transaction`](laravel::db::AnyConnection::outside_transaction)), so a row that
     /// may still roll back is never read. The tenancy context reloads the tenant it restores with
     /// it ([`central`](crate::central), [`run`](crate::run),
-    /// [`reinitialize`](crate::reinitialize)); when it finds nothing, the context reads
-    /// [`find_tenant_fresh`](Self::find_tenant_fresh) instead (a tenant created in a transaction
-    /// still open is then read as that transaction holds it).
+    /// [`reinitialize`](crate::reinitialize)).
     ///
     /// The default reads the model's table ([`Model::META`]) directly, so it doesn't apply what
     /// [`query`](Self::query) adds (global scopes, eager loads, another table, view or
@@ -98,12 +101,14 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
     /// [`find_tenant`](Self::find_tenant), must override this too, and read the same rows on the
     /// writer outside the transaction, as the default does.
     ///
-    /// The read takes a second pooled connection while a transaction holds one. In laravel-rust's
-    /// test mode every pool has one connection: on SQLite, which has no separate pool for reads
-    /// outside a transaction, a restore inside a transaction open on the central connection waits
-    /// for that connection until the pool's acquire timeout and then fails; on a pinned
-    /// (non-SQLite) test connection the outside read never sees the test's rows, so the context
-    /// falls back to [`find_tenant_fresh`](Self::find_tenant_fresh).
+    /// The read takes a second pooled connection while a transaction holds one on the central
+    /// connection, so size the central pool for one more connection per task that restores a
+    /// tenant inside such a transaction. When the read doesn't finish within a second (a
+    /// one-connection pool, laravel-rust's test-mode pools, or a pool exhausted by other tasks),
+    /// or finds nothing (a tenant created in a transaction still open, or a pinned test
+    /// connection whose rows the outside read can't see), the context reads
+    /// [`find_tenant_fresh`](Self::find_tenant_fresh) instead, which joins the transaction: the
+    /// restore may then pick up that transaction's uncommitted rows.
     ///
     /// # Errors
     /// Returns database errors unchanged.
@@ -381,14 +386,18 @@ impl TenantModelHandle {
     }
 
     /// [`TenantModel::find_tenant_committed`] of the handle's model, or
-    /// [`find_fresh`](Self::find_fresh) when it finds nothing.
+    /// [`find_fresh`](Self::find_fresh) when it finds nothing or doesn't finish within
+    /// [`COMMITTED_READ_LIMIT`]: inside a transaction holding a central connection, the read
+    /// waits for a second one, which a one-connection or exhausted pool doesn't give until its
+    /// acquire timeout, while `find_fresh` joins the transaction.
     pub(crate) async fn find_committed(
         &self,
         id: TenantId,
     ) -> laravel::Result<Option<CurrentTenant>> {
-        match (self.find_committed)(id).await? {
-            Some(tenant) => Ok(Some(tenant)),
-            None => self.find_fresh(id).await,
+        match laravel::task::timeout(COMMITTED_READ_LIMIT, (self.find_committed)(id)).await {
+            Ok(Ok(Some(tenant))) => Ok(Some(tenant)),
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(None)) | Err(_) => self.find_fresh(id).await,
         }
     }
 
