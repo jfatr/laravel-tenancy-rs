@@ -23,7 +23,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 pub async fn migrate_tenants(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("tenants", |table| {
-            table.uuid("id").primary();
+            table.string("id").primary();
             table.json("data");
             table.timestamp("pending_since").nullable().index();
             table.timestamps();
@@ -50,12 +50,12 @@ pub async fn migrate_domains(
         .await
 }
 
-/// Add an indexed `tenant_id` UUID column that cascades when the tenant is deleted, for the
+/// Add an indexed `tenant_id` string column that cascades when the tenant is deleted, for the
 /// tables of [`BelongsToTenant`](crate::BelongsToTenant) models.
 pub fn tenant_id_column(table: &mut Blueprint, tenants_table: &str) {
+    table.string("tenant_id").index();
     table
-        .foreign_uuid("tenant_id")
-        .index()
-        .references(tenants_table)
+        .foreign(["tenant_id"])
+        .references(tenants_table, ["id"])
         .cascade_on_delete();
 }

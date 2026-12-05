@@ -228,7 +228,7 @@ pub async fn make_credentials(tenant: &CurrentTenant) -> laravel::Result<Current
     if values.is_empty() {
         return Ok(tenant.clone());
     }
-    config.model.write_internal(tenant.id, values).await
+    config.model.write_internal(tenant.id.clone(), values).await
 }
 
 fn internal(key: &str) -> String {

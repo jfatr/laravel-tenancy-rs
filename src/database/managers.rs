@@ -309,7 +309,7 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
         let url = if Self::is_in_memory(&database.name) {
             format!(
                 "sqlite:file:_tenancy_inmemory_{}?mode=memory&cache=shared",
-                database.tenant.id.simple()
+                database.tenant.id
             )
         } else {
             format!("sqlite://{}?mode=rw", Self::path(database)?.display())

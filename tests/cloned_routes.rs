@@ -6,7 +6,7 @@ use laravel_tenancy::{TenancyConfig, Tenant};
 laravel::db::migrations!(fn migrations = "tests/migrations");
 
 async fn whoami() -> String {
-    laravel_tenancy::tenant_id().map_or_else(|| "central".to_owned(), |id| id.to_string())
+    laravel_tenancy::tenant_id().unwrap_or_else(|| "central".to_owned())
 }
 
 #[laravel::test]
@@ -51,7 +51,7 @@ async fn cloned_routes_use_the_configured_path_parameter() -> laravel::Result<()
             .await
         })
         .await?;
-    let id = acme.id.to_string();
+    let id = acme.id.clone();
     app.get(format!("http://support.test/{id}/cloned"))
         .await
         .assert_see(&id);

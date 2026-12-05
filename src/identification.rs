@@ -321,7 +321,7 @@ pub async fn resolve_with(
         return lookup(payload, model, &config).await;
     };
     if let Some(entry) = global(laravel::cache::get::<CachedTenant>(&cache_key(payload))).await?
-        && Some(&entry.generation) == generation(entry.tenant.id).await?.as_ref()
+        && Some(&entry.generation) == generation(&entry.tenant.id).await?.as_ref()
     {
         return Ok(entry.tenant);
     }
@@ -329,9 +329,9 @@ pub async fn resolve_with(
     // again: the entry is cached only when no invalidation ran in between, so it can't hold data
     // older than the token it is stored with. A missing token never validates an entry.
     let first = lookup(payload, model, &config).await?;
-    let before = ensure_generation(first.id, ttl).await?;
+    let before = ensure_generation(&first.id, ttl).await?;
     let tenant = lookup(payload, model, &config).await?;
-    let after = generation(tenant.id).await?;
+    let after = generation(&tenant.id).await?;
     if let Some(token) = before
         && first.id == tenant.id
         && after.as_ref() == Some(&token)
@@ -361,18 +361,18 @@ struct CachedTenant {
     generation: String,
 }
 
-fn generation_key(tenant: TenantId) -> String {
+fn generation_key(tenant: &str) -> String {
     format!("_tenancy_resolver:gen:{tenant}")
 }
 
 /// The tenant's current generation token, if it has one.
-async fn generation(tenant: TenantId) -> laravel::Result<Option<String>> {
+async fn generation(tenant: &str) -> laravel::Result<Option<String>> {
     global(laravel::cache::get::<String>(&generation_key(tenant))).await
 }
 
 /// The tenant's generation token, creating one (only when absent) with twice the resolver TTL.
 async fn ensure_generation(
-    tenant: TenantId,
+    tenant: &str,
     ttl: std::time::Duration,
 ) -> laravel::Result<Option<String>> {
     if let Some(token) = generation(tenant).await? {
@@ -439,7 +439,7 @@ pub async fn invalidate_domain(domain: &str) -> laravel::Result<()> {
 ///
 /// # Errors
 /// Returns cache errors.
-pub async fn invalidate_tenant(id: TenantId) -> laravel::Result<()> {
+pub async fn invalidate_tenant(id: &str) -> laravel::Result<()> {
     let Some(ttl) = TenancyConfig::current().resolver_cache else {
         return Ok(());
     };

@@ -28,7 +28,7 @@ async fn scoped_queries_isolate_two_tenants() -> laravel::Result<()> {
         assert_eq!(titles(seen), ["globex: invoice missing"]);
 
         // Another tenant's row can't be found by key from inside a tenant.
-        let foreign = Issue::for_tenant(globex.id).first().await?.unwrap();
+        let foreign = Issue::for_tenant(globex.id.clone()).first().await?.unwrap();
         let found = laravel_tenancy::run(&acme, async || {
             Issue::scoped()
                 .filter(Issue::id.eq(foreign.id))
@@ -65,21 +65,21 @@ async fn creates_fill_the_tenant_and_updates_cannot_move_rows() -> laravel::Resu
     app.scope(async || {
         let issue = laravel_tenancy::run(&acme, async || create!(Issue { title: "filled" }).await)
             .await??;
-        assert_eq!(issue.tenant_id, acme.id);
+        assert_eq!(issue.tenant_id, acme.id.clone());
 
         // An explicit tenant is kept, so central code can create rows for any tenant.
         let issue = create!(Issue {
             title: "central",
-            tenant_id: globex.id
+            tenant_id: globex.id.clone()
         })
         .await?;
-        assert_eq!(issue.tenant_id, globex.id);
+        assert_eq!(issue.tenant_id, globex.id.clone());
 
         // Tenant code can't move a row to another tenant...
-        let mut moved = Issue::for_tenant(acme.id).first().await?.unwrap();
+        let mut moved = Issue::for_tenant(acme.id.clone()).first().await?.unwrap();
         let error = laravel_tenancy::run(&acme, async || {
             update!(moved {
-                tenant_id: globex.id
+                tenant_id: globex.id.clone()
             })
             .await
         })
@@ -90,16 +90,16 @@ async fn creates_fill_the_tenant_and_updates_cannot_move_rows() -> laravel::Resu
             Some(&Error::TenantChanged("Issue"))
         );
         // ...but may change other columns.
-        let mut renamed = Issue::for_tenant(acme.id).first().await?.unwrap();
+        let mut renamed = Issue::for_tenant(acme.id.clone()).first().await?.unwrap();
         laravel_tenancy::run(&acme, async || update!(renamed { title: "renamed" }).await).await??;
 
         // Central code may reassign it.
-        let mut reassigned = Issue::for_tenant(acme.id).first().await?.unwrap();
+        let mut reassigned = Issue::for_tenant(acme.id.clone()).first().await?.unwrap();
         update!(reassigned {
-            tenant_id: globex.id
+            tenant_id: globex.id.clone()
         })
         .await?;
-        assert_eq!(reassigned.tenant_id, globex.id);
+        assert_eq!(reassigned.tenant_id, globex.id.clone());
         Ok(())
     })
     .await
@@ -109,16 +109,16 @@ async fn creates_fill_the_tenant_and_updates_cannot_move_rows() -> laravel::Resu
 async fn run_restores_the_previous_context_and_dispatches_events() -> laravel::Result<()> {
     let (_directory, app) = setup().await;
     let World { acme, globex } = world(&app).await;
-    let (a, g) = (acme.id, globex.id);
+    let (a, g) = (acme.id.clone(), globex.id.clone());
 
     app.scope(async || {
         assert!(!laravel_tenancy::initialized());
         laravel_tenancy::initialize(&acme).await?;
         laravel_tenancy::initialize(&acme).await?; // Already current: no events.
-        assert_eq!(laravel_tenancy::tenant_id(), Some(a));
+        assert_eq!(laravel_tenancy::tenant_id(), Some(a.clone()));
         assert_eq!(
             laravel::context::get::<String>("tenant_id"),
-            Some(a.to_string()),
+            Some(a.clone()),
             "logged"
         );
         assert_eq!(
@@ -134,10 +134,10 @@ async fn run_restores_the_previous_context_and_dispatches_events() -> laravel::R
             Ok::<_, laravel::Error>((laravel_tenancy::tenant_id(), inner))
         })
         .await??;
-        assert_eq!(nested, (Some(g), None));
+        assert_eq!(nested, (Some(g.clone()), None));
         assert_eq!(
             laravel_tenancy::tenant_id(),
-            Some(a),
+            Some(a.clone()),
             "acme is current again"
         );
 
@@ -192,11 +192,11 @@ async fn requests_are_identified_by_domain_subdomain_path_and_header() -> larave
     app.get("http://acme.com/either/issues")
         .await
         .assert_exact_json(acme_titles.clone());
-    app.get(format!("http://{CENTRAL}/{}/issues", globex.id))
+    app.get(format!("http://{CENTRAL}/{}/issues", globex.id.clone()))
         .await
         .assert_exact_json(globex_titles.clone());
     app.get(format!("http://{CENTRAL}/header/issues"))
-        .header("x-tenant", acme.id.to_string())
+        .header("x-tenant", acme.id.clone())
         .await
         .assert_exact_json(acme_titles);
 
@@ -244,13 +244,13 @@ async fn http_creates_belong_to_the_identified_tenant() -> laravel::Result<()> {
     let (_directory, app) = setup().await;
     let World { globex, .. } = world(&app).await;
 
-    app.post(format!("http://{CENTRAL}/{}/issues", globex.id))
+    app.post(format!("http://{CENTRAL}/{}/issues", globex.id.clone()))
         .json(json!({ "title": "globex: new" }))
         .await
         .assert_ok()
-        .assert_json_path("tenant_id", globex.id.to_string());
+        .assert_json_path("tenant_id", globex.id.clone());
     let count = app
-        .scope(async || Issue::for_tenant(globex.id).count().await)
+        .scope(async || Issue::for_tenant(globex.id.clone()).count().await)
         .await?;
     assert_eq!(count, 2);
     Ok(())
@@ -260,7 +260,13 @@ async fn http_creates_belong_to_the_identified_tenant() -> laravel::Result<()> {
 async fn an_application_tenant_model_can_be_identified() -> laravel::Result<()> {
     let (_directory, app) = setup().await;
     let customer = app
-        .scope(async || create!(Customer { name: "Initech" }).await)
+        .scope(async || {
+            create!(Customer {
+                id: "initech",
+                name: "Initech"
+            })
+            .await
+        })
         .await?;
 
     app.get(format!("http://{CENTRAL}/customers/{}/name", customer.id))
@@ -268,7 +274,7 @@ async fn an_application_tenant_model_can_be_identified() -> laravel::Result<()> 
         .assert_ok()
         .assert_see("Initech");
     let found = app
-        .scope(async || Customer::find_tenant(customer.id).await)
+        .scope(async || Customer::find_tenant(customer.id.clone()).await)
         .await?
         .unwrap();
     assert_eq!(found.tenant_key(), customer.id);
@@ -279,7 +285,7 @@ async fn an_application_tenant_model_can_be_identified() -> laravel::Result<()> 
 async fn queued_jobs_run_for_the_tenant_they_were_dispatched_for() -> laravel::Result<()> {
     let (_directory, app) = setup().await;
     let World { acme, globex } = world(&app).await;
-    let (a, g) = (acme.id, globex.id);
+    let (a, g) = (acme.id.clone(), globex.id.clone());
 
     app.scope(async || {
         laravel_tenancy::run(&acme, async || {
@@ -337,7 +343,7 @@ async fn jobs_of_deleted_tenants_fail() -> laravel::Result<()> {
         .scope(async || {
             laravel_tenancy::run(&acme, async || {
                 laravel_tenancy::Tenant::query()
-                    .filter(laravel_tenancy::Tenant::id.eq(acme.id))
+                    .filter(laravel_tenancy::Tenant::id.eq(acme.id.clone()))
                     .delete()
                     .await?;
                 CountIssues {
@@ -353,7 +359,7 @@ async fn jobs_of_deleted_tenants_fail() -> laravel::Result<()> {
     let error = result.unwrap_err();
     assert_eq!(
         error.downcast_ref::<Error>(),
-        Some(&Error::TenantNotFound(acme.id)),
+        Some(&Error::TenantNotFound(acme.id.clone())),
         "{error}"
     );
     Ok(())

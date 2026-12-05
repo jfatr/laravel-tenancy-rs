@@ -90,7 +90,7 @@ impl ListTenants {
         let tenants = self.options.tenants().await?;
         console.info(format!("Listing {} tenants.", tenants.len()));
         for tenant in tenants {
-            let domains: Vec<String> = Domain::of_tenant(tenant.id)
+            let domains: Vec<String> = Domain::of_tenant(tenant.id.clone())
                 .await?
                 .into_iter()
                 .map(|domain| domain.domain)
@@ -263,7 +263,7 @@ impl DownTenants {
             false,
             "Putting down",
             async move |tenant| {
-                maintenance::put_down(tenant.id, mode.clone()).await?;
+                maintenance::put_down(tenant.id.clone(), mode.clone()).await?;
                 Ok(vec!["Tenant is now in maintenance mode.".into()])
             },
         )
@@ -288,7 +288,7 @@ impl UpTenants {
             false,
             "Bringing up",
             async |tenant| {
-                maintenance::bring_up(tenant.id).await?;
+                maintenance::bring_up(tenant.id.clone()).await?;
                 Ok(vec!["Tenant is now live.".into()])
             },
         )

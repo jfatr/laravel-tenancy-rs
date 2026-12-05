@@ -50,10 +50,7 @@ impl TenancyBootstrapper for CacheTenancyBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            crate::state::set(
-                PREFIX,
-                self.prefix.replace("%tenant%", &tenant.id.to_string()),
-            );
+            crate::state::set(PREFIX, self.prefix.replace("%tenant%", &tenant.id));
             Ok(())
         })
     }
@@ -194,10 +191,7 @@ impl TenancyBootstrapper for RedisTenancyBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            crate::state::set(
-                REDIS_PREFIX,
-                self.prefix.replace("%tenant%", &tenant.id.to_string()),
-            );
+            crate::state::set(REDIS_PREFIX, self.prefix.replace("%tenant%", &tenant.id));
             Ok(())
         })
     }

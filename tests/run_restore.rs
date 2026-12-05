@@ -40,7 +40,7 @@ async fn run_restores_the_previous_tenant_when_ending_the_inner_one_fails() -> l
         .with_events(|events, _| {
             events.listen(
                 |event: Event<EndingTenancy>, fail: Inject<FailEnding>| async move {
-                    if *fail.0.lock().unwrap() == Some(event.tenant_id()) {
+                    if fail.0.lock().unwrap().as_deref() == Some(event.tenant_id()) {
                         return Err(laravel::abort_with(500, "ending failed"));
                     }
                     Ok(())
@@ -63,7 +63,7 @@ async fn run_restores_the_previous_tenant_when_ending_the_inner_one_fails() -> l
         })
         .await?;
         laravel_tenancy::initialize(&acme).await?;
-        *laravel::resolve::<FailEnding>().await?.0.lock().unwrap() = Some(globex.id);
+        *laravel::resolve::<FailEnding>().await?.0.lock().unwrap() = Some(globex.id.clone());
 
         let result = laravel_tenancy::run(&globex, async || ()).await;
 

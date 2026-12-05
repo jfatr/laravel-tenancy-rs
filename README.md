@@ -16,7 +16,7 @@ a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.2", features = ["database-postgres"] }
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.2", default-features = false, features = ["database-postgres"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.3", default-features = false, features = ["database-postgres"] }
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
@@ -80,7 +80,7 @@ async fn open_issues(tenant: &Tenant) -> laravel::Result<u64> {
 
 ## Tenants
 
-`Tenant` (`tenants` table) has a UUID key, a `data` JSON column for virtual columns and internal
+`Tenant` (`tenants` table) has a string key (a UUID v7 when none is given), a `data` JSON column for virtual columns and internal
 keys (`tenancy_db_name`, …) and a `pending_since` column. Use your own model — Support's
 `Customer` — by implementing [`TenantModel`]:
 
@@ -267,7 +267,7 @@ dispatch the events. Dispatch inside `central(..)` for a central job.
 | `CreatingTenant`, `SavingTenant`, `DeletingTenant` (and domain twins) | laravel-rust only has `Created`/`Updated`/`Deleted` model events |
 | `MicrosoftSQLDatabaseManager` | laravel-rust has no SQL Server driver |
 | `DisallowSqliteAttach`, `TelescopeTags`, `ViteBundler`, Fortify/Scout integrations | No equivalent API or package |
-| Non-UUID tenant keys, ID generators | Tenant keys are UUIDs (v7 by default) |
+| ID generators | Keys are strings; the default `Tenant` generates a UUID v7 when none is given, an application model sets its own |
 
 ## Development
 

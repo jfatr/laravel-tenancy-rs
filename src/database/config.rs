@@ -382,7 +382,7 @@ impl TenantDatabase {
     /// The name of the application connection registered for this tenant.
     #[must_use]
     pub fn connection_name(&self) -> String {
-        format!("tenant_{}", self.tenant.id.simple())
+        format!("tenant_{}", self.tenant.id)
     }
 
     /// The configuration of the tenant's connection.

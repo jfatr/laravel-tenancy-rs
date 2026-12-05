@@ -95,7 +95,7 @@ impl TenancyBootstrapper for Recorder {
 }
 
 fn current() -> String {
-    laravel_tenancy::tenant_id().map_or_else(|| "central".to_owned(), |id| id.to_string())
+    laravel_tenancy::tenant_id().unwrap_or_else(|| "central".to_owned())
 }
 
 async fn whoami() -> String {
@@ -251,9 +251,9 @@ async fn setup(cache: bool) -> (TempDir, Application, Tenant, Tenant) {
                 data: Json(serde_json::json!({ "name": "Globex" }))
             })
             .await?;
-            Domain::create_for(acme.id, "acme.com").await?;
-            Domain::create_for(acme.id, "acme").await?;
-            Domain::create_for(globex.id, "globex.com").await?;
+            Domain::create_for(acme.id.clone(), "acme.com").await?;
+            Domain::create_for(acme.id.clone(), "acme").await?;
+            Domain::create_for(globex.id.clone(), "globex.com").await?;
             Ok::<_, laravel::Error>((acme, globex))
         })
         .await
@@ -317,10 +317,10 @@ async fn a_failing_bootstrapper_reverts_the_others_and_stays_central() -> larave
 async fn helpers_initialize_by_id_and_run_for_many_tenants() -> laravel::Result<()> {
     let (_directory, app, acme, globex) = setup(false).await;
     app.scope(async || {
-        laravel_tenancy::initialize_by_id::<Tenant>(acme.id).await?;
+        laravel_tenancy::initialize_by_id::<Tenant>(acme.id.clone()).await?;
         let tenant: Tenant = laravel_tenancy::tenant_or_fail()?;
         assert_eq!(tenant.get("name"), Some(&serde_json::json!("Acme")));
-        let missing = laravel_tenancy::initialize_by_id::<Tenant>(laravel::str::uuid())
+        let missing = laravel_tenancy::initialize_by_id::<Tenant>(laravel::str::uuid().to_string())
             .await
             .unwrap_err();
         assert!(matches!(
@@ -346,12 +346,12 @@ async fn helpers_initialize_by_id_and_run_for_many_tenants() -> laravel::Result<
         assert_eq!(
             *seen.lock().unwrap(),
             [
-                (acme.id, acme.id.to_string()),
-                (globex.id, globex.id.to_string())
+                (acme.id.clone(), acme.id.clone()),
+                (globex.id.clone(), globex.id.clone())
             ]
         );
         assert!(!laravel_tenancy::initialized());
-        assert_eq!(Issue::for_tenant(globex.id).count().await?, 1);
+        assert_eq!(Issue::for_tenant(globex.id.clone()).count().await?, 1);
         Ok(())
     })
     .await
@@ -360,7 +360,7 @@ async fn helpers_initialize_by_id_and_run_for_many_tenants() -> laravel::Result<
 #[laravel::test]
 async fn identification_options_and_unwanted_domains() -> laravel::Result<()> {
     let (_directory, app, acme, globex) = setup(false).await;
-    let (a, g) = (acme.id.to_string(), globex.id.to_string());
+    let (a, g) = (acme.id.clone(), globex.id.clone());
 
     // Universal routes: central domains stay central, tenant domains are identified.
     app.get("http://support.test/universal")
@@ -420,16 +420,16 @@ async fn sessions_stay_with_their_tenant() -> laravel::Result<()> {
     let (_directory, app, acme, globex) = setup(false).await;
     let first = app
         .get("http://support.test/data")
-        .header("x-tenant", acme.id.to_string())
+        .header("x-tenant", acme.id.clone())
         .await;
     first.assert_ok();
     app.get("http://support.test/data")
-        .header("x-tenant", acme.id.to_string())
+        .header("x-tenant", acme.id.clone())
         .with_cookies_from(&first)
         .await
         .assert_ok();
     app.get("http://support.test/data")
-        .header("x-tenant", globex.id.to_string())
+        .header("x-tenant", globex.id.clone())
         .with_cookies_from(&first)
         .await
         .assert_forbidden();
@@ -439,7 +439,7 @@ async fn sessions_stay_with_their_tenant() -> laravel::Result<()> {
 #[laravel::test]
 async fn the_resolver_cache_is_invalidated_by_domain_changes() -> laravel::Result<()> {
     let (_directory, app, acme, _) = setup(true).await;
-    let a = acme.id.to_string();
+    let a = acme.id.clone();
     app.get("http://acme.com/tenant-only").await.assert_see(&a);
     // A query delete fires no events: the cached identification survives...
     app.scope(async || {
@@ -476,7 +476,7 @@ async fn the_resolver_cache_is_invalidated_by_domain_changes() -> laravel::Resul
 #[laravel::test]
 async fn maintenance_mode_answers_except_bypassed_paths() -> laravel::Result<()> {
     let (_directory, app, acme, _) = setup(false).await;
-    let a = acme.id.to_string();
+    let a = acme.id.clone();
     app.command(&format!(
         "tenants:down --tenants {a} --secret letmein --except /status --retry 60"
     ))
@@ -539,13 +539,13 @@ async fn cache_and_storage_are_scoped_per_tenant() -> laravel::Result<()> {
     })
     .await?;
     app.get("http://support.test/cache")
-        .header("x-tenant", acme.id.to_string())
+        .header("x-tenant", acme.id.clone())
         .await
         .assert_see("hello acme");
     let file = directory
         .path()
         .join("storage")
-        .join(format!("tenant{}", acme.id))
+        .join(format!("tenant{}", acme.id.clone()))
         .join("app/notes.txt");
     assert_eq!(std::fs::read_to_string(file)?, "acme notes");
 
@@ -613,9 +613,11 @@ async fn primary_models_scoped_rules_domains_and_urls() -> laravel::Result<()> {
         assert_eq!(unique, (true, true));
 
         // Domains are lowercased and can't be taken twice.
-        let domain = Domain::create_for(globex.id, "Globex.ORG").await?;
+        let domain = Domain::create_for(globex.id.clone(), "Globex.ORG").await?;
         assert_eq!(domain.domain, "globex.org");
-        let taken = Domain::create_for(acme.id, "globex.org").await.unwrap_err();
+        let taken = Domain::create_for(acme.id.clone(), "globex.org")
+            .await
+            .unwrap_err();
         assert!(matches!(
             taken.downcast_ref::<Error>(),
             Some(Error::DomainOccupiedByOtherTenant(_))
@@ -649,7 +651,7 @@ async fn primary_models_scoped_rules_domains_and_urls() -> laravel::Result<()> {
 async fn impersonation_tokens_are_created_and_purged() -> laravel::Result<()> {
     let (_directory, app, acme, _) = setup(false).await;
     app.scope(async || {
-        let token = impersonation::impersonate(acme.id, 42, "/dashboard", false).await?;
+        let token = impersonation::impersonate(acme.id.clone(), 42, "/dashboard", false).await?;
         assert_eq!(token.token.len(), 128);
         assert_eq!(token.user_id, "42");
         assert_eq!(

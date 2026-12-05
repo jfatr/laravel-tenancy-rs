@@ -21,8 +21,8 @@ macro_rules! tenant_event {
         impl $name {
             /// The tenant's key.
             #[must_use]
-            pub const fn tenant_id(&self) -> $crate::TenantId {
-                self.tenant.id
+            pub fn tenant_id(&self) -> &str {
+                &self.tenant.id
             }
         }
     };

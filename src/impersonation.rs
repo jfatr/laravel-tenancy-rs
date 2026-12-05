@@ -46,7 +46,7 @@ pub async fn migrate(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Resul
     tx.schema()
         .create("tenant_user_impersonation_tokens", |table| {
             table.string("token").length(128).primary();
-            table.uuid("tenant_id").index();
+            table.string("tenant_id").index();
             table.string("user_id");
             table.boolean("remember");
             table.string("auth_guard");

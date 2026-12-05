@@ -162,6 +162,33 @@ async fn a_schema_per_tenant() -> laravel::Result<()> {
 
 #[laravel::test]
 #[ignore = "needs TENANCY_TEST_POSTGRES_URL"]
+async fn a_schema_per_tenant_is_named_after_a_string_key() -> laravel::Result<()> {
+    let (_directory, app) = setup(Mode::Schemas).await;
+    app.scope(async || {
+        let acme = create!(Tenant {
+            id: "acme",
+            data: Json(serde_json::json!({}))
+        })
+        .await?;
+        laravel_tenancy::run(&acme, async || create!(Note { body: "acme" }).await).await??;
+        let schemas = laravel::db::query!(
+            "SELECT schema_name FROM information_schema.schemata WHERE schema_name = 'tenancy_test_acme'"
+        )
+        .select()
+        .await?;
+        assert_eq!(schemas.len(), 1);
+        let notes = laravel::db::query!("SELECT body FROM tenancy_test_acme.notes")
+            .select()
+            .await?;
+        assert_eq!(notes.len(), 1);
+        acme.delete().await?;
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+#[ignore = "needs TENANCY_TEST_POSTGRES_URL"]
 async fn row_level_security_isolates_unscoped_queries() -> laravel::Result<()> {
     let (_directory, app) = setup(Mode::Rls).await;
     app.command("tenants:rls --force").await.assert_successful();
@@ -176,12 +203,12 @@ async fn row_level_security_isolates_unscoped_queries() -> laravel::Result<()> {
         .await?;
         create!(Issue {
             title: "acme",
-            tenant_id: acme.id
+            tenant_id: acme.id.clone()
         })
         .await?;
         create!(Issue {
             title: "globex",
-            tenant_id: globex.id
+            tenant_id: globex.id.clone()
         })
         .await?;
         // Unscoped `query()`: the database filters by the session variable.

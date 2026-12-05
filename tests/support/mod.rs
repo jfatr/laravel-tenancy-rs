@@ -69,7 +69,7 @@ pub async fn audit(app: &Application) -> Vec<String> {
 }
 
 fn current() -> String {
-    laravel_tenancy::tenant_id().map_or_else(|| "central".to_owned(), |id| id.to_string())
+    laravel_tenancy::tenant_id().unwrap_or_else(|| "central".to_owned())
 }
 
 async fn titles() -> laravel::Result<http::Json<Vec<String>>> {
@@ -221,12 +221,12 @@ pub async fn world(app: &Application) -> World {
             ] {
                 create!(Domain {
                     domain,
-                    tenant_id: tenant.id
+                    tenant_id: tenant.id.clone()
                 })
                 .await?;
                 create!(Domain {
                     domain: subdomain,
-                    tenant_id: tenant.id
+                    tenant_id: tenant.id.clone()
                 })
                 .await?;
             }

@@ -158,7 +158,7 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
             }
             PipelineStep::DeleteDomains => {
                 let domains = Domain::central_query()
-                    .filter(Domain::tenant_id.eq(tenant.id))
+                    .filter(Domain::tenant_id.eq(tenant.id.clone()))
                     .get()
                     .await?;
                 for domain in domains {
@@ -169,7 +169,7 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
                         .await?;
                     Box::pin(domain_changed(
                         domain.domain,
-                        tenant.id,
+                        tenant.id.clone(),
                         DomainChange::Deleted,
                     ))
                     .await?;
@@ -195,7 +195,7 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
 async fn refreshed(tenant: &CurrentTenant) -> laravel::Result<CurrentTenant> {
     Ok(TenancyConfig::current()
         .model
-        .find(tenant.id)
+        .find(tenant.id.clone())
         .await?
         .unwrap_or_else(|| tenant.clone()))
 }
@@ -248,7 +248,7 @@ pub async fn tenant_created(tenant: CurrentTenant) -> laravel::Result<()> {
 /// # Errors
 /// Returns cache and listener errors.
 pub async fn tenant_updated(tenant: CurrentTenant) -> laravel::Result<()> {
-    identification::invalidate_tenant(tenant.id).await?;
+    identification::invalidate_tenant(&tenant.id).await?;
     TenantUpdated { tenant }.dispatch().await
 }
 
@@ -258,7 +258,7 @@ pub async fn tenant_updated(tenant: CurrentTenant) -> laravel::Result<()> {
 /// # Errors
 /// Returns cache, listener and pipeline errors.
 pub async fn tenant_deleted(tenant: CurrentTenant) -> laravel::Result<()> {
-    identification::invalidate_tenant(tenant.id).await?;
+    identification::invalidate_tenant(&tenant.id).await?;
     TenantDeleted {
         tenant: tenant.clone(),
     }
@@ -278,7 +278,7 @@ pub async fn domain_changed(
     change: DomainChange,
 ) -> laravel::Result<()> {
     identification::invalidate_domain(&domain).await?;
-    identification::invalidate_tenant(tenant_id).await?;
+    identification::invalidate_tenant(&tenant_id).await?;
     DomainChanged {
         domain,
         tenant_id,

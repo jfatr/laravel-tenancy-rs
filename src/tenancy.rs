@@ -54,7 +54,7 @@ fn keep(first: &mut Option<laravel::Error>, result: laravel::Result<()>) {
 
 fn set_tenant(tenant: &CurrentTenant) {
     context::add_hidden(TENANT, tenant);
-    context::add(LOGGED_TENANT_ID, tenant.id);
+    context::add(LOGGED_TENANT_ID, &tenant.id);
 }
 
 fn clear() {
@@ -161,7 +161,7 @@ pub async fn initialize<T: TenantModel>(tenant: &T) -> laravel::Result<()> {
 /// # Panics
 /// Panics outside the application.
 pub async fn initialize_by_id<T: TenantModel>(id: TenantId) -> laravel::Result<()> {
-    let tenant = find::<T>(id)
+    let tenant = find::<T>(id.clone())
         .await?
         .ok_or(Error::TenantCouldNotBeIdentifiedById(id))?;
     initialize(&tenant).await
@@ -172,7 +172,7 @@ pub async fn initialize_by_id<T: TenantModel>(id: TenantId) -> laravel::Result<(
 /// # Errors
 /// See [`initialize`].
 pub async fn initialize_current(tenant: CurrentTenant) -> laravel::Result<()> {
-    if tenant_id() == Some(tenant.id) {
+    if tenant_id().as_ref() == Some(&tenant.id) {
         return Ok(());
     }
     // Ending the current tenant may fail (a listener); the new tenant is initialized anyway, so

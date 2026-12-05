@@ -88,7 +88,7 @@ impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
         events.listen(|event: Event<Created<Domain>>| async move {
             lifecycle::domain_changed(
                 event.model.domain.clone(),
-                event.model.tenant_id,
+                event.model.tenant_id.clone(),
                 DomainChange::Created,
             )
             .await
@@ -101,11 +101,11 @@ impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
             }
             if event.changes.has(Domain::tenant_id) {
                 let previous: &crate::TenantId = event.changes.old(Domain::tenant_id);
-                crate::invalidate_tenant(*previous).await?;
+                crate::invalidate_tenant(previous).await?;
             }
             lifecycle::domain_changed(
                 event.model.domain.clone(),
-                event.model.tenant_id,
+                event.model.tenant_id.clone(),
                 DomainChange::Updated,
             )
             .await
@@ -113,7 +113,7 @@ impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
         events.listen(|event: Event<Deleted<Domain>>| async move {
             lifecycle::domain_changed(
                 event.model.domain.clone(),
-                event.model.tenant_id,
+                event.model.tenant_id.clone(),
                 DomainChange::Deleted,
             )
             .await

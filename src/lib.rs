@@ -57,8 +57,8 @@ pub use tenancy::{
     tenant_or_fail,
 };
 
-/// Tenant keys are UUIDs.
-pub type TenantId = laravel::str::Uuid;
+/// Tenant keys are strings, as in stancl/tenancy; the default [`Tenant`] generates UUID v7 strings.
+pub type TenantId = String;
 
 #[doc(hidden)]
 pub mod __private {

@@ -84,7 +84,7 @@ pub fn maintenance_of(tenant: &CurrentTenant) -> Option<MaintenanceMode> {
         .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
-fn bypass_value(tenant: TenantId, secret: &str) -> String {
+fn bypass_value(tenant: &str, secret: &str) -> String {
     format!("{tenant}:{secret}")
 }
 
@@ -104,13 +104,13 @@ impl Middleware for CheckTenantForMaintenanceMode {
         let path = request.path().to_owned();
         if let Some(secret) = &mode.secret {
             if path.trim_start_matches('/') == secret {
-                let value = laravel::crypt::encrypt_string(&bypass_value(tenant.id, secret))?;
+                let value = laravel::crypt::encrypt_string(&bypass_value(&tenant.id, secret))?;
                 return Ok(Response::new(Redirect::to("/")).with_cookie((BYPASS_COOKIE, value)));
             }
             let bypassed = request
                 .cookie(BYPASS_COOKIE)
                 .and_then(|cookie| laravel::crypt::decrypt_string(&cookie).ok())
-                .is_some_and(|value| value == bypass_value(tenant.id, secret));
+                .is_some_and(|value| value == bypass_value(&tenant.id, secret));
             if bypassed {
                 return Ok(next.run(request).await);
             }

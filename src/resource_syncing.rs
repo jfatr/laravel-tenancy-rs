@@ -25,7 +25,7 @@ pub async fn migrate(tx: &mut db::AnyTransaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create(PIVOT_TABLE, |table| {
             table.id();
-            table.uuid("tenant_id").index();
+            table.string("tenant_id").index();
             table.string("global_id").index();
             table.string("resource_type");
             table.unique(["tenant_id", "global_id", "resource_type"]);
@@ -178,9 +178,9 @@ async fn push_to_tenant<M: SyncMaster>(central: &M, tenant: CurrentTenant) -> la
 /// # Errors
 /// Returns database and listener errors.
 pub async fn attach<M: SyncMaster>(central: &M, tenant_id: TenantId) -> laravel::Result<()> {
-    let tenant = tenant(tenant_id)
+    let tenant = tenant(tenant_id.clone())
         .await?
-        .ok_or(crate::Error::TenantCouldNotBeIdentifiedById(tenant_id))?;
+        .ok_or_else(|| crate::Error::TenantCouldNotBeIdentifiedById(tenant_id.clone()))?;
     let global_id = central.global_id();
     let resource_type = M::RESOURCE_TYPE;
     let pivot_global_id = global_id.clone();
@@ -226,7 +226,7 @@ pub async fn detach<M: SyncMaster>(central: &M, tenant_id: TenantId) -> laravel:
         .await
     })
     .await?;
-    if let Some(tenant) = tenant(tenant_id).await? {
+    if let Some(tenant) = tenant(tenant_id.clone()).await? {
         let copy_global_id = global_id.clone();
         run_current(tenant, async || {
             M::Tenant::tenant_query()
@@ -253,7 +253,7 @@ pub async fn detach<M: SyncMaster>(central: &M, tenant_id: TenantId) -> laravel:
 pub async fn central_saved<M: SyncMaster>(central: &M) -> laravel::Result<()> {
     let global_id = central.global_id();
     for tenant_id in tenants_of::<M>(&global_id).await? {
-        if let Some(tenant) = tenant(tenant_id).await? {
+        if let Some(tenant) = tenant(tenant_id.clone()).await? {
             push_to_tenant(central, tenant).await?;
             SyncedResourceSavedInForeignDatabase {
                 global_id: global_id.clone(),
@@ -296,7 +296,7 @@ pub async fn tenant_saved<S: Syncable>(copy: &S) -> laravel::Result<()> {
         if tenant_id == origin {
             continue;
         }
-        if let Some(tenant) = tenant(tenant_id).await? {
+        if let Some(tenant) = tenant(tenant_id.clone()).await? {
             push_to_tenant(&central, tenant).await?;
             SyncedResourceSavedInForeignDatabase {
                 global_id: global_id.clone(),

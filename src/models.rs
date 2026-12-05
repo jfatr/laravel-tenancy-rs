@@ -10,13 +10,13 @@ use serde_json::{Map, Value};
 /// A model whose rows are tenants, the equivalent of stancl/tenancy's `Tenant` contract.
 ///
 /// The crate ships [`Tenant`], but an application may use its own model, such as a `Customer`,
-/// as long as its key is a UUID and it derives `Deserialize` (the current tenant is kept in the
+/// as long as its key is a string and it derives `Deserialize` (the current tenant is kept in the
 /// request's or job's context as JSON):
 ///
 /// ```ignore
 /// #[model(table = "customers")]
 /// #[derive(Deserialize)]
-/// pub struct Customer { pub id: Uuid, pub name: String }
+/// pub struct Customer { pub id: String, pub name: String }
 ///
 /// impl TenantModel for Customer {
 ///     fn query() -> Builder<Self> { Self::query() }
@@ -38,7 +38,7 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
 
     /// The tenant's key, the value stored in `tenant_id` columns.
     fn tenant_key(&self) -> TenantId {
-        *Self::META.key.get(self)
+        Self::META.key.get(self).clone()
     }
 
     /// Find a tenant by key.
@@ -180,7 +180,7 @@ impl TenantModelHandle {
             },
             write_internal: |id, values| {
                 Box::pin(async move {
-                    let mut tenant = T::find_tenant(id)
+                    let mut tenant = T::find_tenant(id.clone())
                         .await?
                         .ok_or(Error::TenantCouldNotBeIdentifiedById(id))?;
                     tenant.write_internal(values).await?;
@@ -267,12 +267,12 @@ impl TenantModelHandle {
     }
 }
 
-/// The default tenant model, a UUID with arbitrary JSON `data` (virtual columns and internal
+/// The default tenant model, a string key with arbitrary JSON `data` (virtual columns and internal
 /// keys), as in stancl/tenancy.
-#[model(table = "tenants")]
+#[model(table = "tenants", hooks)]
 #[derive(Deserialize)]
 pub struct Tenant {
-    /// UUID v7 generated on create.
+    /// Given on create, or a UUID v7 string generated when left out.
     pub id: TenantId,
     /// Application attributes without a column of their own, and internal `tenancy_*` keys.
     pub data: Json<Value>,
@@ -295,6 +295,15 @@ impl Tenant {
     #[must_use]
     pub fn internal(&self, key: &str) -> Option<&Value> {
         self.get(&format!("{}{key}", crate::INTERNAL_PREFIX))
+    }
+}
+
+impl Hooks for Tenant {
+    fn creating(draft: &mut Draft<Self>) -> impl Future<Output = laravel::Result<()>> + Send {
+        if draft.get(Self::id).is_none() {
+            draft.set(Self::id, laravel::str::uuid7().to_string());
+        }
+        std::future::ready(Ok(()))
     }
 }
 
@@ -407,7 +416,7 @@ impl Domain {
     /// # Errors
     /// Returns database errors unchanged.
     pub async fn tenant<T: TenantModel>(&self) -> laravel::Result<Option<T>> {
-        T::find_tenant(self.tenant_id).await
+        T::find_tenant(self.tenant_id.clone()).await
     }
 
     /// Find the domain row for a host or subdomain, ignoring letter case.

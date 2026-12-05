@@ -64,7 +64,7 @@ where
         let outcome = central
             .transaction(async |_| {
                 let claimed = T::only_pending()
-                    .filter(T::META.key.eq(id))
+                    .filter(T::META.key.eq(id.clone()))
                     .update_values(Values::new().set(T::PENDING_SINCE.name(), None::<Timestamp>))
                     .await?;
                 if claimed == 0 {
@@ -123,7 +123,7 @@ pub async fn clear_pending<T: HasPending>(older_than: Option<Timestamp>) -> lara
         let current = tenant.to_current()?;
         // Only a tenant that is still pending is deleted: one pulled meanwhile is kept.
         let deleted = T::only_pending()
-            .filter(T::META.key.eq(current.id))
+            .filter(T::META.key.eq(current.id.clone()))
             .delete()
             .await?;
         if deleted == 1 {

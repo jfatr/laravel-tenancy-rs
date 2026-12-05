@@ -95,7 +95,7 @@ pub fn guard_tenant_change<M: BelongsToTenant>(changes: &Changes<M>) -> laravel:
 ///
 /// ```ignore
 /// #[model(hooks)]
-/// pub struct Issue { pub id: i64, pub tenant_id: Uuid, pub title: String }
+/// pub struct Issue { pub id: i64, pub tenant_id: String, pub title: String }
 ///
 /// laravel_tenancy::belongs_to_tenant!(Issue, tenant_id);
 /// ```

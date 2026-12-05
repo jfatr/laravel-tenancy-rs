@@ -115,6 +115,12 @@ pub fn quote_ident(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
+/// Quote an SQL string literal with single quotes, doubling the quotes inside it.
+#[must_use]
+pub fn quote_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 /// `"schema"."table"`, both parts quoted.
 #[must_use]
 pub fn qualified(schema: &str, table: &str) -> String {
@@ -819,8 +825,10 @@ impl PostgresRlsBootstrapper {
         }
         // Same database, RLS role, no replicas (which would connect as the central role).
         let connection = database::derive_connection(central, None, Some((&username, &password)))?;
-        // The tenant key is a UUID, so the literal needs no escaping.
-        Ok(connection.initialize(AssertSqlSafe(format!("SET {variable} = '{}'", tenant.id))))
+        Ok(connection.initialize(AssertSqlSafe(format!(
+            "SET {variable} = {}",
+            quote_literal(&tenant.id)
+        ))))
     }
 }
 
@@ -831,7 +839,7 @@ impl TenancyBootstrapper for PostgresRlsBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            let name = format!("tenant_rls_{}", tenant.id.simple());
+            let name = format!("tenant_rls_{}", tenant.id);
             database::register_connection(&name, Self::connection_config(tenant)?);
             database::set_tenant_connection(&name);
             Ok(())
@@ -880,6 +888,15 @@ mod tests {
             vec![constraint("tenant_id", "tenants", false, Some("no-rls"))],
         );
         graph
+    }
+
+    #[test]
+    fn quote_literal_doubles_single_quotes() {
+        assert_eq!(quote_literal("acme"), "'acme'");
+        assert_eq!(
+            quote_literal("o'brien'; DROP TABLE x; --"),
+            "'o''brien''; DROP TABLE x; --'"
+        );
     }
 
     #[test]

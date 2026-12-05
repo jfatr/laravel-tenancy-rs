@@ -248,15 +248,15 @@ async fn creating_a_tenant_creates_migrates_and_seeds_its_database() -> laravel:
     assert_eq!(
         app.resolve::<Audit>().await.take(),
         [
-            format!("created {}", acme.id),
-            format!("created {}", globex.id)
+            format!("created {}", acme.id.clone()),
+            format!("created {}", globex.id.clone())
         ]
     );
 
     app.scope(async || {
         // The generated name is persisted as an internal attribute.
-        let reloaded = Tenant::find_tenant(acme.id).await?.unwrap();
-        let name = format!("tenant{}.sqlite", acme.id);
+        let reloaded = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
+        let name = format!("tenant{}.sqlite", acme.id.clone());
         assert_eq!(reloaded.internal("db_name"), Some(&serde_json::json!(name)));
         assert!(directory.path().join("tenants").join(&name).is_file());
 
@@ -292,7 +292,7 @@ async fn requests_and_jobs_use_the_tenant_database() -> laravel::Result<()> {
     let (_directory, app) = setup().await;
     let acme = tenant(&app, "acme").await;
     app.scope(async || {
-        Domain::create_for(acme.id, "ACME.com").await?;
+        Domain::create_for(acme.id.clone(), "ACME.com").await?;
         laravel_tenancy::run(&acme, async || create!(Note { body: "from acme" }).await).await??;
         laravel_tenancy::run(&acme, async || CountNotes.dispatch().await).await??;
         Ok::<_, laravel::Error>(())
@@ -317,11 +317,14 @@ async fn tenant_commands_migrate_roll_back_and_refresh() -> laravel::Result<()> 
     app.command("tenants:list")
         .await
         .assert_successful()
-        .assert_output_contains(&acme.id.to_string());
-    app.command(&format!("tenants:rollback --step 1 --tenants {}", acme.id))
-        .await
-        .assert_successful()
-        .assert_output_contains("Rolled back 2026_12_01_000001_create_users");
+        .assert_output_contains(&acme.id);
+    app.command(&format!(
+        "tenants:rollback --step 1 --tenants {}",
+        acme.id.clone()
+    ))
+    .await
+    .assert_successful()
+    .assert_output_contains("Rolled back 2026_12_01_000001_create_users");
     app.command("tenants:migrate")
         .await
         .assert_successful()
@@ -333,15 +336,18 @@ async fn tenant_commands_migrate_roll_back_and_refresh() -> laravel::Result<()> 
         Ok::<_, laravel::Error>(())
     })
     .await?;
-    app.command(&format!("tenants:migrate-fresh --tenants {}", globex.id))
-        .await
-        .assert_successful();
+    app.command(&format!(
+        "tenants:migrate-fresh --tenants {}",
+        globex.id.clone()
+    ))
+    .await
+    .assert_successful();
     let notes = app
         .scope(async || laravel_tenancy::run(&globex, async || Note::query().count().await).await)
         .await??;
     assert_eq!(notes, 0, "fresh drops the rows");
 
-    app.command(&format!("tenants:seed --tenants {}", globex.id))
+    app.command(&format!("tenants:seed --tenants {}", globex.id.clone()))
         .await
         .assert_successful();
     let notes = app
@@ -358,13 +364,13 @@ async fn deleting_a_tenant_deletes_its_domains_and_database() -> laravel::Result
     let file = directory
         .path()
         .join("tenants")
-        .join(format!("tenant{}.sqlite", acme.id));
+        .join(format!("tenant{}.sqlite", acme.id.clone()));
     assert!(file.is_file());
 
     app.scope(async || {
-        Domain::create_for(acme.id, "acme.com").await?;
+        Domain::create_for(acme.id.clone(), "acme.com").await?;
         acme.clone().delete().await?;
-        assert!(Domain::of_tenant(acme.id).await?.is_empty());
+        assert!(Domain::of_tenant(acme.id.clone()).await?.is_empty());
         Ok::<_, laravel::Error>(())
     })
     .await?;
@@ -439,8 +445,8 @@ async fn central_resources_sync_into_attached_tenants() -> laravel::Result<()> {
             email: "taylor@example.test"
         })
         .await?;
-        resource_syncing::attach(&user, acme.id).await?;
-        resource_syncing::attach(&user, globex.id).await?;
+        resource_syncing::attach(&user, acme.id.clone()).await?;
+        resource_syncing::attach(&user, globex.id.clone()).await?;
         assert_eq!(
             resource_syncing::tenants_of::<CentralUser>("u-1")
                 .await?
@@ -479,7 +485,7 @@ async fn central_resources_sync_into_attached_tenants() -> laravel::Result<()> {
         assert_eq!(globex_copy.email, "t@acme.test");
 
         // Detaching removes the copy; deleting the central user removes the rest.
-        resource_syncing::detach(&central, acme.id).await?;
+        resource_syncing::detach(&central, acme.id.clone()).await?;
         let acme_users =
             laravel_tenancy::run(&acme, async || TenantUser::query().count().await).await??;
         assert_eq!(acme_users, 0);

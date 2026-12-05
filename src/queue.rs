@@ -62,7 +62,9 @@ impl<T: TenantModel> Middleware for InitializeTenancyForJob<T> {
         let Some(id) = tenant_id() else {
             return next.run().await;
         };
-        let tenant = T::find_tenant(id).await?.ok_or(Error::TenantNotFound(id))?;
+        let tenant = T::find_tenant(id.clone())
+            .await?
+            .ok_or(Error::TenantNotFound(id))?;
         tenancy::run_fresh(&tenant, || next.run()).await?
     }
 }
