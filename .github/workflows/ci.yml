@@ -133,13 +133,14 @@ jobs:
       - run: cargo check --all-targets ${{ matrix.lint }}
       - run: cargo test ${{ matrix.test }}
 
-  # The crate declares rust-version = "1.99"; make sure it still builds there.
+  # The crate declares rust-version = "1.99"; make sure it still builds on 1.99.0, the first
+  # release that requirement accepts (`@1.99` would pick the latest 1.99.x patch).
   msrv:
-    name: MSRV (1.99)
+    name: MSRV (1.99.0)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99
+      - uses: dtolnay/rust-toolchain@1.99.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv
