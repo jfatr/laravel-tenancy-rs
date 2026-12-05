@@ -143,7 +143,8 @@ fn executable() -> laravel::Result<PathBuf> {
 /// How a tenant process is told its tenant.
 #[derive(Debug, Clone, Copy)]
 enum TenantSelection {
-    /// `--tenants <tenant>` after the arguments, for a `tenants:*` command.
+    /// `--tenants <tenant>` after the arguments, for a `tenants:*` command; the child boots
+    /// central even when this process is a `tenants:run` subprocess.
     Option,
     /// [`RUN_TENANT_ENV`], with `--no-interaction` before the arguments, for any command
     /// (`tenants:run`): the whole process belongs to the tenant.
@@ -162,10 +163,12 @@ fn tenant_process(
     process.kill_on_drop(true);
     match selection {
         TenantSelection::Option => {
+            // A child of a `tenants:run` subprocess would boot as that process's tenant.
             process
                 .args(arguments)
                 .arg("--tenants")
-                .arg(tenant.to_string());
+                .arg(tenant.to_string())
+                .env_remove(RUN_TENANT_ENV);
         }
         TenantSelection::Environment => {
             process
@@ -847,6 +850,13 @@ impl RunTenants {
         in_process: Inject<TenantCommands>,
     ) -> laravel::Result<u8> {
         let name = self.command[0].to_string_lossy().into_owned();
+        if name.starts_with('-') {
+            // After `--` an option lands here; forwarded alone, the child would start `serve`.
+            console.error(format!(
+                "tenants:run needs a command name before the command's options, got `{name}`."
+            ));
+            return Ok(2);
+        }
         let arguments = self.command[1..].to_vec();
         let runner = in_process.commands.get(&name).cloned();
         let executable = if runner.is_some() {
@@ -946,4 +956,31 @@ pub fn register(commands: &mut laravel::console::Commands) {
         .add::<ClearPendingTenants>()
         .add::<PurgeImpersonationTokens>()
         .add::<crate::rls::CreateRlsPolicies>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TENANT: TenantId = TenantId::from_u128(7);
+
+    /// The child's `RUN_TENANT_ENV` entry: `Some(value)` when set, `None` when removed.
+    fn tenant_env(selection: TenantSelection) -> Vec<Option<String>> {
+        let process = tenant_process(Path::new("app"), &["tenants:migrate"], TENANT, selection);
+        process
+            .as_std()
+            .get_envs()
+            .filter(|(name, _)| *name == RUN_TENANT_ENV)
+            .map(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn option_children_drop_the_process_tenant() {
+        assert_eq!(tenant_env(TenantSelection::Option), [None]);
+        assert_eq!(
+            tenant_env(TenantSelection::Environment),
+            [Some(TENANT.to_string())]
+        );
+    }
 }

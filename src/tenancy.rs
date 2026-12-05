@@ -120,6 +120,17 @@ fn stored() -> Option<CurrentTenant> {
     context::get_hidden(TENANT)
 }
 
+/// The tenant a queued job was dispatched for, from its payload's context alone: in a
+/// `tenants:run` subprocess a job dispatched centrally must not adopt the process tenant.
+pub(crate) fn job_tenant_id() -> Option<TenantId> {
+    stored().map(|tenant| tenant.id)
+}
+
+/// Whether this process is a `tenants:run` subprocess, which belongs to one tenant.
+pub(crate) fn in_process_tenant() -> bool {
+    PROCESS.get().is_some()
+}
+
 /// In a `tenants:run` subprocess, make the tenant a scoped block just initialized the one its
 /// context falls back to; [`Restore`] puts the previous one back.
 fn hold_fallback() {
@@ -669,8 +680,26 @@ where
     F: FnOnce() -> Fut,
     Fut: Future,
 {
+    fresh_job_context();
+    run(tenant, callback).await
+}
+
+/// Run a job dispatched centrally, in a `tenants:run` subprocess, on the central connection.
+///
+/// Unlike [`central`], nothing is ended or restored: the job's context is fresh and dropped after
+/// the job, and it keeps its central mark, so a job chained from it is dispatched centrally too.
+pub(crate) async fn central_job<F, Fut>(callback: F) -> Fut::Output
+where
+    F: FnOnce() -> Fut,
+    Fut: Future,
+{
+    fresh_job_context();
+    Box::pin(scoped(callback())).await
+}
+
+/// Prepare a job's fresh context: no tenant, not adopting the process tenant, no block tenant.
+fn fresh_job_context() {
     clear();
     leave_process_tenant();
     context::forget_hidden(FALLBACK);
-    run(tenant, callback).await
 }

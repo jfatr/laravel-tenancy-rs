@@ -3,7 +3,12 @@
 //! This test has no libtest harness: the binary is also the application that `tenants:run`
 //! spawns (its default executable is `current_exe()`). With `TENANCY_RUN_TENANT` set it runs as
 //! that child application; otherwise it runs the scenarios below as the parent.
-#![allow(missing_docs, clippy::unused_async, clippy::unused_async_trait_impl)]
+#![allow(
+    missing_docs,
+    clippy::unused_async,
+    clippy::unused_async_trait_impl,
+    clippy::unused_self
+)]
 
 use laravel::event::Event;
 use laravel::{
@@ -11,12 +16,13 @@ use laravel::{
     console::{Console, clap, command},
     db::Json,
     model::{create, model},
+    queue::{IntoMiddleware, Queueable, job},
     testing::MakesConsoleRequests,
     time::Timestamp,
 };
 use laravel_tenancy::{
-    EndingTenancy, InitializingTenancy, TenancyConfig, Tenant, TenantId,
-    commands::{RUN_TENANT_ENV, TenantCommand},
+    EndingTenancy, InitializeTenancyForJob, InitializingTenancy, TenancyConfig, Tenant, TenantId,
+    commands::{RUN_EXECUTABLE_ENV, RUN_TENANT_ENV, TenantCommand},
     database::{DatabaseTenancyBootstrapper, DatabaseTenancyConfig},
     lifecycle::{PipelineStep, Pipelines},
 };
@@ -34,6 +40,8 @@ static FAIL_ENDING: AtomicBool = AtomicBool::new(false);
 static FAIL_INITIALIZING: Mutex<Option<TenantId>> = Mutex::new(None);
 static ENDINGS: Mutex<Vec<TenantId>> = Mutex::new(Vec::new());
 static INITIALIZINGS: Mutex<Vec<TenantId>> = Mutex::new(Vec::new());
+/// What each `CentralProbe` run saw, in the child.
+static PROBES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
 
@@ -253,6 +261,53 @@ impl Fallback {
     }
 }
 
+/// A job dispatched centrally: in a tenant subprocess it must still run central, on the central
+/// database (which has no `notes` table).
+#[derive(Queueable)]
+pub struct CentralProbe;
+
+#[job]
+impl CentralProbe {
+    fn middleware(&self) -> impl IntoMiddleware {
+        InitializeTenancyForJob::new()
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        let central_db = Note::query().count().await.is_err();
+        PROBES.lock().unwrap().push(format!(
+            "tenant={:?} central_db={central_db}",
+            laravel_tenancy::tenant_id()
+        ));
+        Ok(())
+    }
+}
+
+/// Dispatch a chain of two `CentralProbe`s before any tenancy helper runs, so their payload
+/// carries no tenant, as a job dispatched by a central process. Fails unless both ran central
+/// without the process tenant being initialized again (the parent can't read this output).
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:central-job")]
+struct CentralJob;
+
+#[command]
+impl CentralJob {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        INITIALIZINGS.lock().unwrap().clear();
+        laravel::queue::chain((CentralProbe, CentralProbe)).await?;
+        let probes = PROBES.lock().unwrap().clone();
+        let initializings = INITIALIZINGS.lock().unwrap().len();
+        let central = "tenant=None central_db=true";
+        if probes != [central, central] || initializings != 0 {
+            return Err(laravel::abort_with(
+                500,
+                format!("central jobs: {probes:?}, initializings: {initializings}"),
+            ));
+        }
+        console.line("central job ok");
+        Ok(())
+    }
+}
+
 /// Count the tenant's notes, in-process.
 #[derive(Debug, clap::Parser)]
 #[command(name = "notes:count")]
@@ -276,23 +331,29 @@ impl TenantCommand for CountNotes {
     }
 }
 
+/// Child-mode switch: the parent runs this binary again with it to check `tenants:run` under an
+/// environment the parent can't set on itself (`std::env::set_var` is unsafe).
+const CHECK_ENV: &str = "TENANTS_RUN_CHECK";
+
 fn application() -> Application {
+    application_with(&format!(
+        "sqlite://{}?mode=rwc",
+        directory().join("central.sqlite").display()
+    ))
+}
+
+fn application_with(central_url: &str) -> Application {
     let directory = directory();
     let tenants = directory.join("tenants");
     Application::configure()
         .for_testing(&directory)
         .with_env("DB_CONNECTION", "sqlite")
-        .with_env(
-            "DATABASE_URL",
-            format!(
-                "sqlite://{}?mode=rwc",
-                directory.join("central.sqlite").display()
-            ),
-        )
+        .with_env("DATABASE_URL", central_url)
         .with_providers(|providers| {
             providers.add(laravel_tenancy::service_provider().tenant_command::<CountNotes>());
         })
         .with_config(move |config, _| {
+            config.queue.default = "sync".into();
             let migrations = laravel_tenancy::tenant_migrations! {
                 "2026_12_01_000000_create_notes" => tenant_schema::create_notes;
             };
@@ -314,7 +375,8 @@ fn application() -> Application {
                 .add::<AddNote>()
                 .add::<FailForGlobex>()
                 .add::<Escape>()
-                .add::<Fallback>();
+                .add::<Fallback>()
+                .add::<CentralJob>();
         })
         .with_events(|events, _| {
             events.listen(|event: Event<EndingTenancy>| async move {
@@ -339,6 +401,15 @@ fn application() -> Application {
 fn main() -> ExitCode {
     if std::env::var_os(RUN_TENANT_ENV).is_some() {
         return application().run();
+    }
+    if let Some(check) = std::env::var_os(CHECK_ENV) {
+        let check = check.to_string_lossy().into_owned();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(child_check(&check));
+        return ExitCode::SUCCESS;
     }
     let directory = directory();
     let _ = std::fs::remove_dir_all(&directory);
@@ -469,12 +540,16 @@ async fn scenarios() {
     .await
     .assert_successful();
 
+    refusals_and_central_jobs(&app, &acme, &globex).await;
+
     // An unknown command fails in the child with clap's status.
     app.command_args(["tenants:run", "--tenants", &only_acme, "--", "nope"])
         .await
         .assert_exit_code(2);
 
     in_process_mode(&app).await;
+    executable_checks(&app, &acme, &globex).await;
+    in_memory_tenant(&app, &acme, &globex).await;
 
     // The parent stays central throughout.
     app.scope(async || assert!(laravel_tenancy::current().is_none()))
@@ -515,4 +590,165 @@ async fn in_process_mode(app: &Application) {
     app.command_args(["tenants:run", "notes:count", "--bogus"])
         .await
         .assert_exit_code(2);
+}
+
+/// Run this binary again as a [`CHECK_ENV`] child with `environment`, and require it to pass.
+fn run_check(check: &str, environment: &[(&str, &std::ffi::OsStr)]) {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child.env(CHECK_ENV, check);
+    for (name, value) in environment {
+        child.env(name, value);
+    }
+    let status = child.status().unwrap();
+    assert!(status.success(), "check `{check}` failed: {status}");
+}
+
+fn missing_binary() -> PathBuf {
+    directory().join("missing-binary")
+}
+
+/// [`RUN_EXECUTABLE_ENV`] for both spawners, and a central database no subprocess can open.
+async fn executable_checks(app: &Application, acme: &Tenant, globex: &Tenant) {
+    let before = (notes(app, acme).await.len(), notes(app, globex).await.len());
+    run_check(
+        "bad-executable",
+        &[(RUN_EXECUTABLE_ENV, missing_binary().as_os_str())],
+    );
+    assert_eq!(
+        (notes(app, acme).await.len(), notes(app, globex).await.len()),
+        before,
+        "no tenant ran"
+    );
+
+    let acme_id = acme.id.to_string();
+    run_check(
+        "empty-executable",
+        &[
+            (RUN_EXECUTABLE_ENV, "".as_ref()),
+            ("TENANTS_RUN_ACME", acme_id.as_ref()),
+        ],
+    );
+    assert_eq!(
+        notes(app, acme).await.last().unwrap(),
+        "empty @ acme via tenant",
+        "an empty override falls back to this binary"
+    );
+
+    run_check("memory-central", &[]);
+}
+
+async fn child_check(check: &str) {
+    match check {
+        "bad-executable" => {
+            let app = application();
+            let missing = missing_binary().display().to_string();
+            // The executable can't start for any tenant, so `--skip-failing` doesn't go on.
+            app.command_args(["tenants:run", "--skip-failing", "notes:add", "x"])
+                .await
+                .assert_failed()
+                .assert_error_output_contains(&format!("tenants:run can't start `{missing}`"));
+            let tenants = app
+                .scope(async || Tenant::query().get().await)
+                .await
+                .unwrap();
+            let output = app
+                .command_args(["tenants:migrate", "-p", "2", "--skip-failing"])
+                .await;
+            output.assert_failed();
+            for tenant in tenants {
+                output
+                    .assert_error_output_contains(&format!("[{}] Can't run {missing}", tenant.id));
+            }
+        }
+        "empty-executable" => {
+            let app = application();
+            let acme = std::env::var("TENANTS_RUN_ACME").unwrap();
+            app.command_args([
+                "tenants:run",
+                "--tenants",
+                &acme,
+                "--",
+                "notes:add",
+                "empty",
+            ])
+            .await
+            .assert_successful();
+        }
+        "memory-central" => {
+            // Refused before any tenant is read, so the empty database needs no migration.
+            let app = application_with("sqlite::memory:");
+            app.command_args(["tenants:run", "notes:add", "x"])
+                .await
+                .assert_failed()
+                .assert_error_output_contains("connection is an in-memory SQLite database");
+        }
+        other => panic!("unknown check `{other}`"),
+    }
+}
+
+/// A tenant whose database lives in memory is refused a subprocess; the others still run.
+async fn in_memory_tenant(app: &Application, acme: &Tenant, globex: &Tenant) {
+    let volatile = app
+        .scope(async || {
+            create!(Tenant {
+                data: Json(
+                    serde_json::json!({ "name": "volatile", "tenancy_db_name": ":memory:" })
+                )
+            })
+            .await
+        })
+        .await
+        .unwrap();
+    let only_volatile = volatile.id.to_string();
+    app.command_args([
+        "tenants:run",
+        "--tenants",
+        &only_volatile,
+        "--",
+        "notes:add",
+        "x",
+    ])
+    .await
+    .assert_exit_code(1)
+    .assert_error_output_contains("its database is an in-memory SQLite database");
+    app.command_args(["tenants:run", "--skip-failing", "notes:add", "y"])
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("`notes:add` failed for 1 tenant(s).");
+    assert_eq!(
+        notes(app, acme).await.last().unwrap(),
+        "y @ acme via tenant"
+    );
+    assert_eq!(
+        notes(app, globex).await.last().unwrap(),
+        "y @ globex via tenant"
+    );
+}
+
+/// An option in the command's place, and a centrally dispatched job in a tenant subprocess.
+async fn refusals_and_central_jobs(app: &Application, acme: &Tenant, globex: &Tenant) {
+    // An option where the command goes is refused before any tenant runs.
+    let before = (notes(app, acme).await.len(), notes(app, globex).await.len());
+    app.command_args(["tenants:run", "--", "--quiet"])
+        .await
+        .assert_exit_code(2)
+        .assert_error_output_contains(
+            "tenants:run needs a command name before the command's options, got `--quiet`.",
+        );
+    assert_eq!(
+        (notes(app, acme).await.len(), notes(app, globex).await.len()),
+        before
+    );
+
+    // A centrally dispatched job (and the one chained after it) runs central in a tenant
+    // subprocess, without ending or re-initializing the process tenant.
+    app.command_args([
+        "tenants:run",
+        "--tenants",
+        &acme.id.to_string(),
+        "--",
+        "notes:central-job",
+    ])
+    .await
+    .assert_successful();
 }

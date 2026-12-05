@@ -223,6 +223,11 @@ runs with that tenant and `scoped()` queries just work. Add `InitializeTenancyFo
 to a job's middleware to reload the tenant, run its bootstrappers (the database connection) and
 dispatch the events. Dispatch inside `central(..)` for a central job.
 
+The middleware scopes the handler only. laravel-rust restores a job's model fields before any job
+middleware, on the worker's default connection, and runs `failed` hooks and a chain's `catch`
+callbacks outside it: a job whose models live in another database than the worker's default
+carries their keys and loads them in the handler.
+
 ## Cache, storage, Redis
 
 - Cache: register the `tenancy` cache store and make it the default; with
@@ -278,6 +283,16 @@ another, so there are two modes:
   their queries. A context adopts the tenant the first time a tenancy helper (`current()`,
   `scoped()`, …) runs in it, so log lines carry `tenant_id`, and queued jobs carry the tenant,
   only from then on; call `laravel_tenancy::initialized()` first in a command that needs them.
+  Anything in that process that names no connection uses the tenant database, including
+  laravel-rust's database-backed stores configured without one: the database queue (jobs
+  dispatched there and jobs a worker reserves), failed-job records, batches and the database
+  cache store. When commands run through `tenants:run` touch them, give them the central
+  connection's name (`DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, `DB_CACHE_CONNECTION`,
+  `DB_CACHE_LOCK_CONNECTION`, `DatabaseFailedJobs::connection(..)`,
+  `DatabaseBatches::connection(..)`).
+  Run queue workers outside `tenants:run`: in a worker started through it, what the queue runs
+  before or around a job's handler (see [Queues](#queues)) uses the tenant's connection, even
+  for a central job with `InitializeTenancyForJob`.
 - **In-process (opt-in).** Commands registered with
   `service_provider().tenant_command::<C>()` implement `commands::TenantCommand` (a
   `clap::Parser` with an async `handle(self, &mut Console)`). They run in this process inside

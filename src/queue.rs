@@ -7,7 +7,7 @@
 //!
 //! [`BelongsToTenant::scoped`]: crate::BelongsToTenant::scoped
 
-use crate::{Error, Tenant, TenantModel, tenancy, tenant_id};
+use crate::{Error, Tenant, TenantModel, tenancy};
 use laravel::queue::{Attempt, Middleware, Next};
 use std::{fmt, marker::PhantomData};
 
@@ -25,6 +25,12 @@ use std::{fmt, marker::PhantomData};
 ///
 /// Jobs dispatched from the central context run centrally. A job whose tenant was deleted fails
 /// with [`Error::TenantNotFound`].
+///
+/// It scopes the handler only: laravel-rust restores the job's model fields before job
+/// middleware, and runs `failed` and a chain's `catch` outside it, all on the worker's default
+/// connection, so a job whose models live in another database carries their keys. In a worker
+/// started through `tenants:run` that default is the tenant's connection, so run workers outside
+/// `tenants:run`.
 pub struct InitializeTenancyForJob<T = Tenant>(PhantomData<fn() -> T>);
 
 impl InitializeTenancyForJob<Tenant> {
@@ -59,7 +65,12 @@ impl<T> fmt::Debug for InitializeTenancyForJob<T> {
 
 impl<T: TenantModel> Middleware for InitializeTenancyForJob<T> {
     async fn handle(self, _attempt: &Attempt, next: Next) -> laravel::Result<()> {
-        let Some(id) = tenant_id() else {
+        let Some(id) = tenancy::job_tenant_id() else {
+            // In a `tenants:run` subprocess the default connection is the process tenant's:
+            // a central job runs on the central connection.
+            if tenancy::in_process_tenant() {
+                return tenancy::central_job(|| next.run()).await;
+            }
             return next.run().await;
         };
         let tenant = T::find_tenant(id.clone())
