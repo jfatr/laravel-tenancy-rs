@@ -291,13 +291,13 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
   make that tenant's mail fall through to the fallback, with the reason in the failover's warning.
 - SMTP needs the `mail-smtp` feature (`lettre` over rustls). `Smtp` refuses private or local
   hosts, ports other than 25/465/587/2525 and unencrypted connections unless built with
-  `Smtp::default().allow_private_hosts()` (for Mailpit and the like). It tries every checked
-  address of the host, starting the next one when the previous one fails or after its share of
-  the time left, and uses the first that is ready; it gives each step
-  (reaching the server up to its acceptance of the recipients, then the message itself)
-  `Smtp::timeout`, twenty seconds by default. Any other
-  sender, or a recording one in tests, implements `TenantTransport` and goes in
-  `TenantMailer::new(..)`; a `tenant` mailer configured by hand takes `TenantMailer` or `Smtp`
+  `Smtp::default().allow_private_hosts()` (for Mailpit and the like). It tries the host's
+  checked addresses one at a time, in order. The server may stay silent, or stop taking data,
+  for at most `Smtp::timeout` (twenty seconds by default; an address that doesn't answer makes
+  way for the next), so a slow transfer that keeps moving is never cut, and
+  `Smtp::max_duration` (five minutes) caps the conversation up to the server's answer to the
+  message. Any other sender, or a recording one in tests, implements `TenantTransport` and goes
+  in `TenantMailer::new(..)`; a `tenant` mailer configured by hand takes `TenantMailer` or `Smtp`
   settings.
 - The email keeps its rendered sender (`MAIL_FROM_ADDRESS` or `Message::from`). The failover logs
   a warning each time the `tenant` mailer passes an email on, including central mail. A tenant

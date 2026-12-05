@@ -2183,6 +2183,7 @@ dependencies = [
 name = "laravel-tenancy-rs"
 version = "0.3.0"
 dependencies = [
+ "futures-io",
  "laravel-rust",
  "lettre",
  "serde",

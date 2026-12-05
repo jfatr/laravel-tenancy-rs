@@ -25,7 +25,7 @@ database-mysql = ["laravel/database-mysql"]
 # Helpers for the application's tests: `laravel_tenancy::testing`.
 testing = []
 # Send tenants' mail over SMTP (`laravel_tenancy::mail::Smtp`).
-mail-smtp = ["dep:lettre", "tokio/net", "tokio/time"]
+mail-smtp = ["dep:lettre", "dep:futures-io", "tokio/net", "tokio/time"]
 
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.2", default-features = false }
@@ -37,6 +37,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 url = "2"
 lettre = { version = "0.11", optional = true, default-features = false, features = ["smtp-transport", "tokio1-rustls-tls"] }
+futures-io = { version = "0.3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

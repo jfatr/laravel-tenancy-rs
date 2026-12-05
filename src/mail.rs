@@ -441,6 +441,8 @@ mod smtp {
     use crate::Error;
     use laravel::mail::{Email, SentMessage};
     use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+    #[allow(deprecated)]
+    use lettre::transport::smtp::client::{AsyncNetworkStream, AsyncTokioStream};
     use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
     use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
     use lettre::transport::smtp::extension::{
@@ -448,11 +450,15 @@ mod smtp {
     };
     use std::fmt::Display;
     use std::future::Future;
+    use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
     use std::time::Duration;
-    use tokio::task::JoinSet;
-    use tokio::time::Instant;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::net::TcpStream;
+    use tokio::time::Sleep;
 
     /// Ports that carry mail submission.
     const SUBMISSION_PORTS: [u16; 4] = [25, 465, 587, 2525];
@@ -462,21 +468,29 @@ mod smtp {
     /// Tenants choose the host, so by default it is checked as any address a user supplies: the
     /// name is resolved once, a private, loopback or link-local address is refused, only the
     /// submission ports (25, 465, 587, 2525) are allowed, the connection must be encrypted, and the
-    /// connection goes to the addresses that were checked, in order. [`allow_private_hosts`] lifts
-    /// these checks, for a development server such as Mailpit on `localhost:1025`.
+    /// connection goes to the addresses that were checked, one at a time, in order.
+    /// [`allow_private_hosts`] lifts these checks, for a development server such as Mailpit on
+    /// `localhost:1025`.
+    ///
+    /// The server may stay silent, or stop taking data, for at most [`timeout`]; a transfer that
+    /// keeps moving is never cut. [`max_duration`] caps the conversation up to the server's
+    /// answer to the message; the closing QUIT gets at most [`timeout`] more.
     ///
     /// A send fails, so the failover can use the next mailer, while the server can't have taken
-    /// the message: when the host can't be reached, refuses the sender or a recipient, takes too
-    /// long, or the connection breaks before the whole message has been handed to it. Once it
-    /// has, a refusal from the server fails too, but a lost connection or a missing reply leaves
-    /// the outcome unknown: that is reported to the error handler and the send counts as done, so
-    /// the failover doesn't send a second copy.
+    /// the message: when the host can't be reached, refuses the sender or a recipient, stops
+    /// responding, or the connection breaks before the whole message has been handed to it. Once
+    /// it has, a refusal from the server fails too, but a lost connection or a missing reply
+    /// leaves the outcome unknown: that is reported to the error handler and the send counts as
+    /// done, so the failover doesn't send a second copy.
     ///
     /// [`allow_private_hosts`]: Smtp::allow_private_hosts
+    /// [`timeout`]: Smtp::timeout
+    /// [`max_duration`]: Smtp::max_duration
     #[derive(Debug, Clone)]
     pub struct Smtp {
         allow_private_hosts: bool,
         timeout: Duration,
+        max_duration: Duration,
     }
 
     impl Default for Smtp {
@@ -484,8 +498,17 @@ mod smtp {
             Self {
                 allow_private_hosts: false,
                 timeout: Duration::from_secs(20),
+                max_duration: Duration::from_secs(300),
             }
         }
+    }
+
+    /// Why a delivery stopped.
+    enum Stop {
+        /// The server can't have taken the message, or refused it.
+        Failed(laravel::Error),
+        /// The connection broke or went silent while the message was being sent.
+        Broken(String),
     }
 
     impl Smtp {
@@ -496,14 +519,21 @@ mod smtp {
             self
         }
 
-        /// How long each step may take: reaching the server and getting it to accept the
-        /// recipients, then sending the message and getting the server's reply. Within the first
-        /// step, the host's addresses race: the next one starts when the previous one fails or
-        /// after its share of the time left, and the first connection that is ready is used.
-        /// Twenty seconds by default.
+        /// How long the server may stay silent, or not take data, before the send gives up:
+        /// resolving the host, connecting to an address (the next one is tried then), and every
+        /// read or write after that. Twenty seconds by default.
         #[must_use]
         pub const fn timeout(mut self, timeout: Duration) -> Self {
             self.timeout = timeout;
+            self
+        }
+
+        /// How long the conversation with the server may take, up to its answer to the message,
+        /// even while it keeps answering; the closing QUIT gets at most `timeout` more. Five
+        /// minutes by default.
+        #[must_use]
+        pub const fn max_duration(mut self, max_duration: Duration) -> Self {
+            self.max_duration = max_duration;
             self
         }
 
@@ -529,13 +559,16 @@ mod smtp {
         /// Resolve the host once and check every address it points at.
         async fn resolve(&self, settings: &MailSettings) -> Result<Vec<SocketAddr>, Error> {
             let invalid = |reason: &str| Error::InvalidMailSettings(reason.to_owned());
-            let addresses: Vec<IpAddr> = match settings.host.parse::<IpAddr>() {
-                Ok(address) => vec![address],
-                Err(_) => tokio::net::lookup_host((settings.host.as_str(), settings.port))
+            let addresses: Vec<IpAddr> = if let Ok(address) = settings.host.parse::<IpAddr>() {
+                vec![address]
+            } else {
+                let lookup = tokio::net::lookup_host((settings.host.as_str(), settings.port));
+                tokio::time::timeout(self.timeout, lookup)
                     .await
+                    .map_err(|_| invalid("the host can't be resolved: it took too long"))?
                     .map_err(|_| invalid("the host can't be resolved"))?
                     .map(|address| address.ip())
-                    .collect(),
+                    .collect()
             };
             if addresses.is_empty() {
                 return Err(invalid("the host has no address"));
@@ -549,6 +582,62 @@ mod smtp {
                 .collect())
         }
 
+        /// Reach the server and secure the connection, trying the addresses in order. Nothing is
+        /// transmitted yet, so an address that fails or stops responding is safe to leave for the
+        /// next one.
+        async fn connect(
+            &self,
+            settings: &MailSettings,
+            addresses: &[SocketAddr],
+        ) -> laravel::Result<AsyncSmtpConnection> {
+            let mut last = None;
+            for address in addresses {
+                match self.open(settings, *address).await {
+                    Ok(conn) => return Ok(conn),
+                    Err(error) => last = Some(error),
+                }
+            }
+            Err(last.unwrap_or_else(|| laravel::Error::msg("tenant mail: the host has no address")))
+        }
+
+        /// Open a connection to one address, with every read and write under [`Idle`], and
+        /// secure it.
+        async fn open(
+            &self,
+            settings: &MailSettings,
+            address: SocketAddr,
+        ) -> laravel::Result<AsyncSmtpConnection> {
+            let tcp = tokio::time::timeout(self.timeout, TcpStream::connect(address))
+                .await
+                .map_err(|_| laravel::Error::msg("tenant mail: connect: the server timed out"))?
+                .map_err(failed("connect"))?;
+            // Nagle would hold the end of a message until the body is acknowledged.
+            tcp.set_nodelay(true).map_err(failed("connect"))?;
+            let idle = Idle::new(tcp, self.timeout);
+            let stream: Box<dyn AsyncTokioStream> = if settings.encryption == Encryption::Tls {
+                // `lettre`'s own TLS, over the stream that keeps the time limit.
+                #[allow(deprecated)]
+                let mut secured = AsyncNetworkStream::use_existing_tokio1(Box::new(idle));
+                secured
+                    .upgrade_tls(tls(&settings.host)?)
+                    .await
+                    .map_err(failed("tls"))?;
+                Box::new(Secured(secured))
+            } else {
+                Box::new(idle)
+            };
+            let hello = ClientId::default();
+            let mut conn = AsyncSmtpConnection::connect_with_transport(stream, &hello)
+                .await
+                .map_err(failed("connect"))?;
+            if settings.encryption == Encryption::StartTls {
+                conn.starttls(tls(&settings.host)?, &hello)
+                    .await
+                    .map_err(failed("starttls"))?;
+            }
+            Ok(conn)
+        }
+
         /// Connect, secure, authenticate and get the server to accept the sender, the recipients
         /// and the start of the message: everything before the message itself is transmitted.
         async fn prepare(
@@ -557,9 +646,8 @@ mod smtp {
             email: &Email,
             raw: &[u8],
         ) -> laravel::Result<AsyncSmtpConnection> {
-            let deadline = Instant::now() + self.timeout;
             let addresses = self.resolve(settings).await?;
-            let mut conn = Self::connect(settings, &addresses, deadline).await?;
+            let mut conn = self.connect(settings, &addresses).await?;
             if let (Some(user), Some(password)) = (&settings.username, &settings.password) {
                 conn.auth(
                     &[Mechanism::Plain, Mechanism::Login],
@@ -613,55 +701,30 @@ mod smtp {
             }
             Ok(conn)
         }
-    }
 
-    impl Smtp {
-        /// Reach the server and secure the connection. Nothing is transmitted yet, so the
-        /// addresses race: the next one starts when the previous one fails or after its share of
-        /// the time left until `deadline`, without stopping the earlier ones, and the first
-        /// connection that is ready is used. Dropping the others sends nothing.
-        async fn connect(
+        /// Prepare the session and send the message. `written` is set once the whole body has
+        /// been handed to the connection.
+        async fn deliver(
+            &self,
             settings: &MailSettings,
-            addresses: &[SocketAddr],
-            deadline: Instant,
-        ) -> laravel::Result<AsyncSmtpConnection> {
-            let wrapper = match settings.encryption {
-                Encryption::Tls => Some(tls(&settings.host)?),
-                Encryption::StartTls | Encryption::None => None,
-            };
-            let mut queue = addresses.iter().copied();
-            let mut attempts = JoinSet::new();
-            let mut last = None;
-            loop {
-                if let Some(address) = queue.next() {
-                    attempts.spawn(handshake(
-                        address,
-                        settings.host.clone(),
-                        settings.encryption,
-                        wrapper.clone(),
-                    ));
+            email: &Email,
+            raw: &[u8],
+            written: &AtomicBool,
+        ) -> Result<AsyncSmtpConnection, Stop> {
+            let mut conn = Box::pin(self.prepare(settings, email, raw))
+                .await
+                .map_err(Stop::Failed)?;
+            // `lettre` asks for the next part only once it has written the previous one.
+            let body = std::iter::once(raw).chain(std::iter::from_fn(|| {
+                written.store(true, Ordering::Relaxed);
+                None
+            }));
+            match conn.message_iter(body).await {
+                Ok(_) => Ok(conn),
+                Err(error) if error.is_permanent() || error.is_transient() => {
+                    Err(Stop::Failed(failed("the server refused the email")(error)))
                 }
-                let waiting = u32::try_from(queue.len()).unwrap_or(u32::MAX);
-                let wake = if waiting == 0 {
-                    deadline
-                } else {
-                    let now = Instant::now();
-                    now + deadline.saturating_duration_since(now) / waiting.saturating_add(1)
-                };
-                match tokio::time::timeout_at(wake, attempts.join_next()).await {
-                    Ok(Some(Ok(Ok(conn)))) => return Ok(conn),
-                    Ok(Some(Ok(Err(error)))) => last = Some(error),
-                    Ok(Some(Err(error))) => last = Some(failed("connect")(error)),
-                    Ok(None) => {
-                        return Err(last.unwrap_or_else(|| {
-                            laravel::Error::msg("tenant mail: the host has no address")
-                        }));
-                    }
-                    Err(_) if waiting == 0 => {
-                        return Err(laravel::Error::msg("tenant mail: the server timed out"));
-                    }
-                    Err(_) => {}
-                }
+                Err(error) => Err(Stop::Broken(error.to_string())),
             }
         }
     }
@@ -671,38 +734,9 @@ mod smtp {
         TlsParameters::new(host.to_owned()).map_err(failed("tls"))
     }
 
-    /// Open a connection to one address of the host and secure it.
-    async fn handshake(
-        address: SocketAddr,
-        host: String,
-        encryption: Encryption,
-        wrapper: Option<TlsParameters>,
-    ) -> laravel::Result<AsyncSmtpConnection> {
-        let hello = ClientId::default();
-        let mut conn = AsyncSmtpConnection::connect_tokio1(address, None, &hello, wrapper, None)
-            .await
-            .map_err(failed("connect"))?;
-        if encryption == Encryption::StartTls {
-            conn.starttls(tls(&host)?, &hello)
-                .await
-                .map_err(failed("starttls"))?;
-        }
-        Ok(conn)
-    }
-
     /// Map a `lettre` error to a send failure. `lettre`'s errors carry no credentials.
     fn failed<E: Display>(what: &'static str) -> impl Fn(E) -> laravel::Error {
         move |error| laravel::Error::msg(format!("tenant mail: {what}: {error}"))
-    }
-
-    /// Run `step` for at most `limit`.
-    async fn within<T>(
-        limit: Duration,
-        step: impl Future<Output = laravel::Result<T>>,
-    ) -> laravel::Result<T> {
-        tokio::time::timeout(limit, step)
-            .await
-            .unwrap_or_else(|_| Err(laravel::Error::msg("tenant mail: the server timed out")))
     }
 
     impl TenantTransport for Smtp {
@@ -713,31 +747,19 @@ mod smtp {
         ) -> laravel::Result<SentMessage> {
             self.check(settings)?;
             let raw = email.to_mime().await?;
-            let prepared = Box::pin(self.prepare(settings, email, &raw));
-            let mut conn = within(self.timeout, prepared).await?;
-            // `lettre` asks for the next part only once it has written the previous one, so this
-            // is set once the whole body has been handed to the connection and only the end
-            // marker and the reply are left.
             let written = AtomicBool::new(false);
-            let body = std::iter::once(&raw[..]).chain(std::iter::from_fn(|| {
-                written.store(true, Ordering::Relaxed);
-                None
-            }));
-            let outcome = tokio::time::timeout(self.timeout, conn.message_iter(body)).await;
-            let error = match outcome {
-                Ok(Ok(_)) => {
-                    // A server that never answers QUIT doesn't hold the send.
+            let delivery = self.deliver(settings, email, &raw, &written);
+            let error = match tokio::time::timeout(self.max_duration, delivery).await {
+                Ok(Ok(mut conn)) => {
+                    // The email was taken; QUIT is only a courtesy: it gets at most `timeout`.
                     let _ = tokio::time::timeout(self.timeout, conn.quit()).await;
                     return Ok(SentMessage::default());
                 }
-                Ok(Err(error)) if error.is_permanent() || error.is_transient() => {
-                    return Err(failed("the server refused the email")(error));
-                }
-                Ok(Err(error)) => error.to_string(),
-                Err(_) => "the server timed out".to_owned(),
+                Ok(Err(Stop::Failed(error))) => return Err(error),
+                Ok(Err(Stop::Broken(error))) => error,
+                Err(_) => "the send took longer than its limit".to_owned(),
             };
-            // The session is broken or still reading the message, so it is dropped without QUIT.
-            drop(conn);
+            // A broken session is dropped without QUIT, which it could read as part of the message.
             if !written.load(Ordering::Relaxed) {
                 return Err(laravel::Error::msg(format!(
                     "tenant mail: the connection broke before the message was sent: {error}"
@@ -747,6 +769,158 @@ mod smtp {
                 "tenant mail: outcome unknown after the message was sent: {error}"
             )));
             Ok(SentMessage::default())
+        }
+    }
+
+    /// A stream whose reads and writes fail with [`io::ErrorKind::TimedOut`] when they make no
+    /// progress for `limit`, as `lettre`'s blocking client does with socket timeouts. A transfer
+    /// that keeps moving is never cut. Once it has timed out, every later operation fails at
+    /// once, so no cleanup (such as `lettre`'s QUIT on an error) waits again.
+    #[derive(Debug)]
+    struct Idle<S> {
+        inner: S,
+        limit: Duration,
+        reading: Option<Pin<Box<Sleep>>>,
+        writing: Option<Pin<Box<Sleep>>>,
+        expired: bool,
+    }
+
+    impl<S> Idle<S> {
+        const fn new(inner: S, limit: Duration) -> Self {
+            Self {
+                inner,
+                limit,
+                reading: None,
+                writing: None,
+                expired: false,
+            }
+        }
+    }
+
+    /// The error of a stream that stopped responding.
+    fn silent() -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, "the server stopped responding")
+    }
+
+    /// `polled`, unless it has been pending for `limit`: the timer starts when an operation
+    /// waits and stops when it completes.
+    fn idle<T>(
+        timer: &mut Option<Pin<Box<Sleep>>>,
+        expired: &mut bool,
+        limit: Duration,
+        cx: &mut Context<'_>,
+        polled: Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>> {
+        if polled.is_ready() {
+            *timer = None;
+            return polled;
+        }
+        let sleep = timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        if sleep.as_mut().poll(cx).is_ready() {
+            *timer = None;
+            *expired = true;
+            return Poll::Ready(Err(silent()));
+        }
+        Poll::Pending
+    }
+
+    impl<S: AsyncRead + Unpin> AsyncRead for Idle<S> {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.expired {
+                return Poll::Ready(Err(silent()));
+            }
+            let polled = Pin::new(&mut this.inner).poll_read(cx, buf);
+            idle(&mut this.reading, &mut this.expired, this.limit, cx, polled)
+        }
+    }
+
+    impl<S: AsyncWrite + Unpin> AsyncWrite for Idle<S> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            if this.expired {
+                return Poll::Ready(Err(silent()));
+            }
+            let polled = Pin::new(&mut this.inner).poll_write(cx, buf);
+            idle(&mut this.writing, &mut this.expired, this.limit, cx, polled)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.expired {
+                return Poll::Ready(Err(silent()));
+            }
+            let polled = Pin::new(&mut this.inner).poll_flush(cx);
+            idle(&mut this.writing, &mut this.expired, this.limit, cx, polled)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.expired {
+                return Poll::Ready(Err(silent()));
+            }
+            let polled = Pin::new(&mut this.inner).poll_shutdown(cx);
+            idle(&mut this.writing, &mut this.expired, this.limit, cx, polled)
+        }
+    }
+
+    impl AsyncTokioStream for Idle<TcpStream> {
+        fn peer_addr(&self) -> io::Result<SocketAddr> {
+            self.inner.peer_addr()
+        }
+    }
+
+    /// `lettre`'s TLS stream, which speaks `futures-io`, as the Tokio stream
+    /// [`AsyncSmtpConnection::connect_with_transport`] takes.
+    #[allow(deprecated)]
+    #[derive(Debug)]
+    struct Secured(AsyncNetworkStream);
+
+    #[allow(deprecated)]
+    impl AsyncRead for Secured {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let unfilled = buf.initialize_unfilled();
+            let polled =
+                futures_io::AsyncRead::poll_read(Pin::new(&mut self.get_mut().0), cx, unfilled);
+            polled.map_ok(|read| buf.advance(read))
+        }
+    }
+
+    #[allow(deprecated)]
+    impl AsyncWrite for Secured {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            futures_io::AsyncWrite::poll_write(Pin::new(&mut self.get_mut().0), cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            futures_io::AsyncWrite::poll_flush(Pin::new(&mut self.get_mut().0), cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            futures_io::AsyncWrite::poll_close(Pin::new(&mut self.get_mut().0), cx)
+        }
+    }
+
+    #[allow(deprecated)]
+    impl AsyncTokioStream for Secured {
+        fn peer_addr(&self) -> io::Result<SocketAddr> {
+            self.0.peer_addr()
         }
     }
 

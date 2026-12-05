@@ -93,14 +93,28 @@ async fn setup() -> (TempDir, Application, Outbox) {
 
 /// A server on `address` that waits `delay` before its greeting, then takes the message.
 async fn slow_greeting(address: SocketAddr, delay: Duration, received: Arc<AtomicBool>) -> u16 {
+    trickled_greeting(address, delay, 1, received).await
+}
+
+/// A server on `address` that sends its greeting in `pieces`, each after `delay`, then takes the
+/// message.
+async fn trickled_greeting(
+    address: SocketAddr,
+    delay: Duration,
+    pieces: usize,
+    received: Arc<AtomicBool>,
+) -> u16 {
     let listener = TcpListener::bind(address).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         let (socket, _) = listener.accept().await.unwrap();
         let (read, mut write) = socket.into_split();
         let mut lines = BufReader::new(read).lines();
-        tokio::time::sleep(delay).await;
-        write.write_all(b"220 test ready\r\n").await.unwrap();
+        let greeting = b"220 test ready\r\n";
+        for piece in greeting.chunks(greeting.len().div_ceil(pieces)) {
+            tokio::time::sleep(delay).await;
+            write.write_all(piece).await.unwrap();
+        }
         let mut in_data = false;
         while let Ok(Some(line)) = lines.next_line().await {
             if in_data {
@@ -206,5 +220,41 @@ async fn a_first_address_that_never_greets_leaves_time_for_the_next_one() -> lar
         "the second server never got the message"
     );
     assert!(!stalled.load(Ordering::SeqCst));
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_greeting_that_keeps_coming_is_not_cut() -> laravel::Result<()> {
+    let (_directory, app, outbox) = setup().await;
+    let World { acme, .. } = world(&app).await;
+    let received = Arc::new(AtomicBool::new(false));
+    // Five pieces 700 ms apart: 3.5 s in all, more than the 2 s limit, but never 2 s of silence.
+    let address = SocketAddr::from(([127, 0, 0, 1], 0));
+    let port = trickled_greeting(address, Duration::from_millis(700), 5, received.clone()).await;
+
+    app.scope(async || {
+        laravel_tenancy::mail::set_mail(
+            acme.id,
+            &MailSettings::new("127.0.0.1", port).encryption(Encryption::None),
+        )
+        .await?;
+        let acme = laravel_tenancy::Tenant::find_tenant(acme.id)
+            .await?
+            .unwrap();
+        laravel_tenancy::run(&acme, async || {
+            mail::to("a@acme.test")
+                .send(Message::new().subject("trickled").text("Hello"))
+                .await
+        })
+        .await??;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    assert_eq!(*outbox.lock().unwrap(), Vec::<String>::new());
+    assert!(
+        received.load(Ordering::SeqCst),
+        "the server never got the message"
+    );
     Ok(())
 }
