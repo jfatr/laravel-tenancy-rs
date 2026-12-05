@@ -286,8 +286,7 @@ impl TenantModelHandle {
                         .ok_or(Error::TenantCouldNotBeIdentifiedById(id))?;
                     tenant.write_internal(values).await?;
                     let tenant = tenant.to_current()?;
-                    crate::tenancy::refresh_current(tenant.clone(), std::any::type_name::<T>())
-                        .await?;
+                    crate::tenancy::refresh_current(tenant.id, std::any::type_name::<T>()).await?;
                     Ok(tenant)
                 })
             },

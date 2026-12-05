@@ -495,14 +495,78 @@ async fn a_rolled_back_write_is_not_seen_by_the_context() -> laravel::Result<()>
         let saved = central
             .transaction(async |_| {
                 tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await?;
+                // The write happened: the transaction's own connection sees it.
+                let written = Tenant::find_tenant(acme.id).await?.unwrap();
+                assert_eq!(written.data.0["tenancy_config_mail"]["port"], 2525);
                 Err::<(), _>(laravel::abort_with(500, "rolled back"))
             })
             .await;
 
-        assert!(saved.is_err());
+        assert_eq!(saved.unwrap_err().to_string(), "rolled back");
         let stored = Tenant::find_tenant(acme.id).await?.unwrap();
         assert!(stored.data.0.get("tenancy_config_mail").is_none());
         assert_eq!(tenant_config::config::<Mail>()?.port, 587);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_write_rolled_back_by_the_central_transaction_is_not_seen_through_another_connection()
+-> laravel::Result<()> {
+    let (_directory, app, acme, _) = setup().await;
+    app.scope(async || {
+        laravel_tenancy::initialize(&acme).await?;
+        let name = laravel_tenancy::database::central_connection_name();
+        let manager = laravel::db::manager();
+        manager.add_connection("other".to_owned(), manager.configuration(&name)?);
+        let central = laravel::db::connection(&name)?;
+        let other = laravel::db::connection("other")?;
+
+        let saved = central
+            .transaction(async |_| {
+                other
+                    .transaction(async |_| {
+                        tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await
+                    })
+                    .await?;
+                Err::<(), _>(laravel::abort_with(500, "rolled back"))
+            })
+            .await;
+
+        assert_eq!(saved.unwrap_err().to_string(), "rolled back");
+        let stored = Tenant::find_tenant(acme.id).await?.unwrap();
+        assert!(stored.data.0.get("tenancy_config_mail").is_none());
+        assert_eq!(tenant_config::config::<Mail>()?.port, 587);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn the_last_committed_write_wins_over_an_earlier_one_in_the_parent_transaction()
+-> laravel::Result<()> {
+    let (_directory, app, acme, _) = setup().await;
+    app.scope(async || {
+        laravel_tenancy::initialize(&acme).await?;
+        let central =
+            laravel::db::connection(&laravel_tenancy::database::central_connection_name())?;
+
+        central
+            .transaction(async |_| {
+                tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await?;
+                central
+                    .transaction(async |_| {
+                        tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2626 })).await
+                    })
+                    .await?;
+                Ok(())
+            })
+            .await?;
+
+        let stored = Tenant::find_tenant(acme.id).await?.unwrap();
+        assert_eq!(stored.data.0["tenancy_config_mail"]["port"], 2626);
+        assert_eq!(tenant_config::config::<Mail>()?.port, 2626);
         Ok(())
     })
     .await

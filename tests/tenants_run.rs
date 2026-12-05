@@ -44,6 +44,8 @@ static ENDINGS: Mutex<Vec<TenantId>> = Mutex::new(Vec::new());
 static INITIALIZINGS: Mutex<Vec<TenantId>> = Mutex::new(Vec::new());
 /// The tenant whose `TenancyEnded` listener writes an internal attribute of that same tenant.
 static WRITE_ON_ENDED: Mutex<Option<TenantId>> = Mutex::new(None);
+/// Makes `Shadow`'s fresh finder hang, so a reload can be cancelled while it runs.
+static SLOW_FINDER: AtomicBool = AtomicBool::new(false);
 /// What each `CentralProbe` run saw, in the child.
 static PROBES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -364,6 +366,41 @@ impl FallbackWrite {
     }
 }
 
+/// A failed `reinitialize` inside `run(..)` falls back to the block's tenant as written inside a
+/// nested `run(..)` for the same tenant.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:nested-fallback-write")]
+struct NestedFallbackWrite;
+
+#[command]
+impl NestedFallbackWrite {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let me = laravel_tenancy::tenant_id().expect("the process tenant");
+        let tenants = laravel_tenancy::central(async || Tenant::query().get().await).await??;
+        let other = tenants.into_iter().find(|tenant| tenant.id != me).unwrap();
+        let note =
+            || laravel_tenancy::current().and_then(|tenant| tenant.internal("note").cloned());
+        let seen = laravel_tenancy::run(&other, async || {
+            laravel_tenancy::run(&other, async || write_note(other.id, "nested").await).await??;
+            let written = note();
+            FAIL_ENDING.store(true, Ordering::SeqCst);
+            let reinitialized = laravel_tenancy::reinitialize().await;
+            FAIL_ENDING.store(false, Ordering::SeqCst);
+            Ok::<_, laravel::Error>((written, reinitialized.is_err(), note()))
+        })
+        .await??;
+        let nested = Some(serde_json::json!("nested"));
+        if seen != (nested.clone(), true, nested) {
+            return Err(laravel::abort_with(
+                500,
+                format!("written, reinitialize failed, after the fallback: {seen:?}"),
+            ));
+        }
+        console.line("nested fallback write ok");
+        Ok(())
+    }
+}
+
 /// Another tenant model over the `tenants` table, whose fresh finder reads tenancy first, as a
 /// finder that logs the current tenant would.
 #[model(table = "tenants")]
@@ -383,6 +420,9 @@ impl TenantModel for Shadow {
 
     async fn find_tenant_fresh(id: TenantId) -> laravel::Result<Option<Self>> {
         let _ = laravel_tenancy::tenant_id();
+        if SLOW_FINDER.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
         Self::central_query()
             .filter(Self::META.key.eq(id))
             .use_write_connection()
@@ -494,6 +534,91 @@ impl FinderRead {
             ));
         }
         console.line("finder read ok");
+        Ok(())
+    }
+}
+
+/// A block's fallback tenant keeps the writes made to it while it wasn't current: inside a nested
+/// block for another tenant, and while a failing `reinitialize` ended it.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:fallback-reload")]
+struct FallbackReload;
+
+#[command]
+impl FallbackReload {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let me = laravel_tenancy::tenant_id().expect("the process tenant");
+        let tenants = laravel_tenancy::central(async || Tenant::query().get().await).await??;
+        let process = tenants
+            .iter()
+            .find(|tenant| tenant.id == me)
+            .unwrap()
+            .clone();
+        let other = tenants.into_iter().find(|tenant| tenant.id != me).unwrap();
+        let failed_reinitialize = || async {
+            FAIL_ENDING.store(true, Ordering::SeqCst);
+            let reinitialized = laravel_tenancy::reinitialize().await;
+            FAIL_ENDING.store(false, Ordering::SeqCst);
+            reinitialized.is_err()
+        };
+        let seen = laravel_tenancy::run(&other, async || {
+            laravel_tenancy::run(&process, async || write_note(other.id, "inner").await).await??;
+            let inner = (failed_reinitialize().await, context_note());
+            *WRITE_ON_ENDED.lock().unwrap() = Some(other.id);
+            let ended = (failed_reinitialize().await, context_note());
+            *WRITE_ON_ENDED.lock().unwrap() = None;
+            Ok::<_, laravel::Error>((inner, ended))
+        })
+        .await??;
+        let expected = (
+            (true, Some(serde_json::json!("inner"))),
+            (true, Some(serde_json::json!("written while ending"))),
+        );
+        if seen != expected {
+            return Err(laravel::abort_with(
+                500,
+                format!("after an inner block, after an ending write: {seen:?}"),
+            ));
+        }
+        console.line("fallback reload ok");
+        Ok(())
+    }
+}
+
+/// A `reinitialize` cancelled while it reloads the block's fallback tenant leaves no central mark:
+/// the context still falls back to the block's tenant.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:cancelled-reload")]
+struct CancelledReload;
+
+#[command]
+impl CancelledReload {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let me = laravel_tenancy::tenant_id().expect("the process tenant");
+        let shadows = laravel_tenancy::central(async || Shadow::query().get().await).await??;
+        let other = shadows.into_iter().find(|tenant| tenant.id != me).unwrap();
+        let seen = laravel_tenancy::run(&other, async || {
+            FAIL_ENDING.store(true, Ordering::SeqCst);
+            SLOW_FINDER.store(true, Ordering::SeqCst);
+            let timed_out = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                laravel_tenancy::reinitialize(),
+            )
+            .await
+            .is_err();
+            SLOW_FINDER.store(false, Ordering::SeqCst);
+            FAIL_ENDING.store(false, Ordering::SeqCst);
+            let marked = laravel::context::get_hidden::<bool>("tenancy.central").is_some();
+            (timed_out, marked, laravel_tenancy::tenant_id())
+        })
+        .await?;
+        if seen != (true, false, Some(other.id)) {
+            return Err(laravel::abort_with(
+                500,
+                format!("timed out, marked central, tenant: {seen:?}"),
+            ));
+        }
+        console.line("cancelled reload ok");
         Ok(())
     }
 }
@@ -619,9 +744,12 @@ fn application_with(central_url: &str) -> Application {
                 .add::<CentralJob>()
                 .add::<EndingWrite>()
                 .add::<FallbackWrite>()
+                .add::<NestedFallbackWrite>()
                 .add::<ProcessWrite>()
                 .add::<SameKey>()
                 .add::<FinderRead>()
+                .add::<FallbackReload>()
+                .add::<CancelledReload>()
                 .add::<LogLine>();
         })
         .with_events(|events, _| {
@@ -829,7 +957,14 @@ async fn scenarios() {
         .await;
     ending_write.assert_successful();
     fallback_write.assert_successful();
-    for command in ["notes:process-write", "notes:same-key", "notes:finder-read"] {
+    for command in [
+        "notes:process-write",
+        "notes:same-key",
+        "notes:finder-read",
+        "notes:nested-fallback-write",
+        "notes:fallback-reload",
+        "notes:cancelled-reload",
+    ] {
         app.command_args(["tenants:run", "--tenants", &only_acme, "--", command])
             .await
             .assert_successful();
