@@ -295,8 +295,9 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
   checked addresses one at a time, in order. The server may stay silent, or stop taking data,
   for at most `Smtp::timeout` (twenty seconds by default; an address that doesn't answer makes
   way for the next), so a slow transfer that keeps moving is never cut, and
-  `Smtp::max_duration` (five minutes) caps the conversation up to the server's answer to the
-  message. Certificates are checked as `lettre` checks them, for `STARTTLS` and implicit TLS
+  `Smtp::max_duration` (45 seconds) caps the whole send, up to the server's answer to the
+  message, below the queue worker's 60-second job timeout, so a queued email the server took is
+  never cut and sent again. Certificates are checked as `lettre` checks them, for `STARTTLS` and implicit TLS
   alike; `Smtp::add_root_certificate(pem)?` also trusts a private CA. Any other sender, or a
   recording one in tests, implements `TenantTransport` and goes
   in `TenantMailer::new(..)`; a `tenant` mailer configured by hand takes `TenantMailer` or `Smtp`

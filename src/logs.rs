@@ -223,6 +223,14 @@ pub fn span() -> tracing::Span {
     }
 }
 
+/// A `tenant` span that sends its lines to `tenant`'s file whatever the context, without the
+/// context's values: for a line about another tenant's work, such as a [pinned](crate::mail::pinned)
+/// email's failure. At `ERROR` level, so a level filter that lets a line inside it through lets
+/// the span through too; a span some filter still disables routes nothing, which callers check.
+pub(crate) fn span_for(tenant: TenantId) -> tracing::Span {
+    tracing::error_span!(target: SPAN_TARGET, SPAN_NAME, tenant_id = %tenant, routed = true)
+}
+
 /// Wait until every line logged so far is in its tenant's file. Call it before the process
 /// exits (see the [module](self) docs).
 ///
@@ -400,8 +408,12 @@ struct TenantLogLayer {
     sink: Arc<Sink>,
 }
 
-/// The tenant of a [`span`], kept in the span's extensions.
-struct SpanTenant(TenantId);
+/// The tenant of a [`span`], kept in the span's extensions, and whether the span routes its lines
+/// whatever the context ([`span_for`]).
+struct SpanTenant {
+    tenant: TenantId,
+    routed: bool,
+}
 
 impl<S> Layer<S> for TenantLogLayer
 where
@@ -411,30 +423,42 @@ where
         if !is_tenant_span(attrs.metadata()) {
             return;
         }
-        let mut visitor = TenantField(None);
+        let mut visitor = TenantField::default();
         attrs.record(&mut visitor);
-        if let (Some(tenant), Some(span)) = (visitor.0, ctx.span(id)) {
+        if let (Some(tenant), Some(span)) = (visitor.tenant, ctx.span(id)) {
             // Every `TenantLogs` layer sees the span, and they share its extensions.
-            span.extensions_mut().replace(SpanTenant(tenant));
+            span.extensions_mut().replace(SpanTenant {
+                tenant,
+                routed: visitor.routed,
+            });
         }
     }
 
     fn on_event(&self, event: &Event<'_>, ctx: LayerContext<'_, S>) {
-        // The context decides when there is one, so `central()` inside a tenant span stays central.
-        let tenant = if Context::current().is_some() {
+        let span_tenant = |routed_only: bool| {
+            ctx.event_scope(event).and_then(|scope| {
+                scope.into_iter().find_map(|span| {
+                    let extensions = span.extensions();
+                    let found = extensions.get::<SpanTenant>()?;
+                    (found.routed || !routed_only).then_some(found.tenant)
+                })
+            })
+        };
+        // A routed span wins. Otherwise the context decides when there is one, so `central()`
+        // inside a tenant span stays central.
+        let routed = span_tenant(true);
+        let tenant = if routed.is_some() {
+            routed
+        } else if Context::current().is_some() {
             context_tenant()
         } else {
-            ctx.event_scope(event).and_then(|scope| {
-                scope
-                    .into_iter()
-                    .find_map(|span| span.extensions().get::<SpanTenant>().map(|found| found.0))
-            })
+            span_tenant(false)
         };
         let Some(tenant) = tenant else {
             return;
         };
         let (date, time) = now();
-        let line = json_line(event, tenant, time);
+        let line = json_line(event, tenant, time, routed.is_some());
         // A full queue drops the line rather than blocking the application.
         let _ = self
             .sink
@@ -443,18 +467,28 @@ where
     }
 }
 
-struct TenantField(Option<TenantId>);
+#[derive(Default)]
+struct TenantField {
+    tenant: Option<TenantId>,
+    routed: bool,
+}
 
 impl Visit for TenantField {
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if field.name() == "routed" {
+            self.routed = value;
+        }
+    }
+
     fn record_str(&mut self, field: &Field, value: &str) {
         if field.name() == "tenant_id" {
-            self.0 = value.parse().ok();
+            self.tenant = value.parse().ok();
         }
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if field.name() == "tenant_id" {
-            self.0 = format!("{value:?}").trim_matches('"').parse().ok();
+            self.tenant = format!("{value:?}").trim_matches('"').parse().ok();
         }
     }
 }
@@ -511,7 +545,9 @@ impl Visit for Fields {
 
 /// `{"time","level","message","target","tenant_id","fields","context"}`, as laravel-rust's JSON
 /// channel format names them.
-fn json_line(event: &Event<'_>, tenant: TenantId, time: String) -> String {
+/// The JSON line of `event`. A `routed` line belongs to another tenant than the context's, so it
+/// carries none of the context's values.
+fn json_line(event: &Event<'_>, tenant: TenantId, time: String, routed: bool) -> String {
     let metadata = event.metadata();
     let mut fields = Fields::default();
     event.record(&mut fields);
@@ -532,7 +568,7 @@ fn json_line(event: &Event<'_>, tenant: TenantId, time: String) -> String {
     if !fields.fields.is_empty() {
         line.insert("fields".into(), fields.fields.into());
     }
-    if Context::current().is_some() {
+    if !routed && Context::current().is_some() {
         let mut values = context::all();
         values.remove(crate::tenancy::LOGGED_TENANT_ID);
         if !values.is_empty() {
@@ -807,6 +843,22 @@ mod tests {
             .in_scope(|| tracing::info!("verbose span"));
         super::flush().unwrap();
         assert!(contents(&sink.directory(tenant())).contains("verbose span"));
+    }
+
+    #[test]
+    fn a_routed_span_wins_over_an_enclosing_tenant_span() {
+        let directory = tempfile::tempdir().unwrap();
+        let sink = TenantLogs::new(directory.path());
+        let _subscriber = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(sink.clone().layer()),
+        );
+        let other: TenantId = "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a70".parse().unwrap();
+        tracing::info_span!(target: SPAN_TARGET, SPAN_NAME, tenant_id = %other).in_scope(|| {
+            super::span_for(tenant()).in_scope(|| tracing::info!("routed"));
+        });
+        super::flush().unwrap();
+        assert!(contents(&sink.directory(tenant())).contains("routed"));
+        assert!(!contents(&sink.directory(other)).contains("routed"));
     }
 
     #[test]

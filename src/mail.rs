@@ -190,8 +190,9 @@ impl fmt::Debug for MailSettings {
 /// mail fall through to the next mailer of the failover.
 ///
 /// # Errors
-/// [`Error::InvalidMailSettings`] when [`MailSettings::validate`] fails, [`Error::TenantNotFound`]
-/// when no tenant has the key, and database or encryption errors.
+/// [`Error::InvalidMailSettings`] when [`MailSettings::validate`] fails,
+/// [`Error::TenantCouldNotBeIdentifiedById`] when no tenant has the key, and database or
+/// encryption errors.
 ///
 /// # Panics
 /// Panics outside the application.
@@ -203,7 +204,7 @@ pub async fn set_mail(tenant: TenantId, settings: &MailSettings) -> laravel::Res
 /// Remove a tenant's mail server: its mail goes through the next mailer of the failover.
 ///
 /// # Errors
-/// [`Error::TenantNotFound`] when no tenant has the key, and database errors.
+/// [`Error::TenantCouldNotBeIdentifiedById`] when no tenant has the key, and database errors.
 ///
 /// # Panics
 /// Panics outside the application.
@@ -211,19 +212,21 @@ pub async fn forget_mail(tenant: TenantId) -> laravel::Result<()> {
     write(tenant, Value::Null).await
 }
 
-/// A tenant's mail server, read from its row, or `None` when it has none.
+/// A tenant's mail server, read from its row on the central connection's writer, or `None` when
+/// it has none.
 ///
 /// # Errors
-/// [`Error::TenantNotFound`] when no tenant has the key, and database or decryption errors.
+/// [`Error::TenantCouldNotBeIdentifiedById`] when no tenant has the key, and database or
+/// decryption errors.
 ///
 /// # Panics
 /// Panics outside the application.
 pub async fn mail(tenant: TenantId) -> laravel::Result<Option<MailSettings>> {
     let current = TenancyConfig::current()
         .model
-        .find(tenant)
+        .find_fresh(tenant)
         .await?
-        .ok_or(Error::TenantNotFound(tenant))?;
+        .ok_or(Error::TenantCouldNotBeIdentifiedById(tenant))?;
     settings_of(&current)
 }
 
@@ -242,14 +245,14 @@ pub fn settings_of(tenant: &CurrentTenant) -> laravel::Result<Option<MailSetting
     }
 }
 
+/// Write the setting through the model's internal write, which checks the tenant exists.
 async fn write(tenant: TenantId, value: Value) -> laravel::Result<()> {
-    let model = TenancyConfig::current().model;
-    if model.find(tenant).await?.is_none() {
-        return Err(Error::TenantNotFound(tenant).into());
-    }
     let mut values = Map::new();
     values.insert(format!("{}{SETTINGS_KEY}", crate::INTERNAL_PREFIX), value);
-    model.write_internal(tenant, values).await?;
+    TenancyConfig::current()
+        .model
+        .write_internal(tenant, values)
+        .await?;
     Ok(())
 }
 
@@ -388,6 +391,13 @@ pub struct Pinned<M>(M);
 /// live context, which can be the central context or another tenant by then. Queued mail doesn't
 /// need this: the queue keeps the context of the code that queued it.
 ///
+/// When the tenant's server refuses the email while another tenant is current, the failure is
+/// written to the pinned tenant's log (unless a log filter turns off the `laravel_tenancy` spans,
+/// which route it), and the current context, whose lines go to the current tenant's log, gets a
+/// stand-in error carrying the original error's own status. Whether a final error is reported
+/// then follows that status; the application's rules on the original error's type
+/// (`dont_report::<T>()`, `status::<T>()` maps) don't apply to the stand-in.
+///
 /// ```ignore
 /// mail::to("customer@acme.test").send_background(laravel_tenancy::mail::pinned(message))?;
 /// ```
@@ -404,8 +414,9 @@ impl<M: Mailable> Mailable for Pinned<M> {
 }
 
 /// The settings an email is sent with: those of the tenant it was pinned to, or of the current
-/// tenant, read fresh from [`TenancyConfig::model`]. A tenant that model doesn't have (deleted
-/// since its context was captured, or identified with another model) has none.
+/// tenant, read fresh from [`TenancyConfig::model`] on the central connection's writer, so a
+/// change made just before is seen even with a read replica. A tenant that model doesn't have
+/// (deleted since its context was captured, or identified with another model) has none.
 async fn settings_for(email: &Email) -> laravel::Result<Option<MailSettings>> {
     let tenant = match email.option::<TenantPin>()? {
         Some(pin) => pin.tenant,
@@ -414,7 +425,7 @@ async fn settings_for(email: &Email) -> laravel::Result<Option<MailSettings>> {
     let Some(tenant) = tenant else {
         return Ok(None);
     };
-    match TenancyConfig::current().model.find(tenant).await? {
+    match TenancyConfig::current().model.find_fresh(tenant).await? {
         Some(fresh) => settings_of(&fresh),
         None => Ok(None),
     }
@@ -428,7 +439,69 @@ struct TenantTransportDriver {
 impl Transport for TenantTransportDriver {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
         let settings = settings_for(email).await?.ok_or(Error::MailNotConfigured)?;
-        self.mailer.transport.send(&settings, email).await
+        let sent = self.mailer.transport.send(&settings, email).await;
+        match (sent, pinned_elsewhere(email)) {
+            (Err(error), Some(tenant)) => {
+                log_for(tenant, &error);
+                // A stand-in with the same status, so the error handler's status filter still
+                // applies; the error itself, type and text, stays out of the current context.
+                Err(laravel::Error::new(error.status(), PinnedElsewhere))
+            }
+            (sent, _) => sent,
+        }
+    }
+}
+
+/// What the live context gets instead of an error of another tenant's server.
+#[derive(Debug)]
+struct PinnedElsewhere;
+
+impl fmt::Display for PinnedElsewhere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "tenant mail: the server of the tenant the email was pinned to didn't take it; see \
+             that tenant's log",
+        )
+    }
+}
+
+impl std::error::Error for PinnedElsewhere {}
+
+/// The tenant a [`pinned`] email belongs to, when another tenant is current: what its server
+/// answered belongs in that tenant's log, not in the current tenant's. `None` when the email
+/// isn't pinned, is pinned to the current tenant, or either side is the central context.
+fn pinned_elsewhere(email: &Email) -> Option<TenantId> {
+    let pinned = email.option::<TenantPin>().ok().flatten()?.tenant?;
+    let current = crate::tenancy::current_id()?;
+    (pinned != current).then_some(pinned)
+}
+
+/// Write `error` to `tenant`'s log now, whichever tenant is current here, through a span that
+/// routes the line to it ([`TenantLogs`](crate::logs::TenantLogs)). When a filter disables that
+/// span, nothing is written: the line would otherwise go to the current tenant's log.
+fn log_for(tenant: TenantId, error: &laravel::Error) {
+    let span = crate::logs::span_for(tenant);
+    if span.is_disabled() {
+        return;
+    }
+    span.in_scope(|| {
+        tracing::warn!(target: "laravel_tenancy::mail", error = %error, "Tenant mail failed");
+    });
+}
+
+/// Report an error of a send whose outcome is unknown, such as `Smtp`'s after the message was
+/// sent. Its text goes to the log of the tenant the email was [`pinned`] to when another tenant
+/// is current, and the report carries a text of its own.
+#[cfg_attr(not(feature = "mail-smtp"), allow(dead_code))]
+fn report_unknown(email: &Email, error: laravel::Error) {
+    match pinned_elsewhere(email) {
+        Some(tenant) => {
+            log_for(tenant, &error);
+            laravel::report(laravel::Error::msg(
+                "tenant mail: an email pinned to another tenant may not have arrived; see that tenant's log",
+            ));
+        }
+        None => laravel::report(error),
     }
 }
 
@@ -453,6 +526,7 @@ mod smtp {
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::Pin;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
     use std::time::Duration;
@@ -473,12 +547,13 @@ mod smtp {
     /// `localhost:1025`.
     ///
     /// The server may stay silent, or stop taking data, for at most [`timeout`]; a transfer that
-    /// keeps moving is never cut. [`max_duration`] caps the conversation up to the server's
-    /// answer to the message; the closing QUIT gets at most [`timeout`] more.
+    /// keeps moving is never cut. [`max_duration`] caps the whole send, up to the server's answer
+    /// to the message; the closing QUIT is sent afterwards, without holding the send.
     ///
     /// A send fails, so the failover can use the next mailer, while the server can't have taken
     /// the message: when the host can't be reached, refuses the sender or a recipient, stops
-    /// responding, or the connection breaks before the whole message has been handed to it. Once
+    /// responding, or the connection breaks before the whole message, its end marker included,
+    /// has been handed to it. Once
     /// it has, a refusal from the server fails too, but a lost connection or a missing reply
     /// leaves the outcome unknown: that is reported to the error handler and the send counts as
     /// done, so the failover doesn't send a second copy.
@@ -515,7 +590,7 @@ mod smtp {
             Self {
                 allow_private_hosts: false,
                 timeout: Duration::from_secs(20),
-                max_duration: Duration::from_secs(300),
+                max_duration: Duration::from_secs(45),
                 roots: Vec::new(),
             }
         }
@@ -546,9 +621,12 @@ mod smtp {
             self
         }
 
-        /// How long the conversation with the server may take, up to its answer to the message,
-        /// even while it keeps answering; the closing QUIT gets at most `timeout` more. Five
-        /// minutes by default.
+        /// How long the whole send may take, from resolving the host to the server's answer to the
+        /// message, even while the server keeps answering. 45 seconds by default.
+        ///
+        /// Keep it under the job timeout of the queue worker that sends queued mail (60 seconds by
+        /// default in laravel-rust): a worker that cuts a send after the server took the message
+        /// retries the job, and the email is sent twice.
         #[must_use]
         pub const fn max_duration(mut self, max_duration: Duration) -> Self {
             self.max_duration = max_duration;
@@ -647,10 +725,11 @@ mod smtp {
             &self,
             settings: &MailSettings,
             addresses: &[SocketAddr],
+            progress: &Arc<Progress>,
         ) -> laravel::Result<AsyncSmtpConnection> {
             let mut last = None;
             for address in addresses {
-                match self.open(settings, *address).await {
+                match self.open(settings, *address, progress).await {
                     Ok(conn) => return Ok(conn),
                     Err(error) => last = Some(error),
                 }
@@ -659,11 +738,12 @@ mod smtp {
         }
 
         /// Open a connection to one address, with every read and write under [`Idle`], and
-        /// secure it.
+        /// secure it. `lettre` talks to it through [`Watched`], which records `progress`.
         async fn open(
             &self,
             settings: &MailSettings,
             address: SocketAddr,
+            progress: &Arc<Progress>,
         ) -> laravel::Result<AsyncSmtpConnection> {
             let tcp = tokio::time::timeout(self.timeout, TcpStream::connect(address))
                 .await
@@ -687,6 +767,10 @@ mod smtp {
             } else {
                 Box::new(idle)
             };
+            let stream = Box::new(Watched {
+                inner: stream,
+                progress: Arc::clone(progress),
+            });
             let hello = ClientId::default();
             let mut conn = AsyncSmtpConnection::connect_with_transport(stream, &hello)
                 .await
@@ -706,9 +790,10 @@ mod smtp {
             settings: &MailSettings,
             email: &Email,
             raw: &[u8],
+            progress: &Arc<Progress>,
         ) -> laravel::Result<AsyncSmtpConnection> {
             let addresses = self.resolve(settings).await?;
-            let mut conn = self.connect(settings, &addresses).await?;
+            let mut conn = self.connect(settings, &addresses, progress).await?;
             if let (Some(user), Some(password)) = (&settings.username, &settings.password) {
                 conn.auth(
                     &[Mechanism::Plain, Mechanism::Login],
@@ -763,30 +848,41 @@ mod smtp {
             Ok(conn)
         }
 
-        /// Prepare the session and send the message. `written` is set once the whole body has
-        /// been handed to the connection.
+        /// Prepare the session and send the message, recording in `progress` when the whole
+        /// message, end marker included, has been handed to the connection.
         async fn deliver(
             &self,
             settings: &MailSettings,
             email: &Email,
             raw: &[u8],
-            written: &AtomicBool,
+            progress: &Arc<Progress>,
         ) -> Result<AsyncSmtpConnection, Stop> {
-            let mut conn = Box::pin(self.prepare(settings, email, raw))
+            let mut conn = Box::pin(self.prepare(settings, email, raw, progress))
                 .await
                 .map_err(Stop::Failed)?;
-            // `lettre` asks for the next part only once it has written the previous one.
-            let body = std::iter::once(raw).chain(std::iter::from_fn(|| {
-                written.store(true, Ordering::Relaxed);
-                None
-            }));
-            match conn.message_iter(body).await {
-                Ok(_) => Ok(conn),
-                Err(error) if error.is_permanent() || error.is_transient() => {
-                    Err(Stop::Failed(failed("the server refused the email")(error)))
-                }
-                Err(error) => Err(Stop::Broken(error.to_string())),
+            transmit(&mut conn, raw, progress).await?;
+            Ok(conn)
+        }
+    }
+
+    /// Send the message on a connection the server accepted `DATA` on, and read its answer.
+    async fn transmit(
+        conn: &mut AsyncSmtpConnection,
+        raw: &[u8],
+        progress: &Progress,
+    ) -> Result<(), Stop> {
+        // `lettre` asks for the next part only once it has written the previous one; the end
+        // marker follows in a write of its own, which `Watched` sees completed.
+        let body = std::iter::once(raw).chain(std::iter::from_fn(|| {
+            progress.body.store(true, Ordering::Relaxed);
+            None
+        }));
+        match conn.message_iter(body).await {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_permanent() || error.is_transient() => {
+                Err(Stop::Failed(failed("the server refused the email")(error)))
             }
+            Err(error) => Err(Stop::Broken(error.to_string())),
         }
     }
 
@@ -803,12 +899,16 @@ mod smtp {
         ) -> laravel::Result<SentMessage> {
             self.check(settings)?;
             let raw = email.to_mime().await?;
-            let written = AtomicBool::new(false);
-            let delivery = self.deliver(settings, email, &raw, &written);
+            let progress = Arc::new(Progress::default());
+            let delivery = self.deliver(settings, email, &raw, &progress);
             let error = match tokio::time::timeout(self.max_duration, delivery).await {
                 Ok(Ok(mut conn)) => {
-                    // The email was taken; QUIT is only a courtesy: it gets at most `timeout`.
-                    let _ = tokio::time::timeout(self.timeout, conn.quit()).await;
+                    // The email was taken. QUIT is only a courtesy: it is sent apart, within
+                    // `timeout`, so a slow answer can't hold the send past a worker's job timeout.
+                    let timeout = self.timeout;
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(timeout, conn.quit()).await;
+                    });
                     return Ok(SentMessage::default());
                 }
                 Ok(Err(Stop::Failed(error))) => return Err(error),
@@ -816,15 +916,81 @@ mod smtp {
                 Err(_) => "the send took longer than its limit".to_owned(),
             };
             // A broken session is dropped without QUIT, which it could read as part of the message.
-            if !written.load(Ordering::Relaxed) {
+            if !progress.sent.load(Ordering::Relaxed) {
                 return Err(laravel::Error::msg(format!(
                     "tenant mail: the connection broke before the message was sent: {error}"
                 )));
             }
-            laravel::report(laravel::Error::msg(format!(
-                "tenant mail: outcome unknown after the message was sent: {error}"
-            )));
+            super::report_unknown(
+                email,
+                laravel::Error::msg(format!(
+                    "tenant mail: outcome unknown after the message was sent: {error}"
+                )),
+            );
             Ok(SentMessage::default())
+        }
+    }
+
+    /// How far the message got, shared by a send and the stream it writes to.
+    #[derive(Debug, Default)]
+    struct Progress {
+        /// `lettre` took the whole body; the end marker comes next, in a write of its own.
+        body: AtomicBool,
+        /// The end marker was written and flushed: the server may have taken the message.
+        sent: AtomicBool,
+    }
+
+    /// The stream `lettre` talks to. `lettre` writes and flushes every part of the message and its
+    /// end marker before it reads the server's answer, so the first read after the body was
+    /// handed over means the end marker was sent.
+    struct Watched {
+        inner: Box<dyn AsyncTokioStream>,
+        progress: Arc<Progress>,
+    }
+
+    impl std::fmt::Debug for Watched {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Watched")
+                .field("progress", &self.progress)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl AsyncRead for Watched {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.progress.body.load(Ordering::Relaxed) {
+                this.progress.sent.store(true, Ordering::Relaxed);
+            }
+            Pin::new(&mut this.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Watched {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        }
+    }
+
+    impl AsyncTokioStream for Watched {
+        fn peer_addr(&self) -> io::Result<SocketAddr> {
+            self.inner.peer_addr()
         }
     }
 
@@ -1090,6 +1256,91 @@ mod smtp {
                 open.check(&MailSettings::new("localhost", 1025).encryption(Encryption::None))
                     .is_ok()
             );
+        }
+
+        /// A server that answers the greeting, `EHLO` and `DATA`, then breaks: on the write of
+        /// the message's end marker when `cut_end_marker`, else on the read of the answer.
+        #[derive(Debug)]
+        struct Scripted {
+            replies: &'static [u8],
+            cut_end_marker: bool,
+        }
+
+        impl AsyncRead for Scripted {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                if this.replies.is_empty() {
+                    return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+                }
+                let read = this.replies.len().min(buf.remaining());
+                buf.put_slice(&this.replies[..read]);
+                this.replies = &this.replies[read..];
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for Scripted {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if self.cut_end_marker && (buf == b".\r\n" || buf == b"\r\n.\r\n") {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncTokioStream for Scripted {
+            fn peer_addr(&self) -> io::Result<SocketAddr> {
+                Ok(SocketAddr::from(([127, 0, 0, 1], 25)))
+            }
+        }
+
+        /// Run a message through [`transmit`] on a [`Scripted`] server; whether it counts as sent.
+        async fn sent(cut_end_marker: bool) -> bool {
+            let progress = Arc::new(Progress::default());
+            let stream = Box::new(Watched {
+                inner: Box::new(Scripted {
+                    replies: b"220 ready\r\n250 ok\r\n354 go ahead\r\n",
+                    cut_end_marker,
+                }),
+                progress: Arc::clone(&progress),
+            });
+            let mut conn =
+                AsyncSmtpConnection::connect_with_transport(stream, &ClientId::default())
+                    .await
+                    .unwrap();
+            conn.command(Data).await.unwrap();
+            let raw = b"Subject: cut\r\n\r\nHello\r\n";
+            assert!(matches!(
+                transmit(&mut conn, raw, &progress).await,
+                Err(Stop::Broken(_))
+            ));
+            progress.sent.load(Ordering::Relaxed)
+        }
+
+        #[tokio::test]
+        async fn a_break_before_the_end_marker_is_written_is_not_sent() {
+            assert!(!sent(true).await);
+        }
+
+        #[tokio::test]
+        async fn a_break_after_the_end_marker_is_written_is_sent() {
+            assert!(sent(false).await);
         }
     }
 }
