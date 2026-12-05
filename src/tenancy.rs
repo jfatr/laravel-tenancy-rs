@@ -87,6 +87,12 @@ fn set_tenant(tenant: &CurrentTenant) {
     }
 }
 
+/// The type path of the current tenant's model, when the context knows it (not for a tenant made
+/// current with [`initialize_current`]).
+pub(crate) fn current_model() -> Option<String> {
+    context::get_hidden(MODEL)
+}
+
 fn set_model(model: Option<&str>) {
     match model {
         Some(model) => context::add_hidden(MODEL, model),
@@ -206,7 +212,9 @@ fn matches(snapshot: &Snapshot, id: &str, model: Option<&str>) -> bool {
     snapshot.tenant.id == id && models_match(snapshot.model.as_deref(), model)
 }
 
-fn models_match(current: Option<&str>, model: Option<&str>) -> bool {
+/// Whether a tenant of the model whose type path is `current` is one of `model`: a model either
+/// side doesn't know matches any, a path two model types share matches none.
+pub(crate) fn models_match(current: Option<&str>, model: Option<&str>) -> bool {
     match (current, model) {
         (Some(current), Some(model)) => current == model && !TenantModelHandle::is_ambiguous(model),
         _ => true,
@@ -222,12 +230,18 @@ fn is_current(id: &str, model: Option<&str>) -> bool {
 
 /// Whether making `tenant` of the model whose type path is `model` current changes nothing. Under
 /// a path two model types share, the model can't be told apart, so only the very copy the
-/// context holds is unchanged.
+/// context holds is unchanged. When only one side knows its model (a tenant made current with
+/// [`initialize_current`], and a typed call, or the other way round), a key alone can't tell two
+/// models' rows apart either, so again only the very copy is unchanged.
 fn is_unchanged(tenant: &CurrentTenant, model: Option<&str>) -> bool {
+    let current_model = context::get_hidden::<String>(MODEL);
+    if current_model.is_some() != model.is_some() {
+        return stored().as_ref() == Some(tenant);
+    }
     is_current(&tenant.id, model)
         || model.is_some_and(|model| {
             TenantModelHandle::is_ambiguous(model)
-                && context::get_hidden::<String>(MODEL).as_deref() == Some(model)
+                && current_model.as_deref() == Some(model)
                 && stored().as_ref() == Some(tenant)
         })
 }
@@ -493,6 +507,9 @@ pub async fn initialize_by_id<T: TenantModel>(id: TenantId) -> laravel::Result<(
 
 /// [`initialize`] for a tenant the context already stores. Its model isn't known, so a [`run`]
 /// or [`central`] that ends it restores the copy given here rather than reloading it.
+/// A typed call ([`initialize`], [`run`]) with a different copy under the same key, such as
+/// another model's row, initializes it as a tenant of its own, and the context gets the copy
+/// given here back when that call's [`run`] ends; the very same copy changes nothing.
 ///
 /// # Errors
 /// See [`initialize`].
@@ -948,7 +965,8 @@ async fn finish<T>(guard: Restore, outcome: laravel::Result<T>) -> laravel::Resu
     Ok(output)
 }
 
-/// [`run`] for a tenant the context stores, without naming its model.
+/// [`run`] for a tenant the context stores, without naming its model. Features that read the
+/// tenant's row (such as [`mail`](crate::mail)) take it as a row of [`TenancyConfig::model`].
 ///
 /// # Errors
 /// See [`run`].
@@ -957,8 +975,36 @@ where
     F: FnOnce() -> Fut,
     Fut: Future,
 {
+    run_as(tenant, None, callback).await
+}
+
+/// [`run_current`] for a row read from [`TenancyConfig::model`], for the crate's own work on such
+/// rows (`tenants:run` in-process, resource syncing): over a context that stores the same tenant
+/// of that model, refreshed or not, nothing is initialized again. Only for rows known to come
+/// from that model: it labels the context with it, which decides the tenant's mail server.
+pub(crate) async fn run_configured<F, Fut>(
+    tenant: CurrentTenant,
+    callback: F,
+) -> laravel::Result<Fut::Output>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future,
+{
+    let model = TenancyConfig::current().model.type_id();
+    run_as(tenant, Some(model), callback).await
+}
+
+async fn run_as<F, Fut>(
+    tenant: CurrentTenant,
+    model: Option<&str>,
+    callback: F,
+) -> laravel::Result<Fut::Output>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future,
+{
     let guard = Restore::new();
-    let outcome = match Box::pin(initialize_context(tenant, None)).await {
+    let outcome = match Box::pin(initialize_context(tenant, model)).await {
         Ok(()) => {
             hold_fallback();
             Ok(Box::pin(scoped(callback())).await)

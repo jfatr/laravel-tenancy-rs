@@ -23,8 +23,14 @@
 //! The settings are read from the tenant's row in [`TenancyConfig::model`] on every send, so a
 //! change takes effect at once. A tenant that model doesn't have, because it was deleted since its
 //! context was captured (a queued email) or was identified with another model (such as a route's
-//! `InitializeTenancy::by_path().model::<Customer>()`), has no mail server: its mail goes through
-//! the next mailer of the failover.
+//! `InitializeTenancy::by_path().model::<Customer>()`, even when that model's key is also a row of
+//! [`TenancyConfig::model`]), has no mail server: its mail goes through the next mailer of the
+//! failover. A [`CurrentTenant`] carries no model, so a tenant initialized
+//! without one ([`initialize_current`](crate::initialize_current),
+//! [`run_current`](crate::run_current), the [`database`](crate::database) helpers given a
+//! `CurrentTenant`) is taken as a row of [`TenancyConfig::model`]: its mail goes through that
+//! model's row with its key. Only a tenant identified with its model (`run(&tenant)`, a route's
+//! `.model::<M>()`, the `tenants:*` commands) keeps it.
 //!
 //! Queued mail runs with the context of the code that queued it, so a queued email is sent with
 //! the settings of the tenant that was current when it was queued, even though the worker runs
@@ -373,6 +379,9 @@ pub(crate) fn register(drivers: &mut laravel::mail::Drivers) {
 struct TenantPin {
     /// The tenant's key, or `None` for the central context.
     tenant: Option<TenantId>,
+    /// The type path of the tenant's model, when the context knew it.
+    #[serde(default)]
+    model: Option<String>,
 }
 
 impl TransportOption for TenantPin {
@@ -409,6 +418,7 @@ impl<M: Mailable> Mailable for Pinned<M> {
     fn build(&self) -> laravel::Result<Message> {
         Ok(self.0.build()?.with(TenantPin {
             tenant: crate::tenant_id(),
+            model: crate::tenancy::current_model(),
         }))
     }
 }
@@ -416,16 +426,22 @@ impl<M: Mailable> Mailable for Pinned<M> {
 /// The settings an email is sent with: those of the tenant it was pinned to, or of the current
 /// tenant, read fresh from [`TenancyConfig::model`] on the central connection's writer, so a
 /// change made just before is seen even with a read replica. A tenant that model doesn't have
-/// (deleted since its context was captured, or identified with another model) has none.
+/// (deleted since its context was captured, or a tenant of another model, even one sharing a
+/// key with a row of that model) has none. A tenant initialized without its model is taken as a
+/// row of that model.
 async fn settings_for(email: &Email) -> laravel::Result<Option<MailSettings>> {
-    let tenant = match email.option::<TenantPin>()? {
-        Some(pin) => pin.tenant,
-        None => crate::tenant_id(),
+    let (tenant, model) = match email.option::<TenantPin>()? {
+        Some(pin) => (pin.tenant, pin.model),
+        None => (crate::tenant_id(), crate::tenancy::current_model()),
     };
     let Some(tenant) = tenant else {
         return Ok(None);
     };
-    match TenancyConfig::current().model.find_fresh(tenant).await? {
+    let configured = TenancyConfig::current().model;
+    if !crate::tenancy::models_match(model.as_deref(), Some(configured.type_id())) {
+        return Ok(None);
+    }
+    match configured.find_fresh(tenant).await? {
         Some(fresh) => settings_of(&fresh),
         None => Ok(None),
     }

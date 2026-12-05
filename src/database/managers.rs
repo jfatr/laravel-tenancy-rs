@@ -253,18 +253,16 @@ impl SqliteDatabaseManager {
     }
 }
 
-/// `value` with every byte outside the URI's unreserved set as `%XX`.
-fn uri_encode(value: &str) -> String {
+/// The lowercase hex of `key`'s bytes, for the in-memory database name: hex digits mean the same
+/// to sqlx, which percent-decodes the name, and to SQLite, which parses it again as a URI under an
+/// empty base path, so every key keeps a name of its own and can't add URI parameters.
+fn hex_name(key: &str) -> String {
     use std::fmt::Write as _;
-    let mut encoded = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            let _ = write!(encoded, "%{byte:02X}");
-        }
+    let mut name = String::with_capacity(key.len() * 2);
+    for byte in key.bytes() {
+        let _ = write!(name, "{byte:02x}");
     }
-    encoded
+    name
 }
 
 impl TenantDatabaseManager for SqliteDatabaseManager {
@@ -321,10 +319,9 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
     ) -> laravel::Result<ConnectionConfig> {
         let mut base = derive_connection(base, None, None)?;
         let url = if Self::is_in_memory(&database.name) {
-            // Percent-encoded, so a key can't end the name or add URI parameters.
             format!(
                 "sqlite:file:_tenancy_inmemory_{}?mode=memory&cache=shared",
-                uri_encode(&database.tenant.id)
+                hex_name(&database.tenant.id)
             )
         } else {
             format!("sqlite://{}?mode=rw", Self::path(database)?.display())
@@ -717,19 +714,37 @@ impl TenantDatabaseManager for PermissionControlledMySqlDatabaseManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALLOWED_PARAMETER_CHARACTERS, rewrite_url, uri_encode, validate_parameter};
+    use super::{ALLOWED_PARAMETER_CHARACTERS, hex_name, rewrite_url, validate_parameter};
 
     #[test]
-    fn uri_encoding_keeps_a_key_one_name() {
-        assert_eq!(
-            uri_encode("0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69"),
-            "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69"
-        );
-        assert_eq!(
-            uri_encode("a?mode=rwc&vfs=x#y z%"),
-            "a%3Fmode%3Drwc%26vfs%3Dx%23y%20z%25"
-        );
-        assert_eq!(uri_encode("é"), "%C3%A9");
+    fn every_key_names_its_own_in_memory_database() {
+        use laravel::db::sqlx::sqlite::SqliteConnectOptions;
+        use std::str::FromStr;
+        let keys = [
+            "acme",
+            "acme#x",
+            "acme?x=1",
+            "a%41",
+            "aA",
+            "x?vfs=memdb",
+            "é",
+        ];
+        let names: Vec<String> = keys
+            .iter()
+            .map(|key| {
+                let name = hex_name(key);
+                assert!(name.bytes().all(|byte| byte.is_ascii_hexdigit()), "{name}");
+                // The file name sqlx keeps after decoding the URL is the name itself.
+                let url = format!("sqlite:file:_tenancy_inmemory_{name}?mode=memory&cache=shared");
+                let options = SqliteConnectOptions::from_str(&url).unwrap();
+                let filename = options.get_filename().to_string_lossy().into_owned();
+                assert!(filename.ends_with(&name), "{filename}");
+                name
+            })
+            .collect();
+        for (index, name) in names.iter().enumerate() {
+            assert!(!names[..index].contains(name), "{name}");
+        }
     }
 
     #[test]

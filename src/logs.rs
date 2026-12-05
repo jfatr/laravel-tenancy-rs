@@ -61,7 +61,9 @@ use tracing_subscriber::layer::Context as LayerContext;
 use tracing_subscriber::registry::LookupSpan;
 
 /// The target of the [`span`] this module creates. A tenant span created by hand must use this
-/// target and [`SPAN_NAME`] and record `tenant_id`. At `INFO` level or above, as [`span`] is, it is
+/// target and [`SPAN_NAME`] and record `tenant_id` as the key's text: `tenant_id = %key` or
+/// `tenant_id = key.as_str()`. `tenant_id = ?key` records the key's `Debug` text, quotes
+/// included, which names another directory. At `INFO` level or above, as [`span`] is, it is
 /// seen whatever the layer's level; a more verbose one only when the layer's level allows it.
 pub const SPAN_TARGET: &str = "laravel_tenancy";
 /// The name of the [`span`] this module creates; see [`SPAN_TARGET`].
@@ -494,7 +496,9 @@ impl Visit for TenantField {
 
     fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
         if field.name() == "tenant_id" {
-            // `tenant_id = %id` records through `Debug` with the key's `Display` text.
+            // `tenant_id = %key` records through `Debug` with the key's `Display` text, which is
+            // kept as is. A `?key` field's quotes can't be told from a key's own, so they stay too
+            // (see `SPAN_TARGET`).
             self.tenant = Some(format!("{value:?}"));
         }
     }

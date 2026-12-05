@@ -627,7 +627,7 @@ impl TenantRequest for TestRequest {
 /// Run a `tenants:*` command for some tenants only.
 pub trait TenantCommands {
     /// Run `command` (a command line such as `"tenants:migrate --step"`) with
-    /// `--tenants <keys…>` appended.
+    /// one quoted `--tenants=<key>` word per key appended.
     ///
     /// # Panics
     /// Panics when `tenants` is empty (the command would run for every tenant; use `command`

@@ -8,7 +8,7 @@
 //! `tenant_resources` pivot, switches to each tenant's context, dispatches the events and mutes
 //! model events while writing copies, so listeners that call it don't loop.
 
-use crate::{CurrentTenant, TenancyConfig, TenantId, database::on_central, run_current};
+use crate::{CurrentTenant, TenancyConfig, TenantId, database::on_central};
 use laravel::{
     db::{self, Builder},
     model::{Column, Model, without_events},
@@ -157,7 +157,7 @@ async fn tenant(id: TenantId) -> laravel::Result<Option<CurrentTenant>> {
 /// Write `central`'s state into one tenant's copy, creating it when missing.
 async fn push_to_tenant<M: SyncMaster>(central: &M, tenant: CurrentTenant) -> laravel::Result<()> {
     let global_id = central.global_id();
-    run_current(tenant, async || {
+    crate::tenancy::run_configured(tenant, async || {
         without_events(async {
             let existing = M::Tenant::tenant_query()
                 .filter(M::Tenant::GLOBAL_ID.eq(global_id.clone()))
@@ -228,7 +228,7 @@ pub async fn detach<M: SyncMaster>(central: &M, tenant_id: TenantId) -> laravel:
     .await?;
     if let Some(tenant) = tenant(tenant_id.clone()).await? {
         let copy_global_id = global_id.clone();
-        run_current(tenant, async || {
+        crate::tenancy::run_configured(tenant, async || {
             M::Tenant::tenant_query()
                 .filter(M::Tenant::GLOBAL_ID.eq(copy_global_id))
                 .delete()
@@ -326,7 +326,7 @@ pub async fn central_deleted<M: SyncMaster>(global_id: &str) -> laravel::Result<
     for tenant_id in tenants_of::<M>(global_id).await? {
         if let Some(tenant) = tenant(tenant_id).await? {
             let copy_global_id = global_id.to_owned();
-            run_current(tenant, async || {
+            crate::tenancy::run_configured(tenant, async || {
                 without_events(
                     M::Tenant::tenant_query()
                         .filter(M::Tenant::GLOBAL_ID.eq(copy_global_id))

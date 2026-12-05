@@ -21,17 +21,22 @@ const SUFFIX: &str = "tenancy.storage_suffix";
 
 /// Refuse a tenant key that can't name a file or directory of its own: an empty key, one that
 /// starts with a dot (`.`, `..`, hidden names and the deletion tombstones), or one with a path
-/// separator or a NUL. Storage directories, public symlinks and log directories are named after
+/// separator or a NUL, and on Windows one with a `:` (a drive prefix such as `C:`, or an alternate
+/// data stream). Storage directories, public symlinks and log directories are named after
 /// the key, so such a key would reach outside its own directory.
 ///
 /// # Errors
 /// Returns [`std::io::ErrorKind::InvalidInput`] for such a key.
 pub(crate) fn check_path_key(tenant: &str) -> std::io::Result<()> {
-    if tenant.is_empty() || tenant.starts_with('.') || tenant.contains(['/', '\\', '\0']) {
+    if tenant.is_empty()
+        || tenant.starts_with('.')
+        || tenant.contains(['/', '\\', '\0'])
+        || (cfg!(windows) && tenant.contains(':'))
+    {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "tenant key `{}` can't name a file: it is empty, starts with a dot, or has a path separator or a NUL",
+                "tenant key `{}` can't name a file: it is empty, starts with a dot, or has a path separator, a NUL or (on Windows) a `:`",
                 tenant.escape_debug()
             ),
         ));
@@ -358,6 +363,10 @@ mod tests {
             "a b",
         ] {
             assert!(check_path_key(key).is_ok(), "{key:?}");
+        }
+        // A drive prefix replaces the whole path in `Path::join` on Windows.
+        for key in ["C:", "C:x", "a:b"] {
+            assert_eq!(check_path_key(key).is_err(), cfg!(windows), "{key:?}");
         }
     }
 }

@@ -387,8 +387,34 @@ async fn tenant_commands_can_target_test_tenants() -> laravel::Result<()> {
     app.command_for_tenants("tenants:list", [acme.clone()])
         .await
         .assert_successful()
-        .assert_output_contains(&acme.clone())
-        .assert_output_missing(&globex.clone());
+        .assert_output_contains(&acme)
+        .assert_output_missing(&globex);
+    Ok(())
+}
+
+#[laravel::test]
+async fn tenant_commands_pass_odd_keys_whole() -> laravel::Result<()> {
+    let (_directory, app) = setup(false).await;
+    // A leading hyphen, a quote and a space; two keys in one call.
+    let (first, second) = ("-o'brien acme", "\"globex\" x");
+    app.scope(async || {
+        // The database names are given: a key with a quote or a space can't name one.
+        for (index, key) in [first, second, "initech"].into_iter().enumerate() {
+            create!(Tenant {
+                id: key,
+                data: Json(serde_json::json!({ "tenancy_db_name": format!("odd_{index}") }))
+            })
+            .await?;
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.command_for_tenants("tenants:list", [first.to_owned(), second.to_owned()])
+        .await
+        .assert_successful()
+        .assert_output_contains(first)
+        .assert_output_contains(second)
+        .assert_output_missing("initech");
     Ok(())
 }
 

@@ -253,8 +253,9 @@ pub struct TenantModelHandle {
     find_fresh: fn(TenantId) -> Found,
     find_committed: fn(TenantId) -> Found,
     find_by: fn(String, String) -> Found,
-    /// Every tenant, or only the listed ones, with or without pending tenants, in key order.
-    all: fn(bool, Option<Vec<TenantId>>) -> FoundAll,
+    /// Every tenant, or only the listed ones, with or without pending tenants, less the excluded
+    /// keys, in key order.
+    all: fn(bool, Option<Vec<TenantId>>, Vec<TenantId>) -> FoundAll,
     write_internal:
         fn(TenantId, Map<String, Value>) -> BoxFuture<'static, laravel::Result<CurrentTenant>>,
     pull_pending: Option<fn() -> Found>,
@@ -340,11 +341,14 @@ impl TenantModelHandle {
                     Ok(tenant.map(|tenant| tenant.to_current()).transpose()?)
                 })
             },
-            all: |_include_pending, ids| {
+            all: |_include_pending, ids, except| {
                 Box::pin(async move {
                     let mut query = T::central_query();
                     if let Some(ids) = ids {
                         query = query.filter(T::META.key.is_in(ids));
+                    }
+                    if !except.is_empty() {
+                        query = query.filter(T::META.key.is_not_in(except));
                     }
                     let tenants = query.order_by(T::META.key).get().await?;
                     Ok(tenants
@@ -412,7 +416,7 @@ impl TenantModelHandle {
     #[must_use]
     pub fn with_pending<T: HasPending>() -> Self {
         Self {
-            all: |include_pending, ids| {
+            all: |include_pending, ids, except| {
                 Box::pin(async move {
                     let mut query = if include_pending {
                         T::central_query()
@@ -421,6 +425,9 @@ impl TenantModelHandle {
                     };
                     if let Some(ids) = ids {
                         query = query.filter(T::META.key.is_in(ids));
+                    }
+                    if !except.is_empty() {
+                        query = query.filter(T::META.key.is_not_in(except));
                     }
                     let tenants = query.order_by(T::META.key).get().await?;
                     Ok(tenants
@@ -487,11 +494,14 @@ impl TenantModelHandle {
     /// # Errors
     /// Returns database errors.
     pub async fn all(&self, include_pending: bool) -> laravel::Result<Vec<CurrentTenant>> {
-        (self.all)(include_pending, None).await
+        (self.all)(include_pending, None, Vec::new()).await
     }
 
-    /// The tenants of `ids` that exist, in key order, pending ones only with `include_pending`
-    /// (as [`all`](Self::all) filtered by `ids`, but in the query).
+    /// The tenants of `ids` that exist, pending ones only with `include_pending` (as
+    /// [`all`](Self::all) filtered by `ids`, but in the query). Keys match under the key column's
+    /// collation, and each tenant appears once, however many of `ids` match it. They come in the
+    /// database's key order when `ids` fit one query (500 keys), in the byte order of the stored
+    /// keys otherwise.
     ///
     /// # Errors
     /// Returns database errors.
@@ -500,16 +510,51 @@ impl TenantModelHandle {
         ids: &[TenantId],
         include_pending: bool,
     ) -> laravel::Result<Vec<CurrentTenant>> {
-        /// Ids per query: one bound parameter each, under every SQLite default limit (999 before
-        /// 3.32, 32 766 since).
+        self.select(Some(ids), &[], include_pending).await
+    }
+
+    /// The tenants of `ids` (every tenant with `None`), less those `except` names, in one read:
+    /// [`only`](Self::only) or [`all`](Self::all) with the exclusion in each query, so both lists
+    /// match keys under the key column's collation. Order and duplicates as [`only`](Self::only).
+    ///
+    /// Each query binds one parameter per key of `except` plus, with `ids`, up to 500 of `ids`:
+    /// under every driver's limit (the bundled SQLite's 32 766, MySQL's and PostgreSQL's 65 535)
+    /// while `except` has fewer than 32 266 keys.
+    ///
+    /// # Errors
+    /// Returns database errors.
+    pub async fn select(
+        &self,
+        ids: Option<&[TenantId]>,
+        except: &[TenantId],
+        include_pending: bool,
+    ) -> laravel::Result<Vec<CurrentTenant>> {
+        /// Ids per query, one bound parameter each, beside every key of `except`.
         const CHUNK: usize = 500;
+        let mut except = except.to_vec();
+        except.sort_unstable();
+        except.dedup();
+        let Some(ids) = ids else {
+            return (self.all)(include_pending, None, except).await;
+        };
         let mut ids = ids.to_vec();
         ids.sort_unstable();
         ids.dedup();
-        // Chunks of sorted ids, each queried in key order, so the result stays in key order.
-        let mut tenants = Vec::new();
+        // Chunks of sorted ids, each queried in key order.
+        let mut tenants: Vec<CurrentTenant> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for chunk in ids.chunks(CHUNK) {
-            tenants.extend((self.all)(include_pending, Some(chunk.to_vec())).await?);
+            // Two spellings of one key in different chunks (`ACME`, `acme` under a
+            // case-insensitive collation) return the same row twice.
+            for tenant in (self.all)(include_pending, Some(chunk.to_vec()), except.clone()).await? {
+                if seen.insert(tenant.id.clone()) {
+                    tenants.push(tenant);
+                }
+            }
+        }
+        if ids.len() > CHUNK {
+            // Each query is in the database's order, but the chunks follow the ids' byte order.
+            tenants.sort_by(|a, b| a.id.cmp(&b.id));
         }
         Ok(tenants)
     }

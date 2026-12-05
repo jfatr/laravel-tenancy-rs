@@ -86,3 +86,51 @@ async fn an_internal_write_in_an_older_snapshot_keeps_a_newer_commit() -> larave
     })
     .await
 }
+
+/// `--tenants` and `--skip-tenants` both match keys under the key column's collation
+/// (case-insensitive by default), so a skipped spelling leaves its tenant out, and two spellings of
+/// one key select it once.
+#[laravel::test]
+#[ignore = "needs TENANCY_TEST_MYSQL_URL"]
+async fn tenant_selection_follows_the_key_collation() -> laravel::Result<()> {
+    let (_directory, app) = setup().await;
+    app.scope(async || {
+        for key in ["acme", "beta", "globex", "zulu"] {
+            create!(Tenant {
+                id: key,
+                data: Json(serde_json::json!({}))
+            })
+            .await?;
+        }
+        let model = TenancyConfig::current_or_default().model;
+        // 500 fillers that sort between the two spellings put them in different queries.
+        let mut ids: Vec<String> = vec!["ACME".into(), "acme".into()];
+        ids.extend((0..500).map(|index| format!("Z{index:03}")));
+        let both = model.only(&ids, false).await?;
+        assert_eq!(
+            both.iter()
+                .map(|tenant| tenant.id.as_str())
+                .collect::<Vec<_>>(),
+            ["acme"]
+        );
+        // `ZULU` sorts first and `beta` after the fillers: the result is still in key order.
+        let mut ids: Vec<String> = vec!["ZULU".into(), "beta".into()];
+        ids.extend((0..500).map(|index| format!("a{index:03}")));
+        let ordered = model.only(&ids, false).await?;
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|tenant| tenant.id.as_str())
+                .collect::<Vec<_>>(),
+            ["beta", "zulu"]
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    app.command("tenants:list --tenants ACME globex --skip-tenants ACME")
+        .await
+        .assert_successful()
+        .assert_output_contains("globex")
+        .assert_output_missing("acme");
+    Ok(())
+}

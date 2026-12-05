@@ -49,17 +49,13 @@ impl TenantOptions {
     /// # Errors
     /// Returns database errors.
     pub async fn tenants(&self) -> laravel::Result<Vec<CurrentTenant>> {
-        let model = TenancyConfig::current().model;
-        // `--tenants` filters in the query: a tenant's process (`--tenants <id>`) reads one row.
-        let selected = if self.tenants.is_empty() {
-            model.all(self.with_pending).await?
-        } else {
-            model.only(&self.tenants, self.with_pending).await?
-        };
-        Ok(selected
-            .into_iter()
-            .filter(|tenant| !self.skip_tenants.contains(&tenant.id))
-            .collect())
+        // Both lists filter in the query, under the key column's collation, in one read: a
+        // tenant's process (`--tenants=<key>`) reads one row.
+        let ids = (!self.tenants.is_empty()).then_some(self.tenants.as_slice());
+        TenancyConfig::current()
+            .model
+            .select(ids, &self.skip_tenants, self.with_pending)
+            .await
     }
 }
 
@@ -79,7 +75,7 @@ pub struct ProcessOptions {
 }
 
 /// The tenant processes of a command: how many run at once, and the command line each one runs
-/// (before `--tenants <id>`).
+/// (before `--tenants=<key>`).
 struct Processes {
     count: usize,
     arguments: Vec<String>,
@@ -143,8 +139,8 @@ fn executable() -> laravel::Result<PathBuf> {
 /// How a tenant process is told its tenant.
 #[derive(Debug, Clone, Copy)]
 enum TenantSelection {
-    /// `--tenants <tenant>` after the arguments, for a `tenants:*` command; the child boots
-    /// central even when this process is a `tenants:run` subprocess.
+    /// `--tenants=<key>`, one argument, after the arguments, for a `tenants:*` command; the child
+    /// boots central even when this process is a `tenants:run` subprocess.
     Option,
     /// [`RUN_TENANT_ENV`], with `--no-interaction` before the arguments, for any command
     /// (`tenants:run`): the whole process belongs to the tenant.
@@ -181,7 +177,8 @@ fn tenant_process(
 }
 
 /// Run `executable` (normally this binary, [`std::env::current_exe`]) for one tenant:
-/// `<executable> <arguments…> --tenants <tenant>`, without standard input and with `NO_COLOR` set,
+/// `<executable> <arguments…> --tenants=<key>` (one argument, so a key starting with `-` stays
+/// a value), without standard input and with `NO_COLOR` set,
 /// and wait for it, keeping its output. The process is killed if the returned future is dropped.
 ///
 /// # Errors
@@ -739,7 +736,7 @@ impl TenantCommands {
                         return Ok(code);
                     }
                 };
-                crate::run_current(tenant, || command.handle(console)).await??;
+                crate::tenancy::run_configured(tenant, || command.handle(console)).await??;
                 Ok(0)
             })
         });

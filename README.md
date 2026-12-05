@@ -220,7 +220,7 @@ config.set(
   credentials). In-memory SQLite tenant databases are the exception: while their source stays
   the same they keep their connection, and so their previous pool settings, because replacing it
   would destroy the database. This works for the forms v4 supports and a few more: `:memory:` (also percent-encoded), `?mode=memory` (the built-in
-  `file:_tenancy_inmemory_<id>?mode=memory&cache=shared`), options sqlx flags as in-memory,
+  `file:_tenancy_inmemory_<hex of the key>?mode=memory&cache=shared`), options sqlx flags as in-memory,
   and `vfs=memdb`. A relative `file:` filename (`file::memory:`, `file:t?vfs=memdb`) is a URI
   only under an empty base path (laravel-rust puts the database manager's base path in front of
   every relative filename, which makes it a file on disk), and that base path can't be read, so
@@ -280,8 +280,11 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
 
 - Settings are read from the tenant's row in `TenancyConfig::model` on every send, so changes
   apply at once. A tenant that model doesn't have (deleted since its mail was queued, or
-  identified with another model, such as a route's `.model::<Customer>()`) has no mail server:
-  its mail goes to the fallback. Queued mail carries the dispatcher's context, so the worker
+  identified with another model, such as a route's `.model::<Customer>()`, even one sharing a
+  key with a row of that model) has no mail server:
+  its mail goes to the fallback. A tenant initialized without its model (`initialize_current`,
+  `run_current`, the database helpers given a `CurrentTenant`) is taken as a row of
+  `TenancyConfig::model`, so its mail goes through that model's row with its key. Queued mail carries the dispatcher's context, so the worker
   sends with the tenant that queued it.
 - `send_background` shares the live context: an unpinned background email uses whichever tenant
   is current when its transport runs, possibly the central context or another tenant after a
@@ -480,7 +483,7 @@ another, so there are two modes:
 `-p/--processes <N>` (alias `--parallel`), as v4. The default, `1`, runs the tenants one by one in
 the command's own process. With `N > 1` each tenant runs in a process of its own, up to `N` at
 once: the command runs the application's binary again (`current_exe()`, or
-`TENANCY_RUN_EXECUTABLE`, with `tenants:migrate --tenants <id>`, plus `--step` / `--with-pending`). Each tenant's output is printed when its process ends,
+`TENANCY_RUN_EXECUTABLE`, with `tenants:migrate --tenants=<key>`, plus `--step` / `--with-pending`). Each tenant's output is printed when its process ends,
 every line prefixed with `[<tenant id>]`, then the failed tenants are listed. Without
 `--skip-failing`, no tenant starts after the first failure (the running ones finish); with it,
 every tenant runs. The command fails when any tenant failed.
@@ -555,7 +558,7 @@ async fn tenants_see_their_own_notes(app: Application) -> laravel::Result<()> {
 | `drop_created_databases()` | Drop every recorded tenant database that still exists |
 | `TestTenant::{id, hosts, host, url, add_domain, run}` | Reach a test tenant |
 | `TenantRequest::{for_tenant, on_tenant_host}` | Name the tenant of a `TestRequest`, by request-data header or host. `for_tenant` panics when the header is disabled. |
-| `TenantCommands::command_for_tenants` | Run a `tenants:*` command with `--tenants <keys>`. It panics on an empty list. |
+| `TenantCommands::command_for_tenants` | Run a `tenants:*` command with one quoted `--tenants=<key>` word per key. It panics on an empty list. |
 | `ensure_tenant_database(&tenant, seed)` | Create and migrate a tenant database only if it is missing, and seed it when new, for fixtures shared between tests. Cleanup keeps it. |
 | `fake_tenant(attributes)` | A `CurrentTenant` for unit tests of bootstrappers and listeners, with no database |
 | `assert_tenant(id)`, `assert_central()` | Check the current context |
