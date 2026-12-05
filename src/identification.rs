@@ -503,11 +503,12 @@ impl<T: TenantModel> Middleware for InitializeTenancy<T> {
             let error = Error::TenantCouldNotBeIdentified(format!("`{}`", request.path()));
             return self.fail(error.into(), request, next).await;
         };
-        let tenant = match resolve_with(&payload, TenantModelHandle::of::<T>()).await {
+        let model = TenantModelHandle::of::<T>();
+        let tenant = match resolve_with(&payload, model).await {
             Ok(tenant) => tenant,
             Err(error) => return self.fail(error, request, next).await,
         };
-        crate::tenancy::initialize_context(tenant).await?;
+        crate::tenancy::initialize_context(tenant, Some(model.type_id())).await?;
         let response = database::scoped(next.run(request)).await;
         crate::tenancy::end_context().await?;
         Ok(response)

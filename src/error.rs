@@ -68,4 +68,17 @@ pub enum Error {
     #[error("The tenant of a `{0}` cannot be changed while tenancy is initialized.")]
     #[status(403)]
     TenantChanged(&'static str),
+    /// [`tenant_config`](crate::tenant_config) read a section the application doesn't set.
+    #[error("The configuration section `{0}` isn't set.")]
+    #[status(500)]
+    ConfigSectionNotSet(&'static str),
+    /// Tenant configuration overrides aren't an object or don't fit their section.
+    #[error("Invalid tenant configuration: {0}.")]
+    #[status(422)]
+    InvalidTenantConfig(String),
+    /// A tenant's mapped attributes or stored overrides no longer fit their section, for example
+    /// after the section's fields changed.
+    #[error("Tenant configuration doesn't fit its section: {0}.")]
+    #[status(500)]
+    TenantConfigMismatch(String),
 }

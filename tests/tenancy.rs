@@ -364,3 +364,207 @@ async fn jobs_of_deleted_tenants_fail() -> laravel::Result<()> {
     );
     Ok(())
 }
+
+#[laravel::test]
+async fn central_restores_the_tenant_of_the_model_it_was_initialized_with() -> laravel::Result<()> {
+    let (_directory, app) = setup().await;
+    app.scope(async || {
+        let customer = create!(Customer { name: "Initech" }).await?;
+        // A row of the configured tenant model with the same key.
+        create!(laravel_tenancy::Tenant {
+            id: customer.id,
+            data: laravel::db::Json(serde_json::json!({ "name": "Other" }))
+        })
+        .await?;
+        laravel_tenancy::initialize(&customer).await?;
+
+        laravel_tenancy::central(async || ()).await?;
+
+        let restored = laravel_tenancy::tenant::<Customer>().map(|customer| customer.name);
+        assert_eq!(restored.as_deref(), Some("Initech"));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_dropped_central_restores_the_tenant_before_queries_run() -> laravel::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::task::Poll;
+
+    let (_directory, app) = setup().await;
+    let World { acme, .. } = world(&app).await;
+    app.scope(async || {
+        laravel_tenancy::initialize(&acme).await?;
+        let finished = AtomicBool::new(false);
+        let mut call = Box::pin(laravel_tenancy::central(|| async {
+            finished.store(true, SeqCst);
+        }));
+        // Drop the call (as a timeout would) while the restore is waiting, after the callback.
+        let waiting_after_callback = std::future::poll_fn(|cx| match call.as_mut().poll(cx) {
+            Poll::Ready(_) => Poll::Ready(false),
+            Poll::Pending if finished.load(SeqCst) => Poll::Ready(true),
+            Poll::Pending => Poll::Pending,
+        })
+        .await;
+        drop(call);
+        assert!(waiting_after_callback, "the restore never waited");
+
+        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id));
+        assert_eq!(Issue::scoped().count().await?, 2);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn writes_through_another_model_leave_the_current_tenant_alone() -> laravel::Result<()> {
+    let (_directory, app) = setup().await;
+    app.scope(async || {
+        let customer = create!(Customer { name: "Initech" }).await?;
+        // A row of the configured tenant model with the same key.
+        create!(laravel_tenancy::Tenant {
+            id: customer.id,
+            data: laravel::db::Json(serde_json::json!({ "name": "Other" }))
+        })
+        .await?;
+        laravel_tenancy::initialize(&customer).await?;
+
+        let mut values = serde_json::Map::new();
+        values.insert("tenancy_note".into(), serde_json::json!(1));
+        laravel_tenancy::TenancyConfig::current_or_default()
+            .model
+            .write_internal(customer.id, values)
+            .await?;
+
+        let current = laravel_tenancy::tenant::<Customer>().map(|customer| customer.name);
+        assert_eq!(current.as_deref(), Some("Initech"));
+        Ok(())
+    })
+    .await
+}
+
+/// An application tenant model that shares the crate model's struct name.
+mod app {
+    use laravel::{db::Builder, model::model, time::Timestamp};
+    use laravel_tenancy::{TenantId, TenantModel};
+    use serde::Deserialize;
+
+    #[model(table = "customers")]
+    #[derive(Deserialize)]
+    pub struct Tenant {
+        pub id: TenantId,
+        pub name: String,
+        pub created_at: Timestamp,
+        pub updated_at: Timestamp,
+    }
+
+    impl TenantModel for Tenant {
+        fn query() -> Builder<Self> {
+            Self::query()
+        }
+    }
+}
+
+#[laravel::test]
+async fn central_restores_an_application_model_named_tenant() -> laravel::Result<()> {
+    let (_directory, app) = setup().await;
+    app.scope(async || {
+        let tenant = create!(app::Tenant { name: "Initech" }).await?;
+        // A row of the crate's `Tenant` with the same key.
+        create!(laravel_tenancy::Tenant {
+            id: tenant.id,
+            data: laravel::db::Json(serde_json::json!({ "name": "Other" }))
+        })
+        .await?;
+        laravel_tenancy::initialize(&tenant).await?;
+
+        laravel_tenancy::central(async || ()).await?;
+
+        let restored = laravel_tenancy::tenant::<app::Tenant>().map(|tenant| tenant.name);
+        assert_eq!(restored.as_deref(), Some("Initech"));
+        Ok(())
+    })
+    .await
+}
+
+/// A tenant model whose own table is absent: its rows are found through its own finder.
+mod catalog {
+    use laravel::{db::Builder, model::model, time::Timestamp};
+    use laravel_tenancy::{TenantId, TenantModel};
+    use serde::Deserialize;
+
+    #[model(table = "catalog_tenants")]
+    #[derive(Deserialize)]
+    pub struct Account {
+        pub id: TenantId,
+        pub name: String,
+        pub created_at: Timestamp,
+        pub updated_at: Timestamp,
+    }
+
+    impl TenantModel for Account {
+        fn query() -> Builder<Self> {
+            Self::query()
+        }
+
+        async fn find_tenant(id: TenantId) -> laravel::Result<Option<Self>> {
+            let customer = super::Customer::find_tenant(id).await?;
+            Ok(customer
+                .map(|customer| serde_json::from_value(serde_json::to_value(customer)?))
+                .transpose()?)
+        }
+
+        async fn find_tenant_fresh(id: TenantId) -> laravel::Result<Option<Self>> {
+            let customer = super::Customer::find_tenant_fresh(id).await?;
+            Ok(customer
+                .map(|customer| serde_json::from_value(serde_json::to_value(customer)?))
+                .transpose()?)
+        }
+    }
+}
+
+#[laravel::test]
+async fn central_restores_a_tenant_through_its_own_finder() -> laravel::Result<()> {
+    let (_directory, app) = setup().await;
+    app.scope(async || {
+        let customer = create!(Customer { name: "Initech" }).await?;
+        laravel_tenancy::initialize_by_id::<catalog::Account>(customer.id).await?;
+
+        laravel_tenancy::central(async || ()).await?;
+
+        let restored = laravel_tenancy::tenant::<catalog::Account>().map(|account| account.name);
+        assert_eq!(restored.as_deref(), Some("Initech"));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn reinitialize_inside_a_transaction_opens_no_savepoint() -> laravel::Result<()> {
+    let (_directory, app) = setup().await;
+    let World { acme, .. } = world(&app).await;
+    app.scope(async || {
+        let central =
+            laravel::db::connection(&laravel_tenancy::database::central_connection_name())?;
+        // The application forbids nested transactions, and allows reads inside one.
+        central.before_starting_transaction(|_, level| {
+            if level > 0 {
+                return Err(laravel::abort_with(
+                    500,
+                    "nested transactions are forbidden",
+                ));
+            }
+            Ok(())
+        });
+        laravel_tenancy::initialize(&acme).await?;
+
+        central
+            .transaction(async |_| laravel_tenancy::reinitialize().await)
+            .await?;
+
+        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id));
+        Ok(())
+    })
+    .await
+}

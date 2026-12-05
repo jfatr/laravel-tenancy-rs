@@ -31,6 +31,7 @@ mod schema;
 mod scope;
 pub mod state;
 mod tenancy;
+pub mod tenant_config;
 #[cfg(feature = "testing")]
 pub mod testing;
 

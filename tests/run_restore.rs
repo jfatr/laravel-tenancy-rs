@@ -1,5 +1,5 @@
 //! `run` restores the tenant that was current before it, even when ending the tenant it ran for
-//! fails.
+//! fails; `reinitialize` stays central when ending the tenant fails.
 #![allow(missing_docs)]
 
 use laravel::{
@@ -14,8 +14,7 @@ laravel::db::migrations!(fn migrations = "tests/migrations");
 #[derive(Default)]
 pub struct FailEnding(Mutex<Option<TenantId>>);
 
-#[laravel::test]
-async fn run_restores_the_previous_tenant_when_ending_the_inner_one_fails() -> laravel::Result<()> {
+async fn setup() -> (tempfile::TempDir, Application) {
     let directory = tempfile::tempdir().unwrap();
     let app = Application::configure()
         .for_testing(directory.path())
@@ -52,7 +51,12 @@ async fn run_restores_the_previous_tenant_when_ending_the_inner_one_fails() -> l
     app.command("migrate --no-interaction")
         .await
         .assert_successful();
+    (directory, app)
+}
 
+#[laravel::test]
+async fn run_restores_the_previous_tenant_when_ending_the_inner_one_fails() -> laravel::Result<()> {
+    let (_directory, app) = setup().await;
     app.scope(async || {
         let acme = create!(Tenant {
             data: Json(serde_json::json!({ "name": "Acme" }))
@@ -69,6 +73,26 @@ async fn run_restores_the_previous_tenant_when_ending_the_inner_one_fails() -> l
 
         assert!(result.is_err());
         assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id));
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn reinitialize_stays_central_when_ending_fails() -> laravel::Result<()> {
+    let (_directory, app) = setup().await;
+    app.scope(async || {
+        let acme = create!(Tenant {
+            data: Json(serde_json::json!({ "name": "Acme" }))
+        })
+        .await?;
+        laravel_tenancy::initialize(&acme).await?;
+        *laravel::resolve::<FailEnding>().await?.0.lock().unwrap() = Some(acme.id);
+
+        let result = laravel_tenancy::reinitialize().await;
+
+        assert!(result.is_err());
+        assert_eq!(laravel_tenancy::tenant_id(), None);
         Ok::<_, laravel::Error>(())
     })
     .await

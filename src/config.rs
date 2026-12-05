@@ -38,6 +38,9 @@ pub struct TenancyConfig {
     pub database: DatabaseTenancyConfig,
     /// PostgreSQL row-level security settings.
     pub rls: crate::rls::RlsConfig,
+    /// Tenant attributes that fill configuration fields (`tenancy.tenant_config`), read through
+    /// [`tenant_config::config`](crate::tenant_config::config).
+    pub tenant_config: crate::tenant_config::TenantConfigMap,
 }
 
 impl Default for TenancyConfig {
@@ -55,6 +58,7 @@ impl Default for TenancyConfig {
             model: TenantModelHandle::with_pending::<Tenant>(),
             database: DatabaseTenancyConfig::default(),
             rls: crate::rls::RlsConfig::default(),
+            tenant_config: crate::tenant_config::TenantConfigMap::default(),
         }
     }
 }
@@ -110,6 +114,7 @@ impl TenancyConfig {
                 password: env.get("TENANCY_RLS_PASSWORD"),
                 ..defaults.rls
             },
+            tenant_config: defaults.tenant_config,
         }
     }
 
@@ -156,6 +161,25 @@ impl TenancyConfig {
     #[must_use]
     pub fn bootstrapper(mut self, bootstrapper: impl TenancyBootstrapper) -> Self {
         self.bootstrappers = self.bootstrappers.with(bootstrapper);
+        self
+    }
+
+    /// Fill fields of the section `S` with tenant attributes, as `(dotted path, attribute)`
+    /// pairs (v4's `tenancy.tenant_config` map):
+    ///
+    /// ```ignore
+    /// TenancyConfig::default().tenant_config::<Billing>([("currency", "billing_currency")])
+    /// ```
+    ///
+    /// Read the result with [`tenant_config::config`](crate::tenant_config::config).
+    #[must_use]
+    pub fn tenant_config<S: crate::tenant_config::TenantSection>(
+        mut self,
+        mapping: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        for (path, attribute) in mapping {
+            self.tenant_config.set::<S>(path, attribute);
+        }
         self
     }
 

@@ -6,6 +6,9 @@ use laravel::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
+use std::any::TypeId;
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 /// A model whose rows are tenants, the equivalent of stancl/tenancy's `Tenant` contract.
 ///
@@ -43,12 +46,38 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
 
     /// Find a tenant by key.
     ///
+    /// A model that overrides this must override
+    /// [`find_tenant_fresh`](Self::find_tenant_fresh) too.
+    ///
     /// # Errors
     /// Returns database errors unchanged.
     fn find_tenant(id: TenantId) -> impl Future<Output = laravel::Result<Option<Self>>> + Send {
         async move {
             Self::central_query()
                 .filter(Self::META.key.eq(id))
+                .first()
+                .await
+        }
+    }
+
+    /// Find a tenant by key on the central connection's writer, so rows written in this context
+    /// are seen even with a read replica. The tenancy context reloads the tenant it restores
+    /// with it ([`central`](crate::central), [`run`](crate::run),
+    /// [`reinitialize`](crate::reinitialize)).
+    ///
+    /// A model that overrides [`find_tenant`](Self::find_tenant) must override this too, reading
+    /// the same rows on the writer (`use_write_connection()` on its query); otherwise the reload
+    /// looks for the tenant through [`central_query`](Self::central_query).
+    ///
+    /// # Errors
+    /// Returns database errors unchanged.
+    fn find_tenant_fresh(
+        id: TenantId,
+    ) -> impl Future<Output = laravel::Result<Option<Self>>> + Send {
+        async move {
+            Self::central_query()
+                .filter(Self::META.key.eq(id))
+                .use_write_connection()
                 .first()
                 .await
         }
@@ -111,6 +140,36 @@ type Found = BoxFuture<'static, laravel::Result<Option<CurrentTenant>>>;
 /// A lookup of several tenants.
 type FoundAll = BoxFuture<'static, laravel::Result<Vec<CurrentTenant>>>;
 
+/// Every handle built in this process, by the model's type path, so the model a tenant was
+/// initialized with can be found again from the path the context keeps.
+static MODELS: LazyLock<Mutex<HashMap<&'static str, Registered>>> = LazyLock::new(Mutex::default);
+
+/// A type path in [`MODELS`]: the one model with that path, or two different types that share it
+/// (Rust doesn't promise type paths are unique, as with two versions of one crate).
+#[derive(Clone, Copy)]
+enum Registered {
+    Unique(TypeId, TenantModelHandle),
+    Ambiguous,
+}
+
+fn models() -> std::sync::MutexGuard<'static, HashMap<&'static str, Registered>> {
+    MODELS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Record `handle`, the handle of the type `type_key`, under its type path.
+fn register(type_key: TypeId, handle: TenantModelHandle) {
+    let mut models = models();
+    match models.get(handle.type_id) {
+        None => {
+            models.insert(handle.type_id, Registered::Unique(type_key, handle));
+        }
+        Some(Registered::Unique(registered, _)) if *registered != type_key => {
+            models.insert(handle.type_id, Registered::Ambiguous);
+        }
+        Some(_) => {}
+    }
+}
+
 /// A type-erased handle to the application's tenant model, so jobs, commands, pipelines and
 /// bootstrappers work without naming it. Register it with [`TenancyConfig::model`].
 #[derive(Clone, Copy)]
@@ -121,7 +180,10 @@ pub struct TenantModelHandle {
     pub key: &'static str,
     /// The model's name.
     pub name: &'static str,
+    /// The model's type path, unique in the binary, unlike `name`.
+    type_id: &'static str,
     find: fn(TenantId) -> Found,
+    find_fresh: fn(TenantId) -> Found,
     find_by: fn(String, String) -> Found,
     /// Every tenant, or only the listed ones, with or without pending tenants, in key order.
     all: fn(bool, Option<Vec<TenantId>>) -> FoundAll,
@@ -151,16 +213,48 @@ impl TenantModelHandle {
     /// The handle of `T`.
     #[must_use]
     pub fn of<T: TenantModel>() -> Self {
+        let handle = Self::build::<T>();
+        register(TypeId::of::<T>(), handle);
+        handle
+    }
+
+    /// The handle built in this process for the model whose type path is `type_id`, if any and
+    /// no other type shares that path.
+    pub(crate) fn by_type(type_id: &str) -> Option<Self> {
+        match models().get(type_id) {
+            Some(Registered::Unique(_, handle)) => Some(*handle),
+            _ => None,
+        }
+    }
+
+    /// Whether two different model types built in this process share the type path `type_id`.
+    pub(crate) fn is_ambiguous(type_id: &str) -> bool {
+        matches!(models().get(type_id), Some(Registered::Ambiguous))
+    }
+
+    /// The model's type path, as [`by_type`](Self::by_type) takes it.
+    pub(crate) const fn type_id(&self) -> &'static str {
+        self.type_id
+    }
+
+    fn build<T: TenantModel>() -> Self {
         Self {
             table: T::META.table,
             key: T::META.key.name(),
             name: T::META.name,
+            type_id: std::any::type_name::<T>(),
             find: |id| {
                 Box::pin(async move {
                     match T::find_tenant(id).await? {
                         Some(tenant) => Ok(Some(tenant.to_current()?)),
                         None => Ok(None),
                     }
+                })
+            },
+            find_fresh: |id| {
+                Box::pin(async move {
+                    let tenant = T::find_tenant_fresh(id).await?;
+                    Ok(tenant.map(|tenant| tenant.to_current()).transpose()?)
                 })
             },
             find_by: |column, value| {
@@ -191,7 +285,9 @@ impl TenantModelHandle {
                         .await?
                         .ok_or(Error::TenantCouldNotBeIdentifiedById(id))?;
                     tenant.write_internal(values).await?;
-                    Ok(tenant.to_current()?)
+                    let tenant = tenant.to_current()?;
+                    crate::tenancy::refresh_current(&tenant, std::any::type_name::<T>());
+                    Ok(tenant)
                 })
             },
             pull_pending: None,
@@ -231,6 +327,12 @@ impl TenantModelHandle {
     /// Returns database errors.
     pub async fn find(&self, id: TenantId) -> laravel::Result<Option<CurrentTenant>> {
         (self.find)(id).await
+    }
+
+    /// [`find`](Self::find) inside a transaction on the central connection, so its reads go to
+    /// the writer and a write made just before is seen even with read replicas.
+    pub(crate) async fn find_fresh(&self, id: TenantId) -> laravel::Result<Option<CurrentTenant>> {
+        (self.find_fresh)(id).await
     }
 
     /// Find a tenant by another column, such as a slug (`tenant_model_column`).
@@ -277,7 +379,8 @@ impl TenantModelHandle {
         Ok(tenants)
     }
 
-    /// Persist internal attributes and return the updated tenant.
+    /// Persist internal attributes and return the updated tenant. When the tenant is current as
+    /// this model, the context sees the new attributes too.
     ///
     /// # Errors
     /// See [`TenantModel::write_internal`].
@@ -462,5 +565,42 @@ impl Domain {
             .filter(Self::domain.eq(domain.to_ascii_lowercase()))
             .first()
             .await
+    }
+}
+
+/// Record [`Tenant`]'s handle under `path` as the handle of the type `type_key`, so tests can
+/// make two types share a path.
+#[cfg(test)]
+pub(crate) fn register_under(path: &'static str, type_key: TypeId) {
+    register(
+        type_key,
+        TenantModelHandle {
+            type_id: path,
+            ..TenantModelHandle::build::<Tenant>()
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_type_path_two_types_share_is_ambiguous() {
+        let handle = TenantModelHandle {
+            type_id: "tests::SharedPath",
+            ..TenantModelHandle::build::<Tenant>()
+        };
+        register(TypeId::of::<u8>(), handle);
+        register(TypeId::of::<u8>(), handle);
+        assert!(TenantModelHandle::by_type("tests::SharedPath").is_some());
+        assert!(!TenantModelHandle::is_ambiguous("tests::SharedPath"));
+
+        register(TypeId::of::<u16>(), handle);
+        assert!(TenantModelHandle::by_type("tests::SharedPath").is_none());
+        assert!(TenantModelHandle::is_ambiguous("tests::SharedPath"));
+
+        register(TypeId::of::<u8>(), handle);
+        assert!(TenantModelHandle::is_ambiguous("tests::SharedPath"));
     }
 }

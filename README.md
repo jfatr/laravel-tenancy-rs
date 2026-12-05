@@ -101,7 +101,10 @@ config.set(TenancyConfig::default().model::<Customer>());
 ```
 
 Tenant queries (`TenantModel::central_query`, `Domain::central_query`) always use the central
-connection (`CentralConnection`). Domains are lowercased and can't be taken twice;
+connection (`CentralConnection`). A model that overrides `find_tenant` must also override
+`find_tenant_fresh`, reading the same rows with `use_write_connection()`: `central`, `run` and
+`reinitialize` reload the tenant they restore with it, from the writer even with a read replica.
+Domains are lowercased and can't be taken twice;
 `Domain::create_for(tenant, "acme.com")` and `Domain::of_tenant(tenant)` replace `HasDomains`.
 Single-domain tenants (`SingleDomainTenant`) use `TenancyConfig::single_domain_column`.
 
@@ -317,6 +320,50 @@ context, instrument it with `logs::span()`.
 - **Events**: tenancy lifecycle, `TenantCreated/Updated/Deleted`, `DomainChanged`, database
   (`DatabaseCreated`, `DatabaseMigrated`, …), pending, maintenance, storage symlinks, syncing.
 
+## Tenant configuration
+
+v4's `TenantConfigBootstrapper` writes tenant attributes into `config()`. In laravel-rust
+`config()` is shared and fixed at boot, so tenant configuration is an explicit read API
+instead: `tenant_config::config::<S>()` returns the application's section `S` with the current
+tenant's values laid over it (and the section unchanged in the central context). `config()`
+itself never changes. The application's own sections take part; they implement `TenantSection`
+and derive `Serialize` and `Deserialize`.
+
+```rust,ignore
+use laravel_tenancy::tenant_config::{self, TenantSection};
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Billing { pub stripe_key: String, pub currency: String, pub from: Sender }
+
+impl TenantSection for Billing {
+    const KEY: &'static str = "billing"; // stored in the tenant's `tenancy_config_billing`
+    const ENCRYPTED: bool = true;        // overrides are encrypted with APP_KEY
+}
+
+// 1. Tenant attributes mapped to fields, as v4's `tenancy.tenant_config`:
+config.set(TenancyConfig::default().tenant_config::<Billing>([("from.address", "contact_email")]));
+
+// 2. Overrides stored on a tenant (a partial section; replaces its previous overrides):
+tenant_config::set_config::<Billing>(tenant.id, json!({ "stripe_key": "sk_acme" })).await?;
+tenant_config::forget_config::<Billing>(tenant.id).await?;
+
+// Reading: the app's section, then mapped attributes, then stored overrides.
+let billing = tenant_config::config::<Billing>()?;
+let other = tenant_config::config_for::<Billing>(&some_current_tenant)?;
+```
+
+Objects merge field by field, other values replace the application's, and `null` keeps it.
+Without tenant values the section is returned as the application set it; with them it goes
+through JSON, so a field serde skips takes its default. `set_config` checks the overrides the
+way a later read combines them (with the tenant's mapped attributes) before storing them, and
+the current tenant, or the one a running `run`/`central` will restore, sees them at once.
+Serde ignores unknown keys by default, so put `#[serde(deny_unknown_fields)]` on the section
+(and on each struct nested in it) for `set_config` to reject a misspelled key with
+`Error::InvalidTenantConfig`.
+Errors never quote the values of an encrypted section. Reading a section the application
+doesn't set returns `Error::ConfigSectionNotSet`; stored values that no longer fit it return
+`Error::TenantConfigMismatch`.
+
 ## Commands
 
 `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:rollback [--step]`,
@@ -464,7 +511,7 @@ temporary directory or database.
 | Global `TenantScope` | No global scopes in laravel-rust: use `scoped()` or RLS |
 | `tenants:tinker`, `tenants:dump` | No REPL in Rust; schema dumps go through laravel-rust's internal `Migrator` |
 | `RootUrlBootstrapper`, `UrlGeneratorBootstrapper` | URL root and route defaults can't change per context |
-| `TenantConfigBootstrapper`, `MailConfigBootstrapper`, `BroadcastingConfigBootstrapper`, `BroadcastChannelPrefixBootstrapper` | Config, mailers and broadcasting are fixed at boot (see [Logs](#logs) for `LogChannelBootstrapper`) |
+| `MailConfigBootstrapper`, `BroadcastingConfigBootstrapper`, `BroadcastChannelPrefixBootstrapper` | Config, mailers and broadcasting are fixed at boot (see [Logs](#logs) for `LogChannelBootstrapper`) |
 | `CacheTagsBootstrapper` | The cache has no tags |
 | `DatabaseCacheBootstrapper` | The database cache store's connection is fixed at boot |
 | `PersistentQueueTenancyBootstrapper` | Context propagation already covers it |

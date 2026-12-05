@@ -8,7 +8,7 @@ use crate::database::scoped;
 use crate::{
     BootstrappingTenancy, CurrentTenant, EndingTenancy, Error, InitializingTenancy,
     RevertedToCentralContext, RevertingToCentralContext, TenancyBootstrapped, TenancyConfig,
-    TenancyEnded, TenancyInitialized, TenantId, TenantModel,
+    TenancyEnded, TenancyInitialized, TenantId, TenantModel, TenantModelHandle,
 };
 use laravel::context;
 use serde_json::{Map, Value};
@@ -18,6 +18,9 @@ use std::sync::OnceLock;
 const TENANT: &str = "tenancy.tenant";
 /// Hidden context key holding the names of the bootstrappers that ran for the current tenant.
 const BOOTSTRAPPED: &str = "tenancy.bootstrapped";
+/// Hidden context key holding the type path of the model the current tenant was initialized with,
+/// when the crate knows it, so a restore reloads the tenant from that model.
+const MODEL: &str = "tenancy.model";
 /// Logged context key, so every log line carries the tenant. The application may overwrite it,
 /// so nothing reads it to decide the tenant: [`current_id`] reads the hidden entry.
 pub(crate) const LOGGED_TENANT_ID: &str = "tenant_id";
@@ -38,6 +41,8 @@ static PROCESS_LEASE: OnceLock<Option<crate::database::ConnectionLease>> = OnceL
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Snapshot {
     tenant: CurrentTenant,
+    #[serde(default)]
+    model: Option<String>,
     bootstrapped: Vec<String>,
     state: Map<String, Value>,
 }
@@ -52,6 +57,7 @@ impl Snapshot {
     fn raw() -> Option<Self> {
         Some(Self {
             tenant: context::get_hidden(TENANT)?,
+            model: context::get_hidden(MODEL),
             bootstrapped: context::get_hidden(BOOTSTRAPPED).unwrap_or_default(),
             state: crate::state::all(),
         })
@@ -59,6 +65,7 @@ impl Snapshot {
 
     fn apply(&self) {
         set_tenant(&self.tenant);
+        set_model(self.model.as_deref());
         context::add_hidden(BOOTSTRAPPED, &self.bootstrapped);
         crate::state::replace(&self.state);
     }
@@ -79,9 +86,57 @@ fn set_tenant(tenant: &CurrentTenant) {
     }
 }
 
+fn set_model(model: Option<&str>) {
+    match model {
+        Some(model) => context::add_hidden(MODEL, model),
+        None => context::forget_hidden(MODEL),
+    }
+}
+
+/// Replace the context's copy of the current tenant when its attributes were just written
+/// through the model whose type path is `model` and it is current as that model. A tenant a live
+/// [`run`] or [`central`] will restore is reloaded from the database then, so it needs no copy
+/// here. Does nothing outside the application.
+pub(crate) fn refresh_current(tenant: &CurrentTenant, model: &str) {
+    if context::Context::current().is_none() {
+        return;
+    }
+    adopt();
+    if is_current(tenant.id, Some(model)) {
+        set_tenant(tenant);
+    }
+}
+
+/// Whether the context stores the tenant with key `id` of the model whose type path is `model`,
+/// so a row of that model may be copied into the context. A model either side doesn't know (a
+/// tenant made current with [`initialize_current`]) matches any model; a path two model types
+/// share matches none.
+fn is_current(id: TenantId, model: Option<&str>) -> bool {
+    stored().is_some_and(|current| current.id == id)
+        && match (context::get_hidden::<String>(MODEL), model) {
+            (Some(current), Some(model)) => {
+                current == model && !TenantModelHandle::is_ambiguous(model)
+            }
+            _ => true,
+        }
+}
+
+/// Whether making `tenant` of the model whose type path is `model` current changes nothing. Under
+/// a path two model types share, the model can't be told apart, so only the very copy the
+/// context holds is unchanged.
+fn is_unchanged(tenant: &CurrentTenant, model: Option<&str>) -> bool {
+    is_current(tenant.id, model)
+        || model.is_some_and(|model| {
+            TenantModelHandle::is_ambiguous(model)
+                && context::get_hidden::<String>(MODEL).as_deref() == Some(model)
+                && stored().as_ref() == Some(tenant)
+        })
+}
+
 fn clear() {
     context::forget_hidden(TENANT);
     context::forget_hidden(BOOTSTRAPPED);
+    context::forget_hidden(MODEL);
     crate::state::clear();
     context::forget(LOGGED_TENANT_ID);
 }
@@ -153,10 +208,11 @@ fn hold_fallback() {
 /// Returns [`Error::TenantCouldNotBeIdentifiedById`] when no tenant has the key, the errors of
 /// [`initialize`], and an error when a process tenant was already set.
 pub(crate) async fn boot_process_tenant(id: TenantId) -> laravel::Result<()> {
-    let tenant = crate::database::on_central(TenancyConfig::current().model.find(id))
+    let model = TenancyConfig::current().model;
+    let tenant = crate::database::on_central(model.find(id))
         .await?
         .ok_or(Error::TenantCouldNotBeIdentifiedById(id))?;
-    initialize_context(tenant).await?;
+    initialize_context(tenant, Some(model.type_id())).await?;
     let snapshot = Snapshot::current().ok_or(Error::NotInitialized)?;
     if PROCESS.set(snapshot).is_err() {
         return Err(Error::Unsupported("a process tenant is already set").into());
@@ -274,7 +330,8 @@ pub async fn find<T: TenantModel>(id: TenantId) -> laravel::Result<Option<T>> {
 /// Make `tenant` current, as `tenancy()->initialize($tenant)`.
 ///
 /// Initializing the tenant that is already current does nothing. Initializing another one ends
-/// the current tenant first. Dispatches [`InitializingTenancy`], runs the configured
+/// the current tenant first. When two model types share a type path (two versions of one crate),
+/// the tenant counts as current only if the context holds the same attributes. Dispatches [`InitializingTenancy`], runs the configured
 /// [bootstrappers](crate::TenancyBootstrapper) between [`BootstrappingTenancy`] and
 /// [`TenancyBootstrapped`], then dispatches [`TenancyInitialized`].
 ///
@@ -295,11 +352,11 @@ pub async fn initialize<T: TenantModel>(tenant: &T) -> laravel::Result<()> {
 }
 
 async fn initialize_model<T: TenantModel>(tenant: &T) -> laravel::Result<()> {
-    initialize_context(CurrentTenant {
+    let tenant = CurrentTenant {
         id: tenant.tenant_key(),
         attributes: serde_json::to_value(tenant)?,
-    })
-    .await
+    };
+    initialize_context(tenant, Some(TenantModelHandle::of::<T>().type_id())).await
 }
 
 /// In a `tenants:run` subprocess, a public lifecycle call may not move a context off the
@@ -334,20 +391,24 @@ pub async fn initialize_by_id<T: TenantModel>(id: TenantId) -> laravel::Result<(
     initialize(&tenant).await
 }
 
-/// [`initialize`] for a tenant the context already stores.
+/// [`initialize`] for a tenant the context already stores. Its model isn't known, so a [`run`]
+/// or [`central`] that ends it restores the copy given here rather than reloading it.
 ///
 /// # Errors
 /// See [`initialize`].
 pub async fn initialize_current(tenant: CurrentTenant) -> laravel::Result<()> {
     process_guard(Some(tenant.id.clone()), OTHER_TENANT)?;
     adopt();
-    initialize_context(tenant).await
+    initialize_context(tenant, None).await
 }
 
 /// [`initialize_current`] without the `tenants:run` subprocess guard, for the scoped helpers and
-/// the identification middleware.
-pub(crate) async fn initialize_context(tenant: CurrentTenant) -> laravel::Result<()> {
-    if stored().is_some_and(|current| current.id == tenant.id) {
+/// the identification middleware, with the type path of the tenant's model when it is known.
+pub(crate) async fn initialize_context(
+    tenant: CurrentTenant,
+    model: Option<&str>,
+) -> laravel::Result<()> {
+    if is_unchanged(&tenant, model) {
         return Ok(());
     }
     // Ending the current tenant may fail (a listener); the new tenant is initialized anyway, so
@@ -355,6 +416,7 @@ pub(crate) async fn initialize_context(tenant: CurrentTenant) -> laravel::Result
     let ended = Box::pin(end_context()).await;
 
     set_tenant(&tenant);
+    set_model(model);
     context::add_hidden(BOOTSTRAPPED, Vec::<String>::new());
     crate::state::clear();
     if let Err(error) = Box::pin(bootstrap(&tenant)).await {
@@ -494,7 +556,9 @@ pub(crate) async fn end_context() -> laravel::Result<()> {
 }
 
 /// End and initialize the current tenant again, re-running its bootstrappers, as
-/// `tenancy()->reinitialize()`.
+/// `tenancy()->reinitialize()`. The tenant is reloaded from the database in between (see
+/// [`run`] for when). When ending the tenant fails, the context stays central and the error is
+/// returned.
 ///
 /// # Errors
 /// See [`end`] and [`initialize`].
@@ -502,15 +566,32 @@ pub(crate) async fn end_context() -> laravel::Result<()> {
 /// # Panics
 /// Panics outside the application.
 pub async fn reinitialize() -> laravel::Result<()> {
-    let Some(tenant) = current() else {
+    if current().is_none() {
         return Ok(());
+    }
+    let guard = Restore::new();
+    if let Err(error) = Box::pin(end_context()).await {
+        guard.disarm();
+        return Err(error);
+    }
+    // Reloaded after the end, so a write by an ending listener is kept, and while the guard is
+    // armed, so a cancelled reload still puts the tenant back.
+    let reloaded = match guard.tenant() {
+        Some(previous) => Some(reload(previous).await),
+        None => None,
     };
-    end_context().await?;
-    initialize_context(tenant).await
+    match (guard.disarm(), reloaded) {
+        (Previous::Tenant(previous), Some((tenant, reloaded))) => {
+            reloaded?;
+            Box::pin(initialize_context(tenant, previous.model.as_deref())).await
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Restores the context's raw tenancy state if the callback panics or the future is dropped.
-/// Every other exit restores through [`restore`], which runs the lifecycle.
+/// Every other exit restores through [`restore`], which runs the lifecycle and reloads the
+/// tenant first.
 struct Restore {
     previous: Option<Previous>,
     /// The context's fallback tenant before the block, put back when the block ends.
@@ -520,7 +601,7 @@ struct Restore {
 
 /// The tenancy state a scoped helper returns the context to.
 enum Previous {
-    Tenant(Snapshot),
+    Tenant(Box<Snapshot>),
     /// No tenant; `left` when the context left the process tenant on purpose.
     Central {
         left: bool,
@@ -530,7 +611,7 @@ enum Previous {
 impl Restore {
     fn new() -> Self {
         let previous = match Snapshot::current() {
-            Some(snapshot) => Previous::Tenant(snapshot),
+            Some(snapshot) => Previous::Tenant(Box::new(snapshot)),
             None => Previous::Central {
                 left: left_process_tenant(),
             },
@@ -539,6 +620,14 @@ impl Restore {
             previous: Some(previous),
             fallback: context::get_hidden(FALLBACK),
             armed: true,
+        }
+    }
+
+    /// The tenant the guard will put back, if any.
+    fn tenant(&self) -> Option<&Snapshot> {
+        match &self.previous {
+            Some(Previous::Tenant(snapshot)) => Some(snapshot),
+            _ => None,
         }
     }
 
@@ -576,9 +665,37 @@ impl Drop for Restore {
     }
 }
 
-async fn restore(previous: Previous) -> laravel::Result<()> {
-    match previous {
-        Previous::Tenant(previous) => Box::pin(initialize_context(previous.tenant)).await,
+/// The snapshot's tenant as the database's writer holds it now, read with the model it was
+/// initialized with, so writes made since the snapshot are kept. The snapshot's own copy when
+/// that model isn't known in this process (the tenant came from [`initialize_current`]), when
+/// the tenant was deleted meanwhile, or when the lookup fails, with the lookup's error.
+async fn reload(snapshot: &Snapshot) -> (CurrentTenant, laravel::Result<()>) {
+    let Some(model) = snapshot
+        .model
+        .as_deref()
+        .and_then(TenantModelHandle::by_type)
+    else {
+        return (snapshot.tenant.clone(), Ok(()));
+    };
+    match model.find_fresh(snapshot.tenant.id).await {
+        Ok(Some(fresh)) => (fresh, Ok(())),
+        Ok(None) => (snapshot.tenant.clone(), Ok(())),
+        Err(error) => (snapshot.tenant.clone(), Err(error)),
+    }
+}
+
+/// Put back the tenant (or the central context) `guard` saved, after a scoped helper.
+async fn restore(guard: Restore) -> laravel::Result<()> {
+    if let Some(previous) = guard.tenant() {
+        if is_unchanged(&previous.tenant, previous.model.as_deref()) {
+            // Still current: `refresh_current` kept the current copy up to date.
+            guard.disarm();
+            return Ok(());
+        }
+        return reinstate(guard).await;
+    }
+    match guard.disarm() {
+        Previous::Tenant(_) => Ok(()),
         Previous::Central { left } => {
             // Mark first: a nested tenant that failed to initialize left the context empty, and
             // must not be mistaken for the process tenant and ended. The mark never hides a
@@ -591,8 +708,31 @@ async fn restore(previous: Previous) -> laravel::Result<()> {
     }
 }
 
+/// End the current tenant, then reload the tenant `guard` saved and initialize it, even when
+/// ending or reloading fails. The reload comes after the end, so a write by an ending listener is
+/// kept, and before the guard is disarmed, so a cancelled reload still puts the tenant back.
+async fn reinstate(guard: Restore) -> laravel::Result<()> {
+    let ended = Box::pin(end_context()).await;
+    let reloaded = match guard.tenant() {
+        Some(previous) => Some(reload(previous).await),
+        None => None,
+    };
+    match (guard.disarm(), reloaded) {
+        (Previous::Tenant(previous), Some((tenant, reloaded))) => {
+            let initialized = Box::pin(initialize_context(tenant, previous.model.as_deref())).await;
+            ended.and(reloaded).and(initialized)
+        }
+        _ => ended,
+    }
+}
+
 /// Run `callback` with `tenant` current, then restore the previous tenant or the central
 /// context, as `$tenant->run(fn () => ...)`.
+///
+/// A previous tenant that the callback ended is reloaded from the database before it is
+/// initialized again, so writes made to it meanwhile are kept, when the crate knows its model
+/// ([`initialize`], [`run`], the identification middleware); one made current with
+/// [`initialize_current`] is restored as it was.
 ///
 /// ```ignore
 /// let open = laravel_tenancy::run(&tenant, async || Issue::scoped().count().await).await??;
@@ -626,7 +766,7 @@ where
 /// Restore the previous context whatever the outcome, then return the outcome (or the restore
 /// error when the outcome succeeded).
 async fn finish<T>(guard: Restore, outcome: laravel::Result<T>) -> laravel::Result<T> {
-    let restored = restore(guard.disarm()).await;
+    let restored = restore(guard).await;
     let output = outcome?;
     restored?;
     Ok(output)
@@ -642,7 +782,7 @@ where
     Fut: Future,
 {
     let guard = Restore::new();
-    let outcome = match Box::pin(initialize_context(tenant)).await {
+    let outcome = match Box::pin(initialize_context(tenant, None)).await {
         Ok(()) => {
             hold_fallback();
             Ok(Box::pin(scoped(callback())).await)
@@ -686,6 +826,8 @@ where
 /// Run `callback` in the central context, then restore the current tenant, as
 /// `tenancy()->central(fn () => ...)`. Queries of [`BelongsToTenant`](crate::BelongsToTenant)
 /// models are not scoped inside it, and jobs dispatched inside it carry no tenant.
+/// The tenant is reloaded from the database before it is initialized again, so writes made to it
+/// inside the callback are kept (see [`run`] for when).
 ///
 /// # Errors
 /// Returns lifecycle errors. The callback's own result is returned as `Ok`.
@@ -741,4 +883,82 @@ fn fresh_job_context() {
     clear();
     leave_process_tenant();
     context::forget_hidden(FALLBACK);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use laravel::{Application, event::Event};
+    use std::any::TypeId;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static INITIALIZED: AtomicUsize = AtomicUsize::new(0);
+
+    /// A type path two model types share.
+    const AMBIGUOUS: &str = "tests::AmbiguousModel";
+
+    #[laravel::test]
+    async fn the_same_copy_under_a_shared_type_path_is_unchanged() -> laravel::Result<()> {
+        let directory = tempfile::tempdir().unwrap();
+        let app = Application::configure()
+            .for_testing(directory.path())
+            .with_env("APP_URL", "http://support.test")
+            .with_env("DB_CONNECTION", "sqlite")
+            .with_env(
+                "DATABASE_URL",
+                format!(
+                    "sqlite://{}?mode=rwc",
+                    directory.path().join("app.sqlite").display()
+                ),
+            )
+            .with_providers(|providers| {
+                providers.add(crate::service_provider());
+            })
+            .with_config(|config, _| {
+                config.set(TenancyConfig::default().central_domains(["support.test"]));
+            })
+            .with_events(|events, _| {
+                events.listen(|_event: Event<TenancyInitialized>| async move {
+                    INITIALIZED.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                });
+            })
+            .create();
+        crate::models::register_under(AMBIGUOUS, TypeId::of::<u8>());
+        crate::models::register_under(AMBIGUOUS, TypeId::of::<u16>());
+
+        app.scope(async || {
+            let copy = CurrentTenant {
+                id: laravel::str::uuid7(),
+                attributes: serde_json::json!({ "name": "Acme" }),
+            };
+            initialize_context(copy.clone(), Some(AMBIGUOUS)).await?;
+            initialize_context(copy.clone(), Some(AMBIGUOUS)).await?;
+            assert_eq!(INITIALIZED.load(Ordering::SeqCst), 1, "initialized again");
+
+            // A `run` for the same copy restores nothing on exit.
+            let guard = Restore::new();
+            initialize_context(copy.clone(), Some(AMBIGUOUS)).await?;
+            restore(guard).await?;
+            assert_eq!(INITIALIZED.load(Ordering::SeqCst), 1, "restored again");
+
+            // The other model's row isn't copied into the context.
+            let other = CurrentTenant {
+                attributes: serde_json::json!({ "name": "Other" }),
+                ..copy.clone()
+            };
+            refresh_current(&other, AMBIGUOUS);
+            assert_eq!(current(), Some(copy.clone()));
+
+            initialize_context(other.clone(), Some(AMBIGUOUS)).await?;
+            assert_eq!(
+                INITIALIZED.load(Ordering::SeqCst),
+                2,
+                "a different copy is kept"
+            );
+            assert_eq!(current(), Some(other));
+            Ok(())
+        })
+        .await
+    }
 }
