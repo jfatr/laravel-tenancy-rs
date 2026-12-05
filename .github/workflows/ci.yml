@@ -40,11 +40,12 @@ jobs:
         # `lint` builds with only that driver. `test` keeps the default SQLite driver, because the
         # integration tests (all but tests/postgres.rs) run on SQLite; the other driver is
         # compiled in beside it, as in an application that enables both. Both add `testing`, so
-        # src/testing.rs and tests/testing.rs (required-features = ["testing"]) are built and run.
+        # src/testing.rs and tests/testing.rs (required-features = ["testing"]) are built and run;
+        # SQLite also adds `mail-smtp`, which builds the SMTP sender and runs the tests/smtp_*.rs.
         include:
           - driver: sqlite
-            lint: --features testing
-            test: --features testing
+            lint: --features testing,mail-smtp
+            test: --features testing,mail-smtp
           - driver: postgres
             lint: --no-default-features --features database-postgres,testing
             test: --features database-postgres,testing
@@ -113,11 +114,12 @@ jobs:
         # `lint` builds with only that driver. `test` keeps the default SQLite driver, because the
         # integration tests (all but tests/postgres.rs) run on SQLite; the other driver is
         # compiled in beside it, as in an application that enables both. Both add `testing`, so
-        # src/testing.rs and tests/testing.rs (required-features = ["testing"]) are built and run.
+        # src/testing.rs and tests/testing.rs (required-features = ["testing"]) are built and run;
+        # SQLite also adds `mail-smtp`, which builds the SMTP sender and runs the tests/smtp_*.rs.
         include:
           - driver: sqlite
-            lint: --features testing
-            test: --features testing
+            lint: --features testing,mail-smtp
+            test: --features testing,mail-smtp
           - driver: postgres
             lint: --no-default-features --features database-postgres,testing
             test: --features database-postgres,testing
@@ -146,4 +148,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv
-      - run: cargo check --locked --all-targets --features testing
+      - run: cargo check --locked --all-targets --features testing,mail-smtp

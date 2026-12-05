@@ -507,7 +507,7 @@ The `testing` feature adds `laravel_tenancy::testing`. Enable it in your tests o
 
 ```toml
 [dev-dependencies]
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.2", features = ["testing"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.3", features = ["testing"] }
 ```
 
 `refresh_database` rolls back each test's writes on the central database. A tenant database is a

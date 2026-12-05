@@ -2,6 +2,7 @@ use crate::TenantId;
 
 /// Tenancy failures. Database and event errors keep Laravel's original error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, laravel::errors::Status)]
+#[non_exhaustive]
 pub enum Error {
     /// No tenant matches the request's domain, subdomain or path. Responds with `404`.
     #[error("Tenant could not be identified on {0}.")]

@@ -2193,6 +2193,8 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
  "url",
 ]
 
