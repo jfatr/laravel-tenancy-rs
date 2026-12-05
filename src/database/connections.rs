@@ -19,7 +19,10 @@
 //! one. The overshoot is therefore at most the busy connections plus one.
 //!
 //! In-memory SQLite connections are never evicted (closing them would destroy their only copy)
-//! and don't count against the cap.
+//! and don't count against the cap. A relative `file:` filename that SQLite would open in memory
+//! as a URI (`file::memory:`, `?mode=memory`, `?vfs=memdb`) is always treated as in-memory:
+//! whether it is a URI depends on the database manager's base path, which can't be read. Under a
+//! non-empty base path such a name is a file on disk, and it stays out of the cap too.
 
 use super::config::{connection_fingerprint, in_memory_sqlite, source_text};
 use laravel::{
@@ -194,7 +197,7 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
     let cap = cap();
     let fingerprint = connection_fingerprint(&config);
     let source = source_text(&config);
-    let pinned = in_memory_sqlite(&config.source, &laravel::config().app.base_path);
+    let pinned = in_memory_sqlite(&config.source);
     let evicted = {
         let mut registries = lock();
         let registry = registry(&mut registries, &manager);

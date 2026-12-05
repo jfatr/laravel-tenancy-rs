@@ -74,7 +74,14 @@ pub(super) fn source_text(config: &ConnectionConfig) -> String {
 
 /// An in-memory SQLite database lives only in its connections: replacing its pools would
 /// destroy it.
-pub(crate) fn in_memory_sqlite(source: &Source, base_path: &std::path::Path) -> bool {
+///
+/// A relative `file:` filename whose URI SQLite would open in memory (`file::memory:`,
+/// `?mode=memory`, `?vfs=memdb`) always counts as in-memory, whatever base path the database
+/// manager joins it to: the manager's base path can't be read (laravel-rust doesn't expose it),
+/// and only under an empty one does SQLite see the name as a URI. Under any other base path
+/// such a name is a file on disk, which is then protected like an in-memory database and kept
+/// out of the cap: a known limitation, chosen so that no in-memory database is ever closed.
+pub(crate) fn in_memory_sqlite(source: &Source) -> bool {
     #[cfg(feature = "database-sqlite")]
     {
         use laravel::db::sqlx::sqlite::SqliteConnectOptions;
@@ -116,25 +123,23 @@ pub(crate) fn in_memory_sqlite(source: &Source, base_path: &std::path::Path) -> 
                 return true;
             }
             // With a VFS or `immutable` set, sqlx wraps the name into its own URI: only its VFS
-            // matters then, checked above. Otherwise SQLite opens the name laravel-rust passes
-            // as a URI: laravel-rust joins every name other than `:memory:` that isn't absolute to
-            // the application's base path, so a `file:` name stays a URI only under an empty
-            // base path.
+            // matters then, checked above. Otherwise SQLite opens the name the database manager
+            // passes as a URI. The manager joins every relative name other than `:memory:` to its
+            // base path, which keeps a `file:` name a URI only under an empty base path; that
+            // path can't be known here, so such a name is read as the URI it would be, and an
+            // absolute name is never a `file:` URI.
             if debug.contains(", vfs: Some(") || debug.contains(", immutable: true") {
                 return false;
             }
-            let filename = options.get_filename();
-            let opened = if filename.is_absolute() {
-                filename.to_path_buf()
-            } else {
-                base_path.join(filename)
-            };
-            opened.to_str().is_some_and(sqlite_uri_in_memory)
+            options
+                .get_filename()
+                .to_str()
+                .is_some_and(sqlite_uri_in_memory)
         })
     }
     #[cfg(not(feature = "database-sqlite"))]
     {
-        let _ = (source, base_path);
+        let _ = source;
         false
     }
 }
@@ -558,7 +563,6 @@ pub fn driver_of(config: &ConnectionConfig) -> Driver {
 mod tests {
     use super::in_memory_sqlite;
     use laravel::{config::database::Source, db::sqlx::sqlite::SqliteConnectOptions};
-    use std::path::Path;
 
     #[test]
     fn in_memory_sqlite_follows_sqlx() {
@@ -573,47 +577,38 @@ mod tests {
             "sqlite:///tenant?mode=rwc&vfs=memdb&busy_timeout=5000",
             "sqlite::memory:?busy_timeout=5000",
             "sqlite:///tenant?journal_mode=wal&mode=memory",
+            "sqlite:file::memory:?cache=shared",
         ] {
-            assert!(
-                in_memory_sqlite(&Source::Url(url.into()), Path::new("/app")),
-                "{url}"
-            );
+            assert!(in_memory_sqlite(&Source::Url(url.into())), "{url}");
         }
         for url in [
             "sqlite:///tmp/mode=memory/tenant.sqlite?mode=rw",
             "sqlite:///tmp/in_memory: true/tenant.sqlite?mode=rw",
             "sqlite://tenant.sqlite",
             "sqlite:///tmp/vfs=memdb/tenant.sqlite?mode=rw",
-            "sqlite:file::memory:?cache=shared",
             "sqlite:///tenant?mode=rwc&busy_timeout=5000",
             "postgres://localhost/app",
             "postgres://tenant:secret@localhost/tenant_db?mode=memory",
         ] {
-            assert!(
-                !in_memory_sqlite(&Source::Url(url.into()), Path::new("/app")),
-                "{url}"
-            );
+            assert!(!in_memory_sqlite(&Source::Url(url.into())), "{url}");
         }
     }
 
     #[test]
-    fn file_names_follow_the_base_path_join() {
+    fn relative_file_names_are_read_as_uris() {
         let typed = |filename: &str| SqliteConnectOptions::new().filename(filename);
-        let memory = |options: SqliteConnectOptions, base: &str| {
-            in_memory_sqlite(&Source::Sqlite(options), Path::new(base))
-        };
-        assert!(memory(typed("/tmp/tenant.sqlite").vfs("memdb"), "/app"));
-        let uris = [
+        let memory = |options: SqliteConnectOptions| in_memory_sqlite(&Source::Sqlite(options));
+        assert!(memory(typed("/tmp/tenant.sqlite").vfs("memdb")));
+        // Protected whatever the manager's base path: SQLite opens them in memory under an
+        // empty one, and the base path can't be known (a file on disk under any other one is
+        // the documented limitation).
+        for filename in [
             "file:/tenant?vfs=%6demdb",
             "file:%3Amemory%3A",
             "file:/t?mode=memory#x",
-        ];
-        for filename in uris {
-            // Joined to a base path, these are files on disk.
-            assert!(!memory(typed(filename), "/app"), "{filename}");
-            assert!(!memory(typed(filename), "."), "{filename}");
-            // Under an empty base path SQLite opens them as URIs.
-            assert!(memory(typed(filename), ""), "{filename}");
+            "file:tenant?vfs=memdb",
+        ] {
+            assert!(memory(typed(filename)), "{filename}");
         }
         for options in [
             typed("file:/tmp/t.sqlite#note?vfs=memdb"),
@@ -621,8 +616,10 @@ mod tests {
             typed("file:/tmp/t.sqlite?mode=memory").immutable(true),
             typed("file:/tmp/t.sqlite?vfs=memdb").vfs("unix"),
             typed("file:/tmp/tenant.sqlite?mode=rwc"),
+            typed("file:tenant.sqlite"),
+            typed("/tmp/tenant.sqlite"),
         ] {
-            assert!(!memory(options.clone(), ""), "{options:?}");
+            assert!(!memory(options.clone()), "{options:?}");
         }
     }
 }

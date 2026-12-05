@@ -211,9 +211,12 @@ config.set(
   the same they keep their connection, and so their previous pool settings, because replacing it
   would destroy the database. This works for the forms v4 supports and a few more: `:memory:` (also percent-encoded), `?mode=memory` (the built-in
   `file:_tenancy_inmemory_<id>?mode=memory&cache=shared`), options sqlx flags as in-memory,
-  and `vfs=memdb`. A `file:` filename (`file::memory:`) is a URI only under an empty base
-  path: laravel-rust puts the base path in front of every relative filename, which makes it a
-  file on disk.
+  and `vfs=memdb`. A relative `file:` filename (`file::memory:`, `file:t?vfs=memdb`) is a URI
+  only under an empty base path (laravel-rust puts the database manager's base path in front of
+  every relative filename, which makes it a file on disk), and that base path can't be read, so
+  such a name is always treated as in-memory. Known limitation: under a non-empty base path it
+  is a file on disk that is still kept like an in-memory database, and so stays out of the
+  connection cap below.
 - Tenant connections stay registered (each with its own pool) until their configuration
   changes, so by default every tenant served keeps one. To bound them, set
   `DatabaseTenancyConfig::max_open_connections(Some(n))` (or `TENANCY_MAX_OPEN_CONNECTIONS`;
@@ -227,7 +230,8 @@ config.set(
   failing; a connection whose scope just ended stays open until the next registration or scope
   end of another connection closes it as the least recently used idle one, so the overshoot is
   at most the busy connections plus one. In-memory SQLite tenant
-  connections are never evicted and don't count against the cap. Outside those scopes, hold
+  connections (including the relative `file:` names above) are never evicted and don't count
+  against the cap. Outside those scopes, hold
   `database::lease_connection(name)` while using a tenant connection directly.
 - Tenant migrations have their own runner (laravel-rust has no programmatic migrator or
   rollback): `tenant_migrations` table, one transaction per migration, reversible steps.

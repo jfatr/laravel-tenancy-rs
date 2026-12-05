@@ -125,7 +125,7 @@ pub(crate) fn uses_database_tenancy() -> bool {
 pub(crate) fn in_memory(name: &str) -> bool {
     laravel::db::manager()
         .configuration(name)
-        .is_ok_and(|config| config::in_memory_sqlite(&config.source, &laravel::config().app.base_path))
+        .is_ok_and(|config| config::in_memory_sqlite(&config.source))
 }
 
 /// Whether [`DatabaseTenancyBootstrapper`] gives `tenant` an in-memory SQLite database.
@@ -140,7 +140,7 @@ pub(crate) fn tenant_database_in_memory(tenant: &CurrentTenant) -> laravel::Resu
         return Ok(false);
     }
     let config = TenantDatabase::of(tenant)?.connection_config()?;
-    Ok(config::in_memory_sqlite(&config.source, &laravel::config().app.base_path))
+    Ok(config::in_memory_sqlite(&config.source))
 }
 
 /// Record the tenant connection, for bootstrappers that provide one.
