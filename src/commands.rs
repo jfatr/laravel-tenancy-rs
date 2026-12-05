@@ -774,6 +774,10 @@ impl TenantCommands {
 /// [`RUN_TENANT_ENV`] set to the tenant's key, so the whole subprocess belongs to the tenant (see
 /// [`RUN_TENANT_ENV`]). The subprocess inherits stdin, stdout and stderr.
 ///
+/// In that subprocess the tenant's connection is the default for everything that names no
+/// connection, so it refuses queue workers, schedulers and servers (`queue:work`,
+/// `queue:listen`, `schedule:work`, `schedule:run`, `serve`): run them outside `tenants:run`.
+///
 /// Without `--skip-failing`, the first tenant whose command fails stops the run, and
 /// `tenants:run` exits with that command's status. With it, every tenant runs and `tenants:run`
 /// exits with status 1 when any failed.
@@ -839,6 +843,16 @@ fn unusable_executable(error: &std::io::Error) -> bool {
     )
 }
 
+/// Commands that run framework code outside tenancy's scoped blocks for as long as they live, so
+/// in a `tenants:run` subprocess they would use the tenant's connection for all of it.
+const OUTSIDE_TENANTS_RUN: [&str; 5] = [
+    "queue:work",
+    "queue:listen",
+    "schedule:work",
+    "schedule:run",
+    "serve",
+];
+
 const IN_MEMORY: &str = "an in-memory SQLite database only this process can open; register the \
     command with `TenancyServiceProvider::tenant_command`, or use a file database";
 
@@ -859,6 +873,14 @@ impl RunTenants {
         }
         let arguments = self.command[1..].to_vec();
         let runner = in_process.commands.get(&name).cloned();
+        if runner.is_none() && OUTSIDE_TENANTS_RUN.contains(&name.as_str()) {
+            console.error(format!(
+                "tenants:run doesn't run `{name}`: queue workers, schedulers and servers run \
+                 outside tenants:run, where the tenant's connection would be the default for \
+                 everything they run. See the `tenants:run` section of laravel-tenancy's README."
+            ));
+            return Ok(2);
+        }
         let executable = if runner.is_some() {
             None
         } else {

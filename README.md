@@ -283,16 +283,18 @@ another, so there are two modes:
   their queries. A context adopts the tenant the first time a tenancy helper (`current()`,
   `scoped()`, …) runs in it, so log lines carry `tenant_id`, and queued jobs carry the tenant,
   only from then on; call `laravel_tenancy::initialized()` first in a command that needs them.
-  Anything in that process that names no connection uses the tenant database, including
-  laravel-rust's database-backed stores configured without one: the database queue (jobs
-  dispatched there and jobs a worker reserves), failed-job records, batches and the database
-  cache store. When commands run through `tenants:run` touch them, give them the central
-  connection's name (`DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, `DB_CACHE_CONNECTION`,
-  `DB_CACHE_LOCK_CONNECTION`, `DatabaseFailedJobs::connection(..)`,
-  `DatabaseBatches::connection(..)`).
-  Run queue workers outside `tenants:run`: in a worker started through it, what the queue runs
-  before or around a job's handler (see [Queues](#queues)) uses the tenant's connection, even
-  for a central job with `InitializeTenancyForJob`.
+
+  **The tenant's connection is the process-wide default there**, so anything that names no
+  connection outside `central(..)` and `run(..)` uses the tenant database: whatever the framework
+  runs outside those blocks (a queue worker restoring a job's models or running its `failed`
+  hook, see [Queues](#queues); scheduled tasks; request handling), and laravel-rust's
+  database-backed stores configured without a connection: the database queue, failed-job
+  records, batches and the database cache store. When commands run through `tenants:run` touch
+  those stores, give them the central connection's name (`DB_QUEUE_CONNECTION`,
+  `DB_QUEUE_FAILED_CONNECTION`, `DB_CACHE_CONNECTION`, `DB_CACHE_LOCK_CONNECTION`,
+  `DatabaseFailedJobs::connection(..)`, `DatabaseBatches::connection(..)`). Queue workers,
+  schedulers and servers run outside `tenants:run`, which refuses `queue:work`, `queue:listen`,
+  `schedule:work`, `schedule:run` and `serve`.
 - **In-process (opt-in).** Commands registered with
   `service_provider().tenant_command::<C>()` implement `commands::TenantCommand` (a
   `clap::Parser` with an async `handle(self, &mut Console)`). They run in this process inside

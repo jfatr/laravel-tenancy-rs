@@ -740,6 +740,25 @@ async fn refusals_and_central_jobs(app: &Application, acme: &Tenant, globex: &Te
         before
     );
 
+    // Workers, schedulers and servers run outside tenants:run.
+    for name in [
+        "queue:work",
+        "queue:listen",
+        "schedule:work",
+        "schedule:run",
+        "serve",
+    ] {
+        app.command_args(["tenants:run", name])
+            .await
+            .assert_exit_code(2)
+            .assert_error_output_contains(&format!("tenants:run doesn't run `{name}`"))
+            .assert_error_output_contains("run outside tenants:run");
+    }
+    assert_eq!(
+        (notes(app, acme).await.len(), notes(app, globex).await.len()),
+        before
+    );
+
     // A centrally dispatched job (and the one chained after it) runs central in a tenant
     // subprocess, without ending or re-initializing the process tenant.
     app.command_args([
