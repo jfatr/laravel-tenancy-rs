@@ -257,3 +257,26 @@ pub async fn world(app: &Application) -> World {
     audit(app).await;
     world
 }
+
+/// The first two addresses `localhost` resolves to that a listener can bind, in the order the
+/// resolver gives them. `None`, with a note on stderr, where there aren't two (an `/etc/hosts`
+/// with `127.0.0.1` only, or `::1` listed with IPv6 turned off): a test that needs two addresses
+/// is skipped there rather than failing for the environment.
+pub async fn two_localhost_addresses() -> Option<[std::net::SocketAddr; 2]> {
+    let mut usable = Vec::new();
+    let resolved: Vec<_> = tokio::net::lookup_host(("localhost", 0))
+        .await
+        .map_or_else(|_| Vec::new(), Iterator::collect);
+    for address in &resolved {
+        if tokio::net::TcpListener::bind(address).await.is_ok() {
+            usable.push(*address);
+        }
+        if let [first, second] = usable[..] {
+            return Some([first, second]);
+        }
+    }
+    eprintln!(
+        "skipped: localhost needs two addresses a listener can bind, it has {usable:?} of {resolved:?}"
+    );
+    None
+}

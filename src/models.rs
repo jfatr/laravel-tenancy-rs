@@ -150,6 +150,10 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
     /// `setInternal()` + `save()`. [`Tenant`] stores them in its `data` column; other models
     /// must override this to use multi-database credentials or maintenance mode.
     ///
+    /// [`TenantModelHandle::write_internal`] calls it inside a transaction on the central
+    /// connection, on a row it read locked for update, so writes on that connection here are
+    /// part of the transaction and concurrent internal writes don't overwrite each other.
+    ///
     /// # Errors
     /// [`Error::Unsupported`] by default; database errors otherwise.
     fn write_internal(
@@ -351,11 +355,33 @@ impl TenantModelHandle {
             },
             write_internal: |id, values| {
                 Box::pin(async move {
-                    let mut tenant = T::find_tenant(id.clone())
-                        .await?
-                        .ok_or(Error::TenantCouldNotBeIdentifiedById(id))?;
-                    tenant.write_internal(values).await?;
-                    let tenant = tenant.to_current()?;
+                    // Read and write in one transaction with the row locked, so a write that
+                    // runs at the same time reads this one's result instead of overwriting it.
+                    // SQLite has no row locks: there the later writer fails to take the write
+                    // lock and the transaction is retried from a fresh read.
+                    let central =
+                        laravel::db::connection(&crate::database::central_connection_name())?;
+                    let tenant = central
+                        .transaction_with_attempts(3, async move |_| {
+                            // The locking read gives the row to write: it holds the latest
+                            // committed data, even inside a transaction whose plain reads see
+                            // an older snapshot (MySQL's REPEATABLE READ).
+                            let mut tenant = T::central_query()
+                                .filter(T::META.key.eq(id.clone()))
+                                .lock_for_update()
+                                .first()
+                                .await?
+                                .ok_or_else(|| Error::TenantCouldNotBeIdentifiedById(id.clone()))?;
+                            // The model's own lookup still decides whether the tenant can be
+                            // written; its copy, possibly older, is never written.
+                            if T::find_tenant(id.clone()).await?.is_none() {
+                                return Err(Error::TenantCouldNotBeIdentifiedById(id.clone()).into());
+                            }
+                            tenant.write_internal(values.clone()).await?;
+                            Ok(tenant.to_current()?)
+                        })
+                        .await?;
+                    // Published once the write commits, the outer transaction's commit included.
                     crate::tenancy::refresh_current(tenant.id, std::any::type_name::<T>()).await?;
                     Ok(tenant)
                 })

@@ -443,7 +443,7 @@ mod smtp {
     use lettre::transport::smtp::authentication::{Credentials, Mechanism};
     #[allow(deprecated)]
     use lettre::transport::smtp::client::{AsyncNetworkStream, AsyncTokioStream};
-    use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
+    use lettre::transport::smtp::client::{AsyncSmtpConnection, Certificate, TlsParameters};
     use lettre::transport::smtp::commands::{Data, Mail, Rcpt};
     use lettre::transport::smtp::extension::{
         ClientId, Extension, MailBodyParameter, MailParameter,
@@ -483,14 +483,31 @@ mod smtp {
     /// leaves the outcome unknown: that is reported to the error handler and the send counts as
     /// done, so the failover doesn't send a second copy.
     ///
+    /// Servers are trusted as `lettre` trusts them (the Mozilla roots, or the system's with
+    /// `lettre`'s certificate features), for `STARTTLS` and implicit TLS alike;
+    /// [`add_root_certificate`] trusts a private CA too.
+    ///
     /// [`allow_private_hosts`]: Smtp::allow_private_hosts
     /// [`timeout`]: Smtp::timeout
     /// [`max_duration`]: Smtp::max_duration
-    #[derive(Debug, Clone)]
+    /// [`add_root_certificate`]: Smtp::add_root_certificate
+    #[derive(Clone)]
     pub struct Smtp {
         allow_private_hosts: bool,
         timeout: Duration,
         max_duration: Duration,
+        roots: Vec<Certificate>,
+    }
+
+    impl std::fmt::Debug for Smtp {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("Smtp")
+                .field("allow_private_hosts", &self.allow_private_hosts)
+                .field("timeout", &self.timeout)
+                .field("max_duration", &self.max_duration)
+                .field("roots", &self.roots.len())
+                .finish()
+        }
     }
 
     impl Default for Smtp {
@@ -499,6 +516,7 @@ mod smtp {
                 allow_private_hosts: false,
                 timeout: Duration::from_secs(20),
                 max_duration: Duration::from_secs(300),
+                roots: Vec::new(),
             }
         }
     }
@@ -535,6 +553,46 @@ mod smtp {
         pub const fn max_duration(mut self, max_duration: Duration) -> Self {
             self.max_duration = max_duration;
             self
+        }
+
+        /// Also trust servers whose certificate chains to this PEM certificate, such as a
+        /// company's private CA.
+        ///
+        /// # Errors
+        /// [`Error::InvalidMailSettings`] when the PEM holds no certificate the trust store can
+        /// use.
+        pub fn add_root_certificate(mut self, pem: &[u8]) -> laravel::Result<Self> {
+            let unreadable = |error: lettre::transport::smtp::Error| {
+                Error::InvalidMailSettings(format!("the root certificate can't be read: {error}"))
+            };
+            if !pem
+                .windows(b"-----BEGIN CERTIFICATE-----".len())
+                .any(|window| window == b"-----BEGIN CERTIFICATE-----")
+            {
+                return Err(Error::InvalidMailSettings(
+                    "the root certificate PEM holds no certificate".to_owned(),
+                )
+                .into());
+            }
+            let certificate = Certificate::from_pem(pem).map_err(unreadable)?;
+            // The trust store checks the certificate itself: do it now, not on every send.
+            TlsParameters::builder("localhost".to_owned())
+                .add_root_certificate(certificate.clone())
+                .build()
+                .map_err(unreadable)?;
+            self.roots.push(certificate);
+            Ok(self)
+        }
+
+        /// The TLS parameters for `host`: `lettre`'s, plus the added roots.
+        fn tls(&self, host: &str) -> laravel::Result<TlsParameters> {
+            self.roots
+                .iter()
+                .fold(TlsParameters::builder(host.to_owned()), |builder, root| {
+                    builder.add_root_certificate(root.clone())
+                })
+                .build()
+                .map_err(failed("tls"))
         }
 
         fn check(&self, settings: &MailSettings) -> Result<(), Error> {
@@ -615,11 +673,14 @@ mod smtp {
             tcp.set_nodelay(true).map_err(failed("connect"))?;
             let idle = Idle::new(tcp, self.timeout);
             let stream: Box<dyn AsyncTokioStream> = if settings.encryption == Encryption::Tls {
-                // `lettre`'s own TLS, over the stream that keeps the time limit.
+                // `lettre`'s own TLS, over the stream that keeps the time limit. Its stream type
+                // is deprecated as "not meant to be made public", but it is public throughout
+                // 0.11 and the only way to get `lettre`'s choice of roots (Mozilla's, the
+                // system's or the platform verifier) for implicit TLS, as `STARTTLS` gets them.
                 #[allow(deprecated)]
                 let mut secured = AsyncNetworkStream::use_existing_tokio1(Box::new(idle));
                 secured
-                    .upgrade_tls(tls(&settings.host)?)
+                    .upgrade_tls(self.tls(&settings.host)?)
                     .await
                     .map_err(failed("tls"))?;
                 Box::new(Secured(secured))
@@ -631,7 +692,7 @@ mod smtp {
                 .await
                 .map_err(failed("connect"))?;
             if settings.encryption == Encryption::StartTls {
-                conn.starttls(tls(&settings.host)?, &hello)
+                conn.starttls(self.tls(&settings.host)?, &hello)
                     .await
                     .map_err(failed("starttls"))?;
             }
@@ -727,11 +788,6 @@ mod smtp {
                 Err(error) => Err(Stop::Broken(error.to_string())),
             }
         }
-    }
-
-    /// The TLS parameters for `host`.
-    fn tls(host: &str) -> laravel::Result<TlsParameters> {
-        TlsParameters::new(host.to_owned()).map_err(failed("tls"))
     }
 
     /// Map a `lettre` error to a send failure. `lettre`'s errors carry no credentials.

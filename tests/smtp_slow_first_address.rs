@@ -145,8 +145,9 @@ async fn a_slow_first_address_keeps_the_time_the_refused_second_one_does_not_use
 -> laravel::Result<()> {
     let (_directory, app, outbox) = setup().await;
     let World { acme, .. } = world(&app).await;
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", 0)).await?.collect();
-    assert!(addresses.len() >= 2, "localhost resolves to {addresses:?}");
+    let Some(addresses) = support::two_localhost_addresses().await else {
+        return Ok(());
+    };
     let received = Arc::new(AtomicBool::new(false));
     // The first address greets after 1.5 s, within the 2 s budget; the second has no listener on
     // that port, so it refuses at once.
@@ -183,8 +184,9 @@ async fn a_slow_first_address_keeps_the_time_the_refused_second_one_does_not_use
 async fn a_first_address_that_never_greets_leaves_time_for_the_next_one() -> laravel::Result<()> {
     let (_directory, app, outbox) = setup().await;
     let World { acme, .. } = world(&app).await;
-    let addresses: Vec<SocketAddr> = tokio::net::lookup_host(("localhost", 0)).await?.collect();
-    assert!(addresses.len() >= 2, "localhost resolves to {addresses:?}");
+    let Some(addresses) = support::two_localhost_addresses().await else {
+        return Ok(());
+    };
     let (stalled, working) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),

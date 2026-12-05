@@ -2186,13 +2186,13 @@ dependencies = [
  "futures-io",
  "laravel-rust",
  "lettre",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
- "tracing",
- "tracing-subscriber",
+ "tokio-rustls",
  "url",
 ]
 

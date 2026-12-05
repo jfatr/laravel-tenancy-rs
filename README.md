@@ -296,7 +296,9 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
   for at most `Smtp::timeout` (twenty seconds by default; an address that doesn't answer makes
   way for the next), so a slow transfer that keeps moving is never cut, and
   `Smtp::max_duration` (five minutes) caps the conversation up to the server's answer to the
-  message. Any other sender, or a recording one in tests, implements `TenantTransport` and goes
+  message. Certificates are checked as `lettre` checks them, for `STARTTLS` and implicit TLS
+  alike; `Smtp::add_root_certificate(pem)?` also trusts a private CA. Any other sender, or a
+  recording one in tests, implements `TenantTransport` and goes
   in `TenantMailer::new(..)`; a `tenant` mailer configured by hand takes `TenantMailer` or `Smtp`
   settings.
 - The email keeps its rendered sender (`MAIL_FROM_ADDRESS` or `Message::from`). The failover logs
