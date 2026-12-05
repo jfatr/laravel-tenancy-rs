@@ -161,14 +161,15 @@ pub fn create_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
 ///
 /// Tenant log files kept there ([`TenantLogs::in_tenant_storage`](crate::logs::TenantLogs::in_tenant_storage))
 /// are closed first, and the log writers wait while the directory is renamed to
-/// `{name}.deleting` next to it, which is then removed; lines logged meanwhile go to new files. A
-/// `{name}.deleting` left by a failed deletion is removed first, and a call running while another
-/// one removes it returns once it is gone. It blocks, so async code calls it through
+/// `.{tenant id}.deleting` next to it, which is then removed; lines logged meanwhile go to new
+/// files. That name stays short, and differs from every tenant's directory, whatever the storage
+/// suffix. One left by a failed deletion is
+/// removed first, and a call running while another one removes it returns once it is gone. It blocks, so async code calls it through
 /// `laravel::task::spawn_blocking`.
 ///
 /// # Errors
-/// Returns filesystem errors other than a missing directory, also when `{name}.deleting` can't be
-/// removed.
+/// Returns filesystem errors other than a missing directory, also when `.{tenant id}.deleting`
+/// can't be removed.
 pub fn delete_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
     fn remove(path: &Path) -> std::io::Result<()> {
         match std::fs::remove_dir_all(path) {
@@ -178,9 +179,7 @@ pub fn delete_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
     }
 
     let path = tenant_storage_path(tenant);
-    let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(".deleting");
-    let tombstone = path.with_file_name(name);
+    let tombstone = tombstone(&path, tenant.id);
     remove(&tombstone)?;
     // Only the rename runs while the writers wait; it stays on the same filesystem. A missing
     // directory may have been renamed by a concurrent call: either way the tombstone must go.
@@ -190,6 +189,14 @@ pub fn delete_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
     }
     remove(&tombstone)?;
     Ok(())
+}
+
+/// Where [`delete_tenant_storage`] moves the tenant's directory `path` before removing it: next to
+/// it, so the rename stays on one filesystem. Tenant directories end with their id, a UUID, and
+/// this name ends with `.deleting`, so it is never one of them whatever the suffix; it stays 46
+/// bytes long.
+fn tombstone(path: &Path, tenant: crate::TenantId) -> PathBuf {
+    path.with_file_name(format!(".{tenant}.deleting"))
 }
 
 /// The public symlink of a tenant's public storage, `public/public-{key}`.
@@ -266,4 +273,23 @@ pub async fn tenant_asset(request: Request) -> laravel::Result<FileResponse> {
         return Err(laravel::abort(404));
     }
     disk("public")?.response(&path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tombstone;
+    use crate::TenantId;
+    use std::path::Path;
+
+    #[test]
+    fn the_tombstone_is_never_a_tenant_directory() {
+        let tenant: TenantId = "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69".parse().unwrap();
+        for suffix in ["tenant", "", ".", ".deleting-", "nested/"] {
+            let live = Path::new("storage").join(format!("{suffix}{tenant}"));
+            let tombstone = tombstone(&live, tenant);
+            assert_ne!(tombstone, live);
+            assert_eq!(tombstone.parent(), live.parent());
+            assert_eq!(tombstone.file_name().unwrap().len(), 46);
+        }
+    }
 }

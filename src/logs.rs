@@ -663,11 +663,16 @@ impl Writer {
     fn report(&mut self, tenant: TenantId, what: &str, result: io::Result<()>) -> io::Result<()> {
         if let Err(error) = &result {
             eprintln!("tenant {tenant}'s log {what}: {error}");
-            if self.failed.is_none() {
-                self.failed = Some(io::Error::new(error.kind(), error.to_string()));
-            }
         }
-        result
+        match result {
+            Err(error) if self.failed.is_none() => {
+                // `Flush` answers with the original, which keeps the OS error code.
+                let copy = copy(&error);
+                self.failed = Some(error);
+                Err(copy)
+            }
+            result => result,
+        }
     }
 
     fn write(&mut self, tenant: TenantId, date: String, line: &str) -> io::Result<()> {
@@ -732,6 +737,14 @@ impl Writer {
         }
         first.map_or(Ok(()), Err)
     }
+}
+
+/// A copy of `error` with its OS error code, or its kind and message when it has none.
+fn copy(error: &io::Error) -> io::Error {
+    error.raw_os_error().map_or_else(
+        || io::Error::new(error.kind(), error.to_string()),
+        io::Error::from_raw_os_error,
+    )
 }
 
 fn open_file(directory: &Path, date: &str) -> io::Result<File> {
@@ -818,7 +831,8 @@ mod tests {
         writer.handle(line("lost"));
         let (done, wait) = sync_channel(1);
         writer.handle(Message::Flush(done));
-        assert!(wait.recv().unwrap().is_err());
+        // The OS error, code included.
+        assert!(wait.recv().unwrap().unwrap_err().raw_os_error().is_some());
         // Reported once.
         let (done, wait) = sync_channel(1);
         writer.handle(Message::Flush(done));

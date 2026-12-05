@@ -55,6 +55,12 @@ async fn log_many(tenant: &Tenant, name: &'static str) -> laravel::Result<()> {
 
 /// An application whose deleted pipeline runs `DeleteLogs`, migrated.
 async fn application(directory: &Path) -> Application {
+    application_with_suffix(directory, "tenant").await
+}
+
+/// [`application`] with tenant storage directories named `{suffix}{id}`.
+async fn application_with_suffix(directory: &Path, suffix: &str) -> Application {
+    let suffix = suffix.to_owned();
     let app = Application::configure()
         .for_testing(directory)
         .with_env("APP_URL", "http://support.test")
@@ -69,15 +75,15 @@ async fn application(directory: &Path) -> Application {
         .with_providers(|providers| {
             providers.add(laravel_tenancy::service_provider());
         })
-        .with_config(|config, _| {
-            config.set(
-                TenancyConfig::default()
-                    .central_domains(["support.test"])
-                    .pipelines(Pipelines {
-                        deleted: vec![PipelineStep::DeleteLogs],
-                        ..Pipelines::default()
-                    }),
-            );
+        .with_config(move |config, _| {
+            let mut tenancy = TenancyConfig::default()
+                .central_domains(["support.test"])
+                .pipelines(Pipelines {
+                    deleted: vec![PipelineStep::DeleteLogs],
+                    ..Pipelines::default()
+                });
+            tenancy.storage_suffix_base.clone_from(&suffix);
+            config.set(tenancy);
         })
         .with_migrations(migrations())
         .create();
@@ -213,9 +219,36 @@ async fn deleting_the_storage_moves_the_logs_kept_there() -> laravel::Result<()>
         messages(&lines(&sink.directory(acme.id))),
         ["after", "after"]
     );
-    let mut tombstone = storage.file_name().unwrap().to_owned();
-    tombstone.push(".deleting");
-    assert!(!storage.with_file_name(tombstone).exists());
+    assert!(
+        !storage
+            .with_file_name(format!(".{}.deleting", acme.id))
+            .exists()
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_storage_directory_with_the_longest_name_is_deleted() -> laravel::Result<()> {
+    let directory = tempfile::tempdir().unwrap();
+    // With the 36-byte id, the directory's name has the 255 bytes filesystems allow.
+    let app = application_with_suffix(directory.path(), &"t".repeat(219)).await;
+    let acme = app.scope(async || tenant("Acme").await).await?;
+    app.scope(async || {
+        let current = acme.to_current()?;
+        filesystem::create_tenant_storage(&current)?;
+        let path = filesystem::tenant_storage_path(&current);
+        assert_eq!(path.file_name().unwrap().len(), 255);
+        assert!(path.is_dir());
+        filesystem::delete_tenant_storage(&current)?;
+        assert!(!path.exists());
+        assert!(
+            !path
+                .with_file_name(format!(".{}.deleting", acme.id))
+                .exists()
+        );
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
     Ok(())
 }
 
