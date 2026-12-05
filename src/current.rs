@@ -17,7 +17,7 @@ pub const INTERNAL_PREFIX: &str = "tenancy_";
 /// [`initialize_current`](crate::initialize_current), [`run_current`](crate::run_current) and the
 /// [`database`](crate::database) helpers keep it, and features that read the tenant's row (such
 /// as [`mail`](crate::mail)) read it through that model. A copy built with [`new`](Self::new)
-/// (or [`fake_tenant`](crate::testing), or stored before the model was recorded) has no model and
+/// (or `testing::fake_tenant`, or stored before the model was recorded) has no model and
 /// is taken as a row of [`TenancyConfig::model`](crate::TenancyConfig).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CurrentTenant {

@@ -67,6 +67,21 @@ jobs:
       - run: cargo clippy --locked --all-targets ${{ matrix.lint }} -- -D warnings
       - run: cargo test --locked ${{ matrix.test }}
 
+  # The documentation as docs.rs builds it ([package.metadata.docs.rs] features), with every
+  # rustdoc warning (a broken or private intra-doc link) an error.
+  docs:
+    name: rustdoc (docs.rs features)
+    runs-on: ubuntu-latest
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: docs
+      - run: cargo doc --locked --no-deps --features mail-smtp
+
   # PostgreSQL managers, user-per-tenant and row-level security against a real server
   # (the ignored tests in tests/postgres.rs; see the README's Development section).
   postgres:

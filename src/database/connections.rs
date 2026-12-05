@@ -198,8 +198,7 @@ fn announce(evicted: Vec<String>) {
 /// changed, because replacing its pools would destroy its only copy.
 ///
 /// With [`max_open_connections`](super::DatabaseTenancyConfig::max_open_connections) set, the
-/// least recently used idle tenant connections are closed to make room (see the
-/// [module documentation](self)).
+/// least recently used idle tenant connections are closed to make room.
 pub fn register_connection(name: &str, config: ConnectionConfig) {
     let manager = manager();
     let cap = cap();

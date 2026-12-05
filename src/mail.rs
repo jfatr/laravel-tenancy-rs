@@ -28,7 +28,7 @@
 //! failover. A [`CurrentTenant`] remembers its model ([`CurrentTenant::model`]), so
 //! [`initialize_current`](crate::initialize_current), [`run_current`](crate::run_current) and the
 //! [`database`](crate::database) helpers keep it; only a copy built with [`CurrentTenant::new`]
-//! (or [`fake_tenant`](crate::testing::fake_tenant)) is taken as a row of
+//! (or `testing::fake_tenant`) is taken as a row of
 //! [`TenancyConfig::model`].
 //!
 //! Queued mail runs with the context of the code that queued it, so a queued email is sent with
