@@ -714,9 +714,10 @@ impl TenantDatabaseManager for PermissionControlledMySqlDatabaseManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALLOWED_PARAMETER_CHARACTERS, hex_name, rewrite_url, validate_parameter};
+    use super::{ALLOWED_PARAMETER_CHARACTERS, rewrite_url, validate_parameter};
 
     #[test]
+    #[cfg(feature = "database-sqlite")]
     fn every_key_names_its_own_in_memory_database() {
         use laravel::db::sqlx::sqlite::SqliteConnectOptions;
         use std::str::FromStr;
@@ -732,7 +733,7 @@ mod tests {
         let names: Vec<String> = keys
             .iter()
             .map(|key| {
-                let name = hex_name(key);
+                let name = super::hex_name(key);
                 assert!(name.bytes().all(|byte| byte.is_ascii_hexdigit()), "{name}");
                 // The file name sqlx keeps after decoding the URL is the name itself.
                 let url = format!("sqlite:file:_tenancy_inmemory_{name}?mode=memory&cache=shared");
