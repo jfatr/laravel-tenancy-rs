@@ -39,17 +39,18 @@ jobs:
       matrix:
         # `lint` builds with only that driver. `test` keeps the default SQLite driver, because the
         # integration tests (all but tests/postgres.rs) run on SQLite; the other driver is
-        # compiled in beside it, as in an application that enables both.
+        # compiled in beside it, as in an application that enables both. Both add `testing`, so
+        # src/testing.rs and tests/testing.rs (required-features = ["testing"]) are built and run.
         include:
           - driver: sqlite
-            lint: ""
-            test: ""
+            lint: --features testing
+            test: --features testing
           - driver: postgres
-            lint: --no-default-features --features database-postgres
-            test: --features database-postgres
+            lint: --no-default-features --features database-postgres,testing
+            test: --features database-postgres,testing
           - driver: mysql
-            lint: --no-default-features --features database-mysql
-            test: --features database-mysql
+            lint: --no-default-features --features database-mysql,testing
+            test: --features database-mysql,testing
     steps:
       - uses: actions/checkout@v4
       # Clippy floats on stable on purpose, with `pedantic` and `-D warnings`: a lint added by a
@@ -111,17 +112,18 @@ jobs:
       matrix:
         # `lint` builds with only that driver. `test` keeps the default SQLite driver, because the
         # integration tests (all but tests/postgres.rs) run on SQLite; the other driver is
-        # compiled in beside it, as in an application that enables both.
+        # compiled in beside it, as in an application that enables both. Both add `testing`, so
+        # src/testing.rs and tests/testing.rs (required-features = ["testing"]) are built and run.
         include:
           - driver: sqlite
-            lint: ""
-            test: ""
+            lint: --features testing
+            test: --features testing
           - driver: postgres
-            lint: --no-default-features --features database-postgres
-            test: --features database-postgres
+            lint: --no-default-features --features database-postgres,testing
+            test: --features database-postgres,testing
           - driver: mysql
-            lint: --no-default-features --features database-mysql
-            test: --features database-mysql
+            lint: --no-default-features --features database-mysql,testing
+            test: --features database-mysql,testing
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -144,4 +146,4 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv
-      - run: cargo check --locked --all-targets
+      - run: cargo check --locked --all-targets --features testing
