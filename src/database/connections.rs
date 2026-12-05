@@ -18,6 +18,12 @@
 //! lease release of another connection closes it if it is then the least recently used idle
 //! one. The overshoot is therefore at most the busy connections plus one.
 //!
+//! Releases evict, rather than leaving it to the next registration or lease, so that the cap
+//! holds again as soon as a burst of concurrent scopes ends, even if no tenant is served for a
+//! while. A release-only `Drop` would make it cheaper (~40 ns) and needs no cross-application
+//! notice queue, but after a burst of 40 scopes under a cap of 5 it keeps all 40 connections
+//! open until the next tenant is served.
+//!
 //! In-memory SQLite connections are never evicted (closing them would destroy their only copy)
 //! and don't count against the cap. A relative `file:` filename that SQLite would open in memory
 //! as a URI (`file::memory:`, `?mode=memory`, `?vfs=memdb`) is always treated as in-memory:
