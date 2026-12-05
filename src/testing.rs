@@ -94,7 +94,7 @@ impl CreatedDatabases {
         tenants.push((SEQUENCE.fetch_add(1, Ordering::Relaxed), tenant));
     }
 
-    fn deleted(&self, id: TenantId) {
+    fn deleted(&self, id: &str) {
         self.0.lock().unwrap().retain(|(_, known)| known.id != id);
     }
 
@@ -263,7 +263,7 @@ pub async fn ensure_tenant_database(tenant: &CurrentTenant, seed: bool) -> larav
     };
     // Built whole: a fixture from now on.
     if created && let Ok(registry) = laravel::container::resolve::<CreatedDatabases>().await {
-        registry.deleted(tenant.id);
+        registry.deleted(&tenant.id);
     }
     Ok(fresh)
 }
@@ -328,7 +328,7 @@ impl TestTenants {
     /// The keys of the tenants this value will delete, oldest first.
     #[must_use]
     pub fn ids(&self) -> Vec<TenantId> {
-        self.tracked.iter().map(|(id, _)| *id).collect()
+        self.tracked.iter().map(|(id, _)| id.clone()).collect()
     }
 
     /// Create a [`Tenant`] with `data` (virtual columns and internal `tenancy_*` keys). Its
@@ -364,8 +364,8 @@ impl TestTenants {
         };
         // Track the key before the insert: the `created` pipeline runs inside `create!`, and when
         // it fails the row is already stored.
-        let id = laravel::str::uuid7();
-        self.track_key::<Tenant>(id);
+        let id = laravel::str::uuid7().to_string();
+        self.track_key::<Tenant>(id.clone());
         let model = crate::database::on_central(async move {
             laravel::model::create!(Tenant {
                 id,
@@ -406,7 +406,7 @@ impl TestTenants {
         tenant: &T,
     ) -> laravel::Result<TestTenant<T>> {
         let id = tenant.tenant_key();
-        self.track_key::<T>(id);
+        self.track_key::<T>(id.clone());
         let domains = Domain::of_tenant(id)
             .await?
             .into_iter()
@@ -421,8 +421,9 @@ impl TestTenants {
 
     fn track_key<T: TenantModel>(&mut self, id: TenantId) {
         if !self.tracked.iter().any(|(known, _)| *known == id) {
+            let key = id.clone();
             self.tracked
-                .push((id, Box::new(move || Box::pin(delete_tenant::<T>(id)))));
+                .push((id, Box::new(move || Box::pin(delete_tenant::<T>(key)))));
         }
     }
 
@@ -457,7 +458,7 @@ impl TestTenants {
 }
 
 async fn delete_tenant<T: TenantModel>(id: TenantId) -> laravel::Result<()> {
-    let Some(tenant) = T::find_tenant(id).await? else {
+    let Some(tenant) = T::find_tenant(id.clone()).await? else {
         return Ok(());
     };
     let current = tenant.to_current()?;
@@ -614,7 +615,7 @@ impl TenantRequest for TestRequest {
                  name the tenant with the configured query parameter or cookie instead"
             );
         };
-        self.header(&header, tenant.to_string())
+        self.header(&header, tenant)
     }
 
     #[track_caller]
@@ -645,14 +646,18 @@ impl<A: MakesConsoleRequests> TenantCommands for A {
         command: &str,
         tenants: impl IntoIterator<Item = TenantId>,
     ) -> TestCommand {
-        // Tenant keys are UUIDs, which need no quoting.
-        let ids: Vec<String> = tenants.into_iter().map(|id| id.to_string()).collect();
+        // Each key is one quoted `--tenants=<key>` word, so spaces, quotes and a leading `-` stay
+        // part of the key.
+        let ids: Vec<String> = tenants
+            .into_iter()
+            .map(|id| format!("'--tenants={}'", id.replace('\'', r#"'"'"'"#)))
+            .collect();
         assert!(
             !ids.is_empty(),
             "command_for_tenants needs at least one tenant; use `command` to run `{command}` for \
              every tenant"
         );
-        self.command(&format!("{command} --tenants {}", ids.join(" ")))
+        self.command(&format!("{command} {}", ids.join(" ")))
     }
 }
 
@@ -661,7 +666,7 @@ impl<A: MakesConsoleRequests> TenantCommands for A {
 /// `tenantNamed('ayax')` mock.
 #[must_use]
 pub fn fake_tenant(attributes: Value) -> CurrentTenant {
-    let id = laravel::str::uuid();
+    let id = laravel::str::uuid().to_string();
     let data = match attributes {
         Value::Object(map) => map,
         Value::Null => Map::new(),
@@ -672,8 +677,8 @@ pub fn fake_tenant(attributes: Value) -> CurrentTenant {
         }
     };
     CurrentTenant {
-        id,
         attributes: serde_json::json!({ "id": id, "data": data }),
+        id,
     }
 }
 
@@ -682,7 +687,7 @@ pub fn fake_tenant(attributes: Value) -> CurrentTenant {
 /// # Panics
 /// Panics when another tenant or no tenant is current, or outside the application.
 #[track_caller]
-pub fn assert_tenant(tenant: TenantId) {
+pub fn assert_tenant(tenant: &str) {
     match crate::tenant_id() {
         Some(current) if current == tenant => {}
         Some(current) => panic!("expected tenant {tenant} to be current, but {current} is"),

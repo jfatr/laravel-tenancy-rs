@@ -253,6 +253,20 @@ impl SqliteDatabaseManager {
     }
 }
 
+/// `value` with every byte outside the URI's unreserved set as `%XX`.
+fn uri_encode(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
 impl TenantDatabaseManager for SqliteDatabaseManager {
     fn create_database<'a>(
         &'a self,
@@ -307,9 +321,10 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
     ) -> laravel::Result<ConnectionConfig> {
         let mut base = derive_connection(base, None, None)?;
         let url = if Self::is_in_memory(&database.name) {
+            // Percent-encoded, so a key can't end the name or add URI parameters.
             format!(
                 "sqlite:file:_tenancy_inmemory_{}?mode=memory&cache=shared",
-                database.tenant.id
+                uri_encode(&database.tenant.id)
             )
         } else {
             format!("sqlite://{}?mode=rw", Self::path(database)?.display())
@@ -702,7 +717,20 @@ impl TenantDatabaseManager for PermissionControlledMySqlDatabaseManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALLOWED_PARAMETER_CHARACTERS, rewrite_url, validate_parameter};
+    use super::{ALLOWED_PARAMETER_CHARACTERS, rewrite_url, uri_encode, validate_parameter};
+
+    #[test]
+    fn uri_encoding_keeps_a_key_one_name() {
+        assert_eq!(
+            uri_encode("0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69"),
+            "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69"
+        );
+        assert_eq!(
+            uri_encode("a?mode=rwc&vfs=x#y z%"),
+            "a%3Fmode%3Drwc%26vfs%3Dx%23y%20z%25"
+        );
+        assert_eq!(uri_encode("é"), "%C3%A9");
+    }
 
     #[test]
     fn parameters_cannot_escape_identifiers() {

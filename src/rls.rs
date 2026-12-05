@@ -839,7 +839,8 @@ impl TenancyBootstrapper for PostgresRlsBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            let name = format!("tenant_rls_{}", tenant.id);
+            // Not `tenant_rls_{key}`: that is the `tenant_{key}` connection of the tenant `rls_{key}`.
+            let name = format!("rls_tenant_{}", tenant.id);
             database::register_connection(&name, Self::connection_config(tenant)?);
             database::set_tenant_connection(&name);
             Ok(())

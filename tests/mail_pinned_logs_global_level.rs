@@ -123,7 +123,8 @@ async fn a_pinned_emails_refusal_stays_out_of_the_current_tenants_log_under_a_gl
     let World { acme, globex } = world(&app).await;
 
     app.scope(async || {
-        laravel_tenancy::mail::set_mail(acme.id, &MailSettings::new("smtp.acme.test", 587)).await?;
+        laravel_tenancy::mail::set_mail(acme.id.clone(), &MailSettings::new("smtp.acme.test", 587))
+            .await?;
         laravel_tenancy::run(&globex, async || {
             // A value of Globex's request, which Acme's line must not carry.
             laravel::context::add("globex_user", 7);
@@ -151,7 +152,7 @@ async fn a_pinned_emails_refusal_stays_out_of_the_current_tenants_log_under_a_gl
 
     // The line is queued before the send returns, so one flush writes it.
     logs::flush().unwrap();
-    let globex_lines = lines(&sink.directory(globex.id));
+    let globex_lines = lines(&sink.directory(&globex.id));
     assert!(
         globex_lines
             .iter()

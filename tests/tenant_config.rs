@@ -191,9 +191,10 @@ async fn central_context_reads_the_application_section() -> laravel::Result<()> 
 async fn mapped_attributes_and_overrides_are_laid_over_the_section() -> laravel::Result<()> {
     let (_directory, app, acme, globex) = setup().await;
     app.scope(async || {
-        tenant_config::set_config::<Mail>(acme.id, json!({ "host": "smtp.acme.test" })).await?;
+        tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "host": "smtp.acme.test" }))
+            .await?;
 
-        let acme = Tenant::find_tenant(acme.id).await?.unwrap();
+        let acme = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
         let mail = laravel_tenancy::run(&acme, async || tenant_config::config::<Mail>()).await??;
         assert_eq!(
             mail,
@@ -216,11 +217,11 @@ async fn mapped_attributes_and_overrides_are_laid_over_the_section() -> laravel:
 
         // Overrides win over mapped attributes.
         tenant_config::set_config::<Mail>(
-            acme.id,
+            acme.id.clone(),
             json!({ "from": { "address": "billing@acme.test" } }),
         )
         .await?;
-        let acme = Tenant::find_tenant(acme.id).await?.unwrap();
+        let acme = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
         let mail = laravel_tenancy::run(&acme, async || tenant_config::config::<Mail>()).await??;
         assert_eq!(mail.from.address, "billing@acme.test");
         assert_eq!(mail.from.name, "Acme");
@@ -239,10 +240,10 @@ async fn writing_the_current_tenant_updates_the_context() -> laravel::Result<()>
     let (_directory, app, acme, _) = setup().await;
     app.scope(async || {
         laravel_tenancy::run(&acme, async || {
-            tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await?;
+            tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "port": 2525 })).await?;
             assert_eq!(tenant_config::config::<Mail>()?.port, 2525);
 
-            tenant_config::forget_config::<Mail>(acme.id).await?;
+            tenant_config::forget_config::<Mail>(acme.id.clone()).await?;
             assert_eq!(tenant_config::config::<Mail>()?.port, 587);
             Ok::<_, laravel::Error>(())
         })
@@ -255,9 +256,11 @@ async fn writing_the_current_tenant_updates_the_context() -> laravel::Result<()>
 async fn encrypted_overrides_round_trip() -> laravel::Result<()> {
     let (_directory, app, acme, _) = setup().await;
     app.scope(async || {
-        let stored =
-            tenant_config::set_config::<Billing>(acme.id, json!({ "stripe_key": "sk_acme" }))
-                .await?;
+        let stored = tenant_config::set_config::<Billing>(
+            acme.id.clone(),
+            json!({ "stripe_key": "sk_acme" }),
+        )
+        .await?;
         let raw = stored
             .internal("config_billing")
             .and_then(|value| value.as_str())
@@ -268,7 +271,7 @@ async fn encrypted_overrides_round_trip() -> laravel::Result<()> {
             Some(json!({ "stripe_key": "sk_acme" }))
         );
 
-        let acme = Tenant::find_tenant(acme.id).await?.unwrap();
+        let acme = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
         let billing =
             laravel_tenancy::run(&acme, async || tenant_config::config::<Billing>()).await??;
         assert_eq!(
@@ -292,7 +295,7 @@ async fn unknown_sections_and_invalid_overrides_error() -> laravel::Result<()> {
             error.downcast_ref::<Error>(),
             Some(Error::ConfigSectionNotSet(_))
         ));
-        let error = tenant_config::set_config::<Unset>(acme.id, json!({ "value": "x" }))
+        let error = tenant_config::set_config::<Unset>(acme.id.clone(), json!({ "value": "x" }))
             .await
             .unwrap_err();
         assert!(matches!(
@@ -301,7 +304,7 @@ async fn unknown_sections_and_invalid_overrides_error() -> laravel::Result<()> {
         ));
 
         for overrides in [json!("smtp.acme.test"), json!({ "port": "not a port" })] {
-            let error = tenant_config::set_config::<Mail>(acme.id, overrides)
+            let error = tenant_config::set_config::<Mail>(acme.id.clone(), overrides)
                 .await
                 .unwrap_err();
             assert!(matches!(
@@ -320,13 +323,13 @@ async fn writes_inside_central_survive_the_restore() -> laravel::Result<()> {
     app.scope(async || {
         laravel_tenancy::run(&acme, async || {
             laravel_tenancy::central(async || {
-                tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await
+                tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "port": 2525 })).await
             })
             .await??;
             assert_eq!(tenant_config::config::<Mail>()?.port, 2525);
 
             laravel_tenancy::run(&globex, async || {
-                tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2626 })).await
+                tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "port": 2626 })).await
             })
             .await??;
             assert_eq!(tenant_config::config::<Mail>()?.port, 2626);
@@ -342,8 +345,9 @@ async fn overrides_are_validated_with_mapped_attributes() -> laravel::Result<()>
     let (_directory, app, acme, globex) = setup().await;
     app.scope(async || {
         // Acme's `relay_host` completes the block the override starts.
-        tenant_config::set_config::<Relay>(acme.id, json!({ "smtp": { "port": 25 } })).await?;
-        let acme = Tenant::find_tenant(acme.id).await?.unwrap();
+        tenant_config::set_config::<Relay>(acme.id.clone(), json!({ "smtp": { "port": 25 } }))
+            .await?;
+        let acme = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
         let relay =
             laravel_tenancy::run(&acme, async || tenant_config::config::<Relay>()).await??;
         assert_eq!(
@@ -355,10 +359,12 @@ async fn overrides_are_validated_with_mapped_attributes() -> laravel::Result<()>
         );
 
         // Globex has no `relay_host`: the same override would never read.
-        let error =
-            tenant_config::set_config::<Relay>(globex.id, json!({ "smtp": { "port": 25 } }))
-                .await
-                .unwrap_err();
+        let error = tenant_config::set_config::<Relay>(
+            globex.id.clone(),
+            json!({ "smtp": { "port": 25 } }),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(
             error.downcast_ref::<Error>(),
             Some(Error::InvalidTenantConfig(_))
@@ -389,18 +395,20 @@ async fn sections_without_tenant_values_are_returned_as_set() -> laravel::Result
 async fn encrypted_sections_keep_values_out_of_errors() -> laravel::Result<()> {
     let (_directory, app, acme, _) = setup().await;
     app.scope(async || {
-        let error = tenant_config::set_config::<Billing>(acme.id, json!({ "stripe_key": 424_242 }))
-            .await
-            .unwrap_err();
+        let error =
+            tenant_config::set_config::<Billing>(acme.id.clone(), json!({ "stripe_key": 424_242 }))
+                .await
+                .unwrap_err();
         assert!(matches!(
             error.downcast_ref::<Error>(),
             Some(Error::InvalidTenantConfig(_))
         ));
         assert!(!error.to_string().contains("424242"));
 
-        let error = tenant_config::set_config::<Mail>(acme.id, json!({ "port": "smtp-port" }))
-            .await
-            .unwrap_err();
+        let error =
+            tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "port": "smtp-port" }))
+                .await
+                .unwrap_err();
         assert!(error.to_string().contains("smtp-port"));
         Ok(())
     })
@@ -411,7 +419,10 @@ async fn encrypted_sections_keep_values_out_of_errors() -> laravel::Result<()> {
 async fn a_missing_section_is_reported_before_decrypting() -> laravel::Result<()> {
     let (_directory, app, acme, _) = setup().await;
     app.scope(async || {
-        let mut tenant = Tenant::find_tenant(acme.id).await?.unwrap().to_current()?;
+        let mut tenant = Tenant::find_tenant(acme.id.clone())
+            .await?
+            .unwrap()
+            .to_current()?;
         tenant.attributes["data"]["tenancy_config_unset"] = json!("not a payload");
         let error = tenant_config::config_for::<Unset>(&tenant).unwrap_err();
         assert!(matches!(
@@ -431,11 +442,14 @@ async fn writes_by_ending_listeners_survive_the_restore() -> laravel::Result<()>
             WRITE_ON_END
                 .lock()
                 .unwrap()
-                .push((globex.id, acme.id, 2727));
+                .push((globex.id.clone(), acme.id.clone(), 2727));
             laravel_tenancy::run(&globex, async || ()).await?;
             assert_eq!(tenant_config::config::<Mail>()?.port, 2727);
 
-            WRITE_ON_END.lock().unwrap().push((acme.id, acme.id, 2828));
+            WRITE_ON_END
+                .lock()
+                .unwrap()
+                .push((acme.id.clone(), acme.id.clone(), 2828));
             laravel_tenancy::reinitialize().await?;
             assert_eq!(tenant_config::config::<Mail>()?.port, 2828);
             Ok::<_, laravel::Error>(())
@@ -470,7 +484,7 @@ async fn writes_made_without_the_tenancy_api_survive_the_restore() -> laravel::R
         laravel_tenancy::run(&acme, async || {
             laravel_tenancy::central(async || {
                 // The model's own write doesn't tell tenancy about it.
-                let mut tenant = Tenant::find_tenant(acme.id).await?.unwrap();
+                let mut tenant = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
                 let mut values = serde_json::Map::new();
                 values.insert("tenancy_config_mail".into(), json!({ "port": 2929 }));
                 tenant.write_internal(values).await
@@ -494,16 +508,16 @@ async fn a_rolled_back_write_is_not_seen_by_the_context() -> laravel::Result<()>
 
         let saved = central
             .transaction(async |_| {
-                tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await?;
+                tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "port": 2525 })).await?;
                 // The write happened: the transaction's own connection sees it.
-                let written = Tenant::find_tenant(acme.id).await?.unwrap();
+                let written = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
                 assert_eq!(written.data.0["tenancy_config_mail"]["port"], 2525);
                 Err::<(), _>(laravel::abort_with(500, "rolled back"))
             })
             .await;
 
         assert_eq!(saved.unwrap_err().to_string(), "rolled back");
-        let stored = Tenant::find_tenant(acme.id).await?.unwrap();
+        let stored = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
         assert!(stored.data.0.get("tenancy_config_mail").is_none());
         assert_eq!(tenant_config::config::<Mail>()?.port, 587);
         Ok(())
@@ -527,7 +541,8 @@ async fn a_write_rolled_back_by_the_central_transaction_is_not_seen_through_anot
             .transaction(async |_| {
                 other
                     .transaction(async |_| {
-                        tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await
+                        tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "port": 2525 }))
+                            .await
                     })
                     .await?;
                 Err::<(), _>(laravel::abort_with(500, "rolled back"))
@@ -535,7 +550,7 @@ async fn a_write_rolled_back_by_the_central_transaction_is_not_seen_through_anot
             .await;
 
         assert_eq!(saved.unwrap_err().to_string(), "rolled back");
-        let stored = Tenant::find_tenant(acme.id).await?.unwrap();
+        let stored = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
         assert!(stored.data.0.get("tenancy_config_mail").is_none());
         assert_eq!(tenant_config::config::<Mail>()?.port, 587);
         Ok(())
@@ -554,17 +569,18 @@ async fn the_last_committed_write_wins_over_an_earlier_one_in_the_parent_transac
 
         central
             .transaction(async |_| {
-                tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await?;
+                tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "port": 2525 })).await?;
                 central
                     .transaction(async |_| {
-                        tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2626 })).await
+                        tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "port": 2626 }))
+                            .await
                     })
                     .await?;
                 Ok(())
             })
             .await?;
 
-        let stored = Tenant::find_tenant(acme.id).await?.unwrap();
+        let stored = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
         assert_eq!(stored.data.0["tenancy_config_mail"]["port"], 2626);
         assert_eq!(tenant_config::config::<Mail>()?.port, 2626);
         Ok(())
@@ -586,7 +602,8 @@ async fn writes_inside_central_survive_the_restore_within_another_connections_tr
         let inside = other
             .transaction(async |_| {
                 laravel_tenancy::central(async || {
-                    tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await
+                    tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "port": 2525 }))
+                        .await
                 })
                 .await??;
                 let port = tenant_config::config::<Mail>()?.port;
@@ -598,7 +615,7 @@ async fn writes_inside_central_survive_the_restore_within_another_connections_tr
             .await;
 
         // The central write committed on its own connection.
-        let stored = Tenant::find_tenant(acme.id).await?.unwrap();
+        let stored = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
         assert_eq!(stored.data.0["tenancy_config_mail"]["port"], 2525);
         assert_eq!(inside.unwrap_err().to_string(), "rolled back at port 2525");
         assert_eq!(tenant_config::config::<Mail>()?.port, 2525);
@@ -623,7 +640,8 @@ async fn reinitialize_inside_a_rolled_back_central_transaction_keeps_the_committ
             .transaction(async |_| {
                 other
                     .transaction(async |_| {
-                        tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await
+                        tenant_config::set_config::<Mail>(acme.id.clone(), json!({ "port": 2525 }))
+                            .await
                     })
                     .await?;
                 laravel_tenancy::reinitialize().await?;
@@ -632,7 +650,7 @@ async fn reinitialize_inside_a_rolled_back_central_transaction_keeps_the_committ
             .await;
 
         assert_eq!(saved.unwrap_err().to_string(), "rolled back");
-        let stored = Tenant::find_tenant(acme.id).await?.unwrap();
+        let stored = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
         assert!(stored.data.0.get("tenancy_config_mail").is_none());
         assert_eq!(tenant_config::config::<Mail>()?.port, 587);
         Ok(())

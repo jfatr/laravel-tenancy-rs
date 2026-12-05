@@ -128,7 +128,7 @@ async fn tenants_send_with_their_own_settings_and_others_fall_back() -> laravel:
 
     app.scope(async || {
         laravel_tenancy::mail::set_mail(
-            acme.id,
+            acme.id.clone(),
             &MailSettings::new("smtp.acme.test", 587).credentials("acme-user", "secret"),
         )
         .await?;
@@ -168,12 +168,12 @@ async fn settings_are_encrypted_read_fresh_and_forgotten() -> laravel::Result<()
 
     app.scope(async || {
         let settings = MailSettings::new("smtp.acme.test", 465).credentials("acme-user", "hunter2");
-        laravel_tenancy::mail::set_mail(acme.id, &settings).await?;
+        laravel_tenancy::mail::set_mail(acme.id.clone(), &settings).await?;
         assert_eq!(
-            laravel_tenancy::mail::mail(acme.id).await?,
+            laravel_tenancy::mail::mail(acme.id.clone()).await?,
             Some(settings.clone())
         );
-        let stored = laravel_tenancy::Tenant::find_tenant(acme.id)
+        let stored = laravel_tenancy::Tenant::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         let stored = serde_json::to_string(&stored.data.0).unwrap();
@@ -182,14 +182,17 @@ async fn settings_are_encrypted_read_fresh_and_forgotten() -> laravel::Result<()
 
         // Tenancy initialized before the settings change still sends with the new ones.
         laravel_tenancy::run(&acme, async || {
-            laravel_tenancy::mail::set_mail(acme.id, &MailSettings::new("smtp2.acme.test", 587))
-                .await?;
+            laravel_tenancy::mail::set_mail(
+                acme.id.clone(),
+                &MailSettings::new("smtp2.acme.test", 587),
+            )
+            .await?;
             mail::to("a@acme.test").send(message("changed")).await?;
-            laravel_tenancy::mail::forget_mail(acme.id).await?;
+            laravel_tenancy::mail::forget_mail(acme.id.clone()).await?;
             mail::to("a@acme.test").send(message("forgotten")).await
         })
         .await??;
-        assert_eq!(laravel_tenancy::mail::mail(acme.id).await?, None);
+        assert_eq!(laravel_tenancy::mail::mail(acme.id.clone()).await?, None);
         Ok::<_, laravel::Error>(())
     })
     .await?;
@@ -207,9 +210,13 @@ async fn queued_mail_uses_the_tenant_that_queued_it() -> laravel::Result<()> {
     let World { acme, globex } = world(&app).await;
 
     app.scope(async || {
-        laravel_tenancy::mail::set_mail(acme.id, &MailSettings::new("smtp.acme.test", 587)).await?;
-        laravel_tenancy::mail::set_mail(globex.id, &MailSettings::new("smtp.globex.test", 2525))
+        laravel_tenancy::mail::set_mail(acme.id.clone(), &MailSettings::new("smtp.acme.test", 587))
             .await?;
+        laravel_tenancy::mail::set_mail(
+            globex.id.clone(),
+            &MailSettings::new("smtp.globex.test", 2525),
+        )
+        .await?;
         laravel_tenancy::run(&acme, async || {
             mail::to("a@acme.test").queue(message("acme queued")).await
         })
@@ -255,7 +262,7 @@ async fn invalid_settings_are_refused() -> laravel::Result<()> {
     let error = app
         .scope(async || {
             laravel_tenancy::mail::set_mail(
-                acme.id,
+                acme.id.clone(),
                 &MailSettings::new("smtp.acme.test\r\nRCPT TO:<x>", 587),
             )
             .await
@@ -275,9 +282,10 @@ async fn settings_held_for_a_tenant_the_model_does_not_have_are_not_used() -> la
     let World { acme, .. } = world(&app).await;
 
     app.scope(async || {
-        laravel_tenancy::mail::set_mail(acme.id, &MailSettings::new("smtp.acme.test", 587)).await?;
+        laravel_tenancy::mail::set_mail(acme.id.clone(), &MailSettings::new("smtp.acme.test", 587))
+            .await?;
         // The tenant as a context captured it, settings included, before its row went away.
-        let held = laravel_tenancy::Tenant::find_tenant(acme.id)
+        let held = laravel_tenancy::Tenant::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         held.clone().delete().await?;
@@ -302,7 +310,11 @@ async fn a_tenant_of_another_model_falls_back_without_failing() -> laravel::Resu
     let (_directory, app, outbox) = setup().await;
 
     app.scope(async || {
-        let customer = laravel::model::create!(Customer { name: "Initech" }).await?;
+        let customer = laravel::model::create!(Customer {
+            id: "initech",
+            name: "Initech"
+        })
+        .await?;
         laravel_tenancy::run(&customer, async || {
             mail::to("c@initech.test").send(message("customer")).await
         })

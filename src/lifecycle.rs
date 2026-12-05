@@ -188,8 +188,8 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
                 .await??;
             }
             PipelineStep::DeleteLogs => {
-                let id = tenant.id;
-                laravel::task::spawn_blocking(move || crate::logs::delete_tenant_logs(id))
+                let id = tenant.id.clone();
+                laravel::task::spawn_blocking(move || crate::logs::delete_tenant_logs(&id))
                     .await??;
             }
             PipelineStep::Custom(name) => {

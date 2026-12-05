@@ -118,7 +118,8 @@ async fn a_pinned_emails_refusal_goes_to_the_pinned_tenants_log() -> laravel::Re
     let World { acme, globex } = world(&app).await;
 
     app.scope(async || {
-        laravel_tenancy::mail::set_mail(acme.id, &MailSettings::new("smtp.acme.test", 587)).await?;
+        laravel_tenancy::mail::set_mail(acme.id.clone(), &MailSettings::new("smtp.acme.test", 587))
+            .await?;
         laravel_tenancy::run(&globex, async || {
             // A value of Globex's request, which Acme's line must not carry.
             laravel::context::add("globex_user", 7);
@@ -146,7 +147,7 @@ async fn a_pinned_emails_refusal_goes_to_the_pinned_tenants_log() -> laravel::Re
 
     // The line is queued before the send returns, so one flush writes it.
     logs::flush().unwrap();
-    let acme_lines = lines(&sink.directory(acme.id));
+    let acme_lines = lines(&sink.directory(&acme.id));
     let refusal = acme_lines
         .iter()
         .find(|line| line.contains("secret-recipient"))
@@ -155,7 +156,7 @@ async fn a_pinned_emails_refusal_goes_to_the_pinned_tenants_log() -> laravel::Re
         !refusal.contains("globex_user"),
         "Acme's line carries Globex's context: {refusal}"
     );
-    let globex_lines = lines(&sink.directory(globex.id));
+    let globex_lines = lines(&sink.directory(&globex.id));
     assert!(
         globex_lines
             .iter()

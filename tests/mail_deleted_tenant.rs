@@ -104,9 +104,10 @@ async fn a_deleted_tenant_does_not_send_through_its_former_server() -> laravel::
     let World { acme, .. } = world(&app).await;
 
     app.scope(async || {
-        laravel_tenancy::mail::set_mail(acme.id, &MailSettings::new("smtp.acme.test", 587)).await?;
+        laravel_tenancy::mail::set_mail(acme.id.clone(), &MailSettings::new("smtp.acme.test", 587))
+            .await?;
         // The context a queued email carries: the tenant as it was when the email was queued.
-        let queued = laravel_tenancy::Tenant::find_tenant(acme.id)
+        let queued = laravel_tenancy::Tenant::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         queued.clone().delete().await?;

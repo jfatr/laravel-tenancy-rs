@@ -155,11 +155,11 @@ async fn a_slow_first_address_keeps_the_time_the_refused_second_one_does_not_use
 
     app.scope(async || {
         laravel_tenancy::mail::set_mail(
-            acme.id,
+            acme.id.clone(),
             &MailSettings::new("localhost", port).encryption(Encryption::None),
         )
         .await?;
-        let acme = laravel_tenancy::Tenant::find_tenant(acme.id)
+        let acme = laravel_tenancy::Tenant::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         laravel_tenancy::run(&acme, async || {
@@ -199,11 +199,11 @@ async fn a_first_address_that_never_greets_leaves_time_for_the_next_one() -> lar
 
     app.scope(async || {
         laravel_tenancy::mail::set_mail(
-            acme.id,
+            acme.id.clone(),
             &MailSettings::new("localhost", port).encryption(Encryption::None),
         )
         .await?;
-        let acme = laravel_tenancy::Tenant::find_tenant(acme.id)
+        let acme = laravel_tenancy::Tenant::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         laravel_tenancy::run(&acme, async || {
@@ -236,11 +236,11 @@ async fn a_greeting_that_keeps_coming_is_not_cut() -> laravel::Result<()> {
 
     app.scope(async || {
         laravel_tenancy::mail::set_mail(
-            acme.id,
+            acme.id.clone(),
             &MailSettings::new("127.0.0.1", port).encryption(Encryption::None),
         )
         .await?;
-        let acme = laravel_tenancy::Tenant::find_tenant(acme.id)
+        let acme = laravel_tenancy::Tenant::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         laravel_tenancy::run(&acme, async || {

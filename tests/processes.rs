@@ -62,7 +62,7 @@ mod unix {
         let tenant = laravel_tenancy::tenant_id().expect("a tenant is current");
         let markers = base(std::os::unix::process::parent_id()).join("markers");
         std::fs::write(
-            markers.join(tenant.to_string()),
+            markers.join(&tenant),
             format!("{started} {} {}", millis(), std::process::id()),
         )
         .map_err(|error| laravel::abort_with(500, error.to_string()))?;
@@ -250,18 +250,15 @@ mod unix {
             tenants.push(tenant);
         }
         // `tenants:*` run tenants in key order.
-        tenants.sort_by_key(|tenant| tenant.id);
+        tenants.sort_by(|a, b| a.id.cmp(&b.id));
         (app, tenants)
     }
 
     /// `(started, ended, pid)` of a tenant's migration, if it ran.
     fn marker(tenant: &Tenant) -> Option<(u128, u128, u32)> {
-        let text = std::fs::read_to_string(
-            base(std::process::id())
-                .join("markers")
-                .join(tenant.id.to_string()),
-        )
-        .ok()?;
+        let text =
+            std::fs::read_to_string(base(std::process::id()).join("markers").join(&tenant.id))
+                .ok()?;
         let mut parts = text.split(' ').map(|part| part.parse::<u128>().unwrap());
         Some((
             parts.next()?,

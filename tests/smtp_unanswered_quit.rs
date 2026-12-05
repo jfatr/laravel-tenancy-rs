@@ -128,11 +128,11 @@ async fn a_server_that_never_answers_quit_does_not_hold_the_send() -> laravel::R
 
     let sending = app.scope(async || {
         laravel_tenancy::mail::set_mail(
-            acme.id,
+            acme.id.clone(),
             &MailSettings::new("127.0.0.1", port).encryption(Encryption::None),
         )
         .await?;
-        let acme = laravel_tenancy::Tenant::find_tenant(acme.id)
+        let acme = laravel_tenancy::Tenant::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         laravel_tenancy::run(&acme, async || {

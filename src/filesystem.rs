@@ -18,6 +18,26 @@ use laravel::{
 use std::path::{Path, PathBuf};
 
 const SUFFIX: &str = "tenancy.storage_suffix";
+
+/// Refuse a tenant key that can't name a file or directory of its own: an empty key, one that
+/// starts with a dot (`.`, `..`, hidden names and the deletion tombstones), or one with a path
+/// separator or a NUL. Storage directories, public symlinks and log directories are named after
+/// the key, so such a key would reach outside its own directory.
+///
+/// # Errors
+/// Returns [`std::io::ErrorKind::InvalidInput`] for such a key.
+pub(crate) fn check_path_key(tenant: &str) -> std::io::Result<()> {
+    if tenant.is_empty() || tenant.starts_with('.') || tenant.contains(['/', '\\', '\0']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "tenant key `{}` can't name a file: it is empty, starts with a dot, or has a path separator or a NUL",
+                tenant.escape_debug()
+            ),
+        ));
+    }
+    Ok(())
+}
 const DISKS: &str = "tenancy.storage_disks";
 
 tenant_event!(
@@ -65,6 +85,7 @@ impl TenancyBootstrapper for FilesystemTenancyBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
+            check_path_key(&tenant.id)?;
             crate::state::set(SUFFIX, tenant_directory_name(tenant));
             crate::state::set(DISKS, &self.disks);
             Ok(())
@@ -142,7 +163,8 @@ fn scoped_root(root: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The tenant's storage directory, `{base_path}/storage/{suffix_base}{key}`
-/// (`suffix_storage_path`).
+/// (`suffix_storage_path`). The bootstrapper and the storage actions refuse a key that can't
+/// name a directory (empty, starting with a dot, or with a path separator or a NUL).
 #[must_use]
 pub fn tenant_storage_path(tenant: &CurrentTenant) -> PathBuf {
     storage_root().join(tenant_directory_name(tenant))
@@ -151,8 +173,9 @@ pub fn tenant_storage_path(tenant: &CurrentTenant) -> PathBuf {
 /// Create the tenant's storage directory (`CreateTenantStorage`).
 ///
 /// # Errors
-/// Returns filesystem errors.
+/// Returns filesystem errors, and an invalid-input error for a key that can't name a directory.
 pub fn create_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
+    check_path_key(&tenant.id)?;
     std::fs::create_dir_all(tenant_storage_path(tenant).join("app").join("public"))?;
     Ok(())
 }
@@ -161,15 +184,16 @@ pub fn create_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
 ///
 /// Tenant log files kept there ([`TenantLogs::in_tenant_storage`](crate::logs::TenantLogs::in_tenant_storage))
 /// are closed first, and the log writers wait while the directory is renamed to
-/// `.{tenant id}.deleting` next to it, which is then removed; lines logged meanwhile go to new
-/// files. That name stays short, and differs from every tenant's directory, whatever the storage
-/// suffix. One left by a failed deletion is
-/// removed first, and a call running while another one removes it returns once it is gone. It blocks, so async code calls it through
-/// `laravel::task::spawn_blocking`.
+/// `.{tenant id}.deleting` next to it (`_{tenant id}.deleting` when the storage suffix starts
+/// with a dot), which is then removed; lines logged meanwhile go to new files. That name differs
+/// from every tenant's directory and tombstone, whatever the storage suffix. One left by a failed
+/// deletion is removed first, and a call running while another one removes it returns once it is
+/// gone. It blocks, so async code calls it through `laravel::task::spawn_blocking`.
 ///
 /// # Errors
-/// Returns filesystem errors other than a missing directory, also when `.{tenant id}.deleting`
-/// can't be removed.
+/// Returns filesystem errors other than a missing directory, also when the tombstone can't be
+/// removed (or named: it is 10 bytes longer than the key), and an invalid-input error for a key
+/// that can't name a directory.
 pub fn delete_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
     fn remove(path: &Path) -> std::io::Result<()> {
         match std::fs::remove_dir_all(path) {
@@ -178,12 +202,13 @@ pub fn delete_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
         }
     }
 
+    check_path_key(&tenant.id)?;
     let path = tenant_storage_path(tenant);
-    let tombstone = tombstone(&path, tenant.id);
+    let tombstone = tombstone(&path, &tenant.id);
     remove(&tombstone)?;
     // Only the rename runs while the writers wait; it stays on the same filesystem. A missing
     // directory may have been renamed by a concurrent call: either way the tombstone must go.
-    match crate::logs::while_closed(tenant.id, || std::fs::rename(&path, &tombstone)) {
+    match crate::logs::while_closed(&tenant.id, || std::fs::rename(&path, &tombstone)) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
@@ -192,11 +217,16 @@ pub fn delete_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
 }
 
 /// Where [`delete_tenant_storage`] moves the tenant's directory `path` before removing it: next to
-/// it, so the rename stays on one filesystem. Tenant directories end with their id, a UUID, and
-/// this name ends with `.deleting`, so it is never one of them whatever the suffix; it stays 46
-/// bytes long.
-fn tombstone(path: &Path, tenant: crate::TenantId) -> PathBuf {
-    path.with_file_name(format!(".{tenant}.deleting"))
+/// it, so the rename stays on one filesystem. Every tenant directory there starts like `path`'s
+/// name: with the suffix's last segment, or with a key, which never starts with a dot
+/// ([`check_path_key`]). The tombstone starts with another character, so it is never a tenant's
+/// directory, and with the key, so it is never another tenant's tombstone.
+fn tombstone(path: &Path, tenant: &str) -> PathBuf {
+    let dotted = path
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"."));
+    let lead = if dotted { '_' } else { '.' };
+    path.with_file_name(format!("{lead}{tenant}.deleting"))
 }
 
 /// The public symlink of a tenant's public storage, `public/public-{key}`.
@@ -212,8 +242,10 @@ pub fn storage_symlink_path(tenant: &CurrentTenant) -> PathBuf {
 /// Link `public/public-{key}` to the tenant's public storage (`CreateStorageSymlinksAction`).
 ///
 /// # Errors
-/// Returns filesystem and listener errors.
+/// Returns filesystem and listener errors, and an invalid-input error for a key that can't name
+/// a file.
 pub async fn create_storage_symlink(tenant: &CurrentTenant) -> laravel::Result<()> {
+    check_path_key(&tenant.id)?;
     CreatingStorageSymlink {
         tenant: tenant.clone(),
     }
@@ -239,8 +271,10 @@ pub async fn create_storage_symlink(tenant: &CurrentTenant) -> laravel::Result<(
 /// Remove the tenant's public storage symlink (`RemoveStorageSymlinksAction`).
 ///
 /// # Errors
-/// Returns filesystem and listener errors.
+/// Returns filesystem and listener errors, and an invalid-input error for a key that can't name
+/// a file.
 pub async fn remove_storage_symlink(tenant: &CurrentTenant) -> laravel::Result<()> {
+    check_path_key(&tenant.id)?;
     RemovingStorageSymlink {
         tenant: tenant.clone(),
     }
@@ -277,19 +311,53 @@ pub async fn tenant_asset(request: Request) -> laravel::Result<FileResponse> {
 
 #[cfg(test)]
 mod tests {
-    use super::tombstone;
+    use super::{check_path_key, tombstone};
     use crate::TenantId;
     use std::path::Path;
 
     #[test]
     fn the_tombstone_is_never_a_tenant_directory() {
-        let tenant: TenantId = "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69".parse().unwrap();
-        for suffix in ["tenant", "", ".", ".deleting-", "nested/"] {
+        let tenant: TenantId = "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69".to_owned();
+        for suffix in ["tenant", "", ".", ".deleting-", "nested/", "nested/."] {
             let live = Path::new("storage").join(format!("{suffix}{tenant}"));
-            let tombstone = tombstone(&live, tenant);
+            let tombstone = tombstone(&live, &tenant);
             assert_ne!(tombstone, live);
             assert_eq!(tombstone.parent(), live.parent());
-            assert_eq!(tombstone.file_name().unwrap().len(), 46);
+            // Every tenant directory next to it starts with the suffix's last segment, or with a
+            // key, which never starts with a dot.
+            let tail = suffix.rsplit('/').next().unwrap();
+            let name = tombstone.file_name().unwrap().to_str().unwrap();
+            if tail.is_empty() {
+                assert!(name.starts_with('.'), "{name}");
+            } else {
+                assert!(!name.starts_with(tail), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_tenants_key_can_not_name_this_tombstone() {
+        // With suffix `.`, the tenant `acme.deleting` lives in `.acme.deleting`.
+        let live = Path::new("storage").join(".acme");
+        assert_ne!(
+            tombstone(&live, "acme"),
+            Path::new("storage").join(".acme.deleting")
+        );
+    }
+
+    #[test]
+    fn keys_that_can_not_name_a_directory_are_refused() {
+        for key in ["", ".", "..", ".hidden", "../up", "a/b", "a\\b", "a\0b"] {
+            assert!(check_path_key(key).is_err(), "{key:?}");
+        }
+        for key in [
+            "acme",
+            "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69",
+            "a.b",
+            "-a",
+            "a b",
+        ] {
+            assert!(check_path_key(key).is_ok(), "{key:?}");
         }
     }
 }

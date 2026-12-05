@@ -155,11 +155,11 @@ async fn a_first_address_silent_after_its_greeting_leaves_time_for_the_next_one(
 
     app.scope(async || {
         laravel_tenancy::mail::set_mail(
-            acme.id,
+            acme.id.clone(),
             &MailSettings::new("localhost", port).encryption(Encryption::None),
         )
         .await?;
-        let acme = laravel_tenancy::Tenant::find_tenant(acme.id)
+        let acme = laravel_tenancy::Tenant::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         laravel_tenancy::run(&acme, async || {

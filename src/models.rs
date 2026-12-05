@@ -389,14 +389,17 @@ impl TenantModelHandle {
                             // The model's own lookup still decides whether the tenant can be
                             // written; its copy, possibly older, is never written.
                             if T::find_tenant(id.clone()).await?.is_none() {
-                                return Err(Error::TenantCouldNotBeIdentifiedById(id.clone()).into());
+                                return Err(
+                                    Error::TenantCouldNotBeIdentifiedById(id.clone()).into()
+                                );
                             }
                             tenant.write_internal(values.clone()).await?;
                             Ok(tenant.to_current()?)
                         })
                         .await?;
                     // Published once the write commits, the outer transaction's commit included.
-                    crate::tenancy::refresh_current(tenant.id, std::any::type_name::<T>()).await?;
+                    crate::tenancy::refresh_current(tenant.id.clone(), std::any::type_name::<T>())
+                        .await?;
                     Ok(tenant)
                 })
             },
@@ -459,7 +462,7 @@ impl TenantModelHandle {
         let central =
             laravel::db::connection(&TenancyConfig::current().database.central_connection_name())?;
         let limit = COMMITTED_READ_LIMIT.min(*central.configuration().acquire_timeout / 2);
-        match laravel::task::timeout(limit, (self.find_committed)(id)).await {
+        match laravel::task::timeout(limit, (self.find_committed)(id.clone())).await {
             Ok(Ok(Some(tenant))) => Ok(Some(tenant)),
             Ok(Err(error)) => Err(error),
             Err(_) if in_transaction().await? => Ok(None),

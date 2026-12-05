@@ -156,7 +156,7 @@ enum TenantSelection {
 fn tenant_process(
     executable: &Path,
     arguments: &[impl AsRef<std::ffi::OsStr>],
-    tenant: TenantId,
+    tenant: &str,
     selection: TenantSelection,
 ) -> tokio::process::Command {
     let mut process = tokio::process::Command::new(executable);
@@ -166,15 +166,15 @@ fn tenant_process(
             // A child of a `tenants:run` subprocess would boot as that process's tenant.
             process
                 .args(arguments)
-                .arg("--tenants")
-                .arg(tenant.to_string())
+                // One argument, so a key that starts with `-` stays a value.
+                .arg(format!("--tenants={tenant}"))
                 .env_remove(RUN_TENANT_ENV);
         }
         TenantSelection::Environment => {
             process
                 .arg("--no-interaction")
                 .args(arguments)
-                .env(RUN_TENANT_ENV, tenant.to_string());
+                .env(RUN_TENANT_ENV, tenant);
         }
     }
     process
@@ -192,7 +192,7 @@ pub async fn spawn_for_tenant(
     arguments: &[String],
     tenant: TenantId,
 ) -> std::io::Result<TenantProcessOutput> {
-    let output = tenant_process(executable, arguments, tenant, TenantSelection::Option)
+    let output = tenant_process(executable, arguments, &tenant, TenantSelection::Option)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .output()
@@ -264,7 +264,7 @@ async fn for_each_process(
         let arguments = processes.arguments.clone();
         running.spawn(async move {
             (
-                tenant,
+                tenant.clone(),
                 spawn_for_tenant(&executable, &arguments, tenant).await,
             )
         });
@@ -826,7 +826,7 @@ fn exit_code(status: std::process::ExitStatus) -> u8 {
 /// Run `command` for `tenant` in a subprocess with inherited stdio, and return its exit status.
 async fn run_subprocess(
     executable: &Path,
-    tenant: TenantId,
+    tenant: &str,
     command: &[OsString],
 ) -> std::io::Result<u8> {
     let status = tenant_process(executable, command, tenant, TenantSelection::Environment)
@@ -904,7 +904,7 @@ impl RunTenants {
         };
         let mut failed = Vec::new();
         for tenant in self.options.tenants().await? {
-            let id = tenant.id;
+            let id = tenant.id.clone();
             console.info(format!("Tenant: {id}"));
             let code = match (&runner, &executable) {
                 (Some(runner), _) => match runner(tenant, arguments.clone(), console).await {
@@ -923,7 +923,7 @@ impl RunTenants {
                     1
                 }
                 (None, Some(executable)) => {
-                    match run_subprocess(executable, id, &self.command).await {
+                    match run_subprocess(executable, &id, &self.command).await {
                         Ok(code) => code,
                         Err(error) if unusable_executable(&error) => {
                             return Err(laravel::abort_with(
@@ -984,7 +984,7 @@ pub fn register(commands: &mut laravel::console::Commands) {
 mod tests {
     use super::*;
 
-    const TENANT: TenantId = TenantId::from_u128(7);
+    const TENANT: &str = "acme";
 
     /// The child's `RUN_TENANT_ENV` entry: `Some(value)` when set, `None` when removed.
     fn tenant_env(selection: TenantSelection) -> Vec<Option<String>> {
@@ -1002,7 +1002,30 @@ mod tests {
         assert_eq!(tenant_env(TenantSelection::Option), [None]);
         assert_eq!(
             tenant_env(TenantSelection::Environment),
-            [Some(TENANT.to_string())]
+            [Some(TENANT.to_owned())]
         );
+    }
+
+    #[test]
+    fn a_key_that_starts_with_a_hyphen_stays_the_tenants_value() {
+        #[derive(clap::Parser)]
+        struct Child {
+            #[command(flatten)]
+            options: TenantOptions,
+        }
+        let process = tenant_process(
+            Path::new("app"),
+            &["tenants:migrate"],
+            "-acme",
+            TenantSelection::Option,
+        );
+        let arguments: Vec<_> = process
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(arguments, ["tenants:migrate", "--tenants=-acme"]);
+        let child = <Child as clap::Parser>::try_parse_from(["app", "--tenants=-acme"]).unwrap();
+        assert_eq!(child.options.tenants, ["-acme"]);
     }
 }

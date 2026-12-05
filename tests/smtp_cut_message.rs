@@ -123,11 +123,11 @@ async fn a_connection_cut_before_the_message_ends_falls_back() -> laravel::Resul
 
     app.scope(async || {
         laravel_tenancy::mail::set_mail(
-            acme.id,
+            acme.id.clone(),
             &MailSettings::new("127.0.0.1", port).encryption(Encryption::None),
         )
         .await?;
-        let acme = laravel_tenancy::Tenant::find_tenant(acme.id)
+        let acme = laravel_tenancy::Tenant::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         laravel_tenancy::run(&acme, async || {

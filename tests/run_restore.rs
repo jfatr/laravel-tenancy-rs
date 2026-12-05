@@ -72,7 +72,7 @@ async fn run_restores_the_previous_tenant_when_ending_the_inner_one_fails() -> l
         let result = laravel_tenancy::run(&globex, async || ()).await;
 
         assert!(result.is_err());
-        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id));
+        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id.clone()));
         Ok::<_, laravel::Error>(())
     })
     .await
@@ -87,7 +87,7 @@ async fn reinitialize_stays_central_when_ending_fails() -> laravel::Result<()> {
         })
         .await?;
         laravel_tenancy::initialize(&acme).await?;
-        *laravel::resolve::<FailEnding>().await?.0.lock().unwrap() = Some(acme.id);
+        *laravel::resolve::<FailEnding>().await?.0.lock().unwrap() = Some(acme.id.clone());
 
         let result = laravel_tenancy::reinitialize().await;
 
@@ -146,7 +146,7 @@ async fn reinitialize_inside_a_transaction_works_with_a_one_connection_pool() ->
             .await;
 
         assert!(reinitialized.is_ok(), "{reinitialized:?}");
-        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id));
+        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id.clone()));
         Ok::<_, laravel::Error>(())
     })
     .await
@@ -209,7 +209,7 @@ async fn reinitialize_inside_a_transaction_works_with_a_short_acquire_timeout()
             .await;
 
         assert!(reinitialized.is_ok(), "{reinitialized:?}");
-        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id));
+        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id.clone()));
         Ok::<_, laravel::Error>(())
     })
     .await
@@ -237,7 +237,7 @@ async fn reinitialize_with_a_busy_pool_keeps_rolled_back_writes_out_of_the_conte
                 values.insert("tenancy_note".into(), serde_json::json!("uncommitted"));
                 TenancyConfig::current_or_default()
                     .model
-                    .write_internal(acme.id, values)
+                    .write_internal(acme.id.clone(), values)
                     .await?;
                 laravel_tenancy::reinitialize().await?;
                 Err::<(), _>(laravel::abort_with(500, "rolled back"))
@@ -245,7 +245,7 @@ async fn reinitialize_with_a_busy_pool_keeps_rolled_back_writes_out_of_the_conte
             .await;
 
         assert_eq!(saved.unwrap_err().to_string(), "rolled back");
-        let stored = <Tenant as laravel_tenancy::TenantModel>::find_tenant(acme.id)
+        let stored = <Tenant as laravel_tenancy::TenantModel>::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         assert!(stored.data.0.get("tenancy_note").is_none());

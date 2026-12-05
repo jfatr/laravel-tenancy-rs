@@ -235,9 +235,9 @@ pub async fn set_config<S: TenantSection>(
     }
     let current = TenancyConfig::current()
         .model
-        .find(tenant)
+        .find(tenant.clone())
         .await?
-        .ok_or(Error::TenantCouldNotBeIdentifiedById(tenant))?;
+        .ok_or_else(|| Error::TenantCouldNotBeIdentifiedById(tenant.clone()))?;
     layered::<S>(Some(&current), Some(&overrides))?.map_err(Error::InvalidTenantConfig)?;
     let stored = if S::ENCRYPTED {
         Value::String(laravel::crypt::encrypt(&overrides)?)

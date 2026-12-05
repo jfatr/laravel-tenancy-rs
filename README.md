@@ -82,8 +82,10 @@ async fn open_issues(tenant: &Tenant) -> laravel::Result<u64> {
 ## Tenants
 
 `Tenant` (`tenants` table) has a string key (a UUID v7 when none is given), a `data` JSON column for virtual columns and internal
-keys (`tenancy_db_name`, …) and a `pending_since` column. Use your own model — Support's
-`Customer` — by implementing [`TenantModel`]:
+keys (`tenancy_db_name`, …) and a `pending_since` column. Storage directories, public symlinks
+and log directories are named after the key, so they refuse a key that is empty, starts with a
+dot, or holds a path separator or a NUL. Use your own model — Support's `Customer` — by
+implementing [`TenantModel`]:
 
 ```rust,ignore
 #[model(table = "customers")]

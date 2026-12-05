@@ -111,7 +111,7 @@ async fn tenant_lines_go_to_the_tenants_own_file() -> laravel::Result<()> {
         laravel_tenancy::run(&acme, async || {
             laravel::context::add("user_id", 7);
             // The public context value is diagnostic: overwriting it doesn't move the line.
-            laravel::context::add("tenant_id", globex.id.to_string());
+            laravel::context::add("tenant_id", globex.id.clone());
             tracing::warn!(order_id = 42, "acme order");
             tracing::trace!("below the level");
             laravel_tenancy::central(async || tracing::info!("central inside acme")).await
@@ -131,7 +131,7 @@ async fn tenant_lines_go_to_the_tenants_own_file() -> laravel::Result<()> {
     second?;
 
     // Outside the application, the tenant span routes the line.
-    tracing::info_span!(target: logs::SPAN_TARGET, logs::SPAN_NAME, tenant_id = %globex.id)
+    tracing::info_span!(target: logs::SPAN_TARGET, logs::SPAN_NAME, tenant_id = %globex.id.clone())
         .in_scope(|| tracing::info!("globex detached"));
     tracing::info!("outside everything");
 
@@ -142,35 +142,35 @@ async fn tenant_lines_go_to_the_tenants_own_file() -> laravel::Result<()> {
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
     tenant_directories.sort();
-    let mut expected = vec![acme.id.to_string(), globex.id.to_string()];
+    let mut expected = vec![acme.id.clone(), globex.id.clone()];
     expected.sort();
     assert_eq!(tenant_directories, expected);
 
-    let acme_lines = lines(&sink.directory(acme.id));
+    let acme_lines = lines(&sink.directory(&acme.id));
     let mut acme_expected = vec!["acme order".to_owned()];
     acme_expected.extend((0..20).map(|index| format!("acme {index}")));
     assert_eq!(messages(&acme_lines), acme_expected);
     let order = &acme_lines[0];
     assert_eq!(order["level"], "warning");
-    assert_eq!(order["tenant_id"], acme.id.to_string());
+    assert_eq!(order["tenant_id"], acme.id.clone());
     assert_eq!(order["fields"]["order_id"], 42);
     assert_eq!(order["context"]["user_id"], 7);
     assert!(order["time"].as_str().unwrap().ends_with('Z'));
 
-    let globex_lines = lines(&sink.directory(globex.id));
+    let globex_lines = lines(&sink.directory(&globex.id));
     let mut globex_expected: Vec<String> = (0..20).map(|index| format!("globex {index}")).collect();
     globex_expected.push("globex detached".into());
     assert_eq!(messages(&globex_lines), globex_expected);
     assert!(
         globex_lines
             .iter()
-            .all(|line| line["tenant_id"] == globex.id.to_string())
+            .all(|line| line["tenant_id"] == globex.id.clone())
     );
 
     // Deleting the tenant runs `DeleteLogs`.
     app.scope(async || acme.clone().delete().await).await?;
-    assert!(!sink.directory(acme.id).exists());
-    assert!(sink.directory(globex.id).exists());
+    assert!(!sink.directory(&acme.id).exists());
+    assert!(sink.directory(&globex.id).exists());
 
     // A deleted tenant's later lines start a new file.
     app.scope(async || {
@@ -179,7 +179,7 @@ async fn tenant_lines_go_to_the_tenants_own_file() -> laravel::Result<()> {
     .await?;
     logs::flush().unwrap();
     assert_eq!(
-        messages(&lines(&sink.directory(globex.id))).last(),
+        messages(&lines(&sink.directory(&globex.id))).last(),
         Some(&"globex again")
     );
     Ok(())
@@ -207,7 +207,7 @@ async fn deleting_the_storage_moves_the_logs_kept_there() -> laravel::Result<()>
     .await?;
     logs::flush().unwrap();
 
-    let storage = sink.directory(acme.id);
+    let storage = sink.directory(&acme.id);
     let storage = storage.parent().unwrap();
     let entries: Vec<_> = std::fs::read_dir(storage)
         .unwrap()
@@ -216,7 +216,7 @@ async fn deleting_the_storage_moves_the_logs_kept_there() -> laravel::Result<()>
     assert_eq!(entries, ["logs"]);
     // Both sinks append to the same file.
     assert_eq!(
-        messages(&lines(&sink.directory(acme.id))),
+        messages(&lines(&sink.directory(&acme.id))),
         ["after", "after"]
     );
     assert!(
@@ -259,9 +259,9 @@ fn tenant_storage_mode_writes_inside_the_tenants_storage_directory() {
         .for_testing(directory.path())
         .create();
     let config = app.config();
-    let tenant: TenantId = "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69".parse().unwrap();
+    let tenant: TenantId = "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69".to_owned();
     assert_eq!(
-        TenantLogs::in_tenant_storage(config).directory(tenant),
+        TenantLogs::in_tenant_storage(config).directory(&tenant),
         config
             .app
             .base_path
@@ -270,11 +270,11 @@ fn tenant_storage_mode_writes_inside_the_tenants_storage_directory() {
             .join("logs")
     );
     assert_eq!(
-        TenantLogs::from_config(config).directory(tenant),
+        TenantLogs::from_config(config).directory(&tenant),
         config
             .app
             .base_path
             .join("storage/logs/tenants")
-            .join(tenant.to_string())
+            .join(&tenant)
     );
 }

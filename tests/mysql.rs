@@ -67,16 +67,16 @@ async fn an_internal_write_in_an_older_snapshot_keeps_a_newer_commit() -> larave
                     .await?;
                 assert_eq!(level.as_deref(), Some("REPEATABLE-READ"));
                 // A plain read starts the transaction's snapshot.
-                Tenant::find_tenant(acme.id).await?.unwrap();
+                Tenant::find_tenant(acme.id.clone()).await?.unwrap();
                 // Another request saves the mail settings and commits.
-                app.scope(async || mail::set_mail(acme.id, &settings).await)
+                app.scope(async || mail::set_mail(acme.id.clone(), &settings).await)
                     .await?;
-                maintenance::put_down(acme.id, MaintenanceMode::default()).await?;
+                maintenance::put_down(acme.id.clone(), MaintenanceMode::default()).await?;
                 Ok(())
             })
             .await?;
-        let stored = Tenant::find_tenant(acme.id).await?.unwrap();
-        assert_eq!(mail::mail(acme.id).await?, Some(settings.clone()));
+        let stored = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
+        assert_eq!(mail::mail(acme.id.clone()).await?, Some(settings.clone()));
         assert!(
             stored
                 .get(maintenance::ATTRIBUTE)

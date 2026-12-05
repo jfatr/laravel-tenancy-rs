@@ -224,7 +224,7 @@ pub async fn forget_mail(tenant: TenantId) -> laravel::Result<()> {
 pub async fn mail(tenant: TenantId) -> laravel::Result<Option<MailSettings>> {
     let current = TenancyConfig::current()
         .model
-        .find_fresh(tenant)
+        .find_fresh(tenant.clone())
         .await?
         .ok_or(Error::TenantCouldNotBeIdentifiedById(tenant))?;
     settings_of(&current)
@@ -442,7 +442,7 @@ impl Transport for TenantTransportDriver {
         let sent = self.mailer.transport.send(&settings, email).await;
         match (sent, pinned_elsewhere(email)) {
             (Err(error), Some(tenant)) => {
-                log_for(tenant, &error);
+                log_for(&tenant, &error);
                 // A stand-in with the same status, so the error handler's status filter still
                 // applies; the error itself, type and text, stays out of the current context.
                 Err(laravel::Error::new(error.status(), PinnedElsewhere))
@@ -479,7 +479,7 @@ fn pinned_elsewhere(email: &Email) -> Option<TenantId> {
 /// Write `error` to `tenant`'s log now, whichever tenant is current here, through a span that
 /// routes the line to it ([`TenantLogs`](crate::logs::TenantLogs)). When a filter disables that
 /// span, nothing is written: the line would otherwise go to the current tenant's log.
-fn log_for(tenant: TenantId, error: &laravel::Error) {
+fn log_for(tenant: &str, error: &laravel::Error) {
     let span = crate::logs::span_for(tenant);
     if span.is_disabled() {
         return;
@@ -496,7 +496,7 @@ fn log_for(tenant: TenantId, error: &laravel::Error) {
 fn report_unknown(email: &Email, error: laravel::Error) {
     match pinned_elsewhere(email) {
         Some(tenant) => {
-            log_for(tenant, &error);
+            log_for(&tenant, &error);
             laravel::report(laravel::Error::msg(
                 "tenant mail: an email pinned to another tenant may not have arrived; see that tenant's log",
             ));

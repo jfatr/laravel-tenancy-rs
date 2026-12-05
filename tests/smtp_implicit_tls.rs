@@ -136,8 +136,8 @@ async fn silent() -> u16 {
 
 async fn send(app: &Application, acme: laravel_tenancy::Tenant, settings: MailSettings) {
     app.scope(async || {
-        laravel_tenancy::mail::set_mail(acme.id, &settings).await?;
-        let acme = laravel_tenancy::Tenant::find_tenant(acme.id)
+        laravel_tenancy::mail::set_mail(acme.id.clone(), &settings).await?;
+        let acme = laravel_tenancy::Tenant::find_tenant(acme.id.clone())
             .await?
             .unwrap();
         laravel_tenancy::run(&acme, async || {

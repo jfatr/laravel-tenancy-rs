@@ -180,7 +180,7 @@ async fn test_tenants_are_reachable_and_cleaned_up() -> laravel::Result<()> {
             );
 
             acme.run(async || {
-                assert_tenant(acme.id());
+                assert_tenant(&acme.id());
                 create!(Note { body: "acme note" }).await
             })
             .await??;
@@ -275,7 +275,7 @@ async fn tracked_tenants_from_the_code_under_test_are_deleted() -> laravel::Resu
                 data: Json(serde_json::json!({}))
             })
             .await?;
-            laravel_tenancy::Domain::create_for(tenant.id, "existing.com").await?;
+            laravel_tenancy::Domain::create_for(tenant.id.clone(), "existing.com").await?;
             let mut tracked = tenants.track(&tenant).await?;
             assert_eq!(
                 tracked.hosts(),
@@ -306,14 +306,14 @@ async fn ensure_tenant_database_builds_a_missing_database_once() -> laravel::Res
             .await
         })
         .await?;
-        let current = Tenant::find_tenant(tenant.id)
+        let current = Tenant::find_tenant(tenant.id.clone())
             .await?
             .unwrap()
             .to_current()?;
         assert_eq!(tenant_files(directory.path()), 0, "no pipeline ran");
 
         assert!(ensure_tenant_database(&current, true).await?);
-        let current = Tenant::find_tenant(tenant.id)
+        let current = Tenant::find_tenant(tenant.id.clone())
             .await?
             .unwrap()
             .to_current()?;
@@ -384,11 +384,11 @@ async fn tenant_commands_can_target_test_tenants() -> laravel::Result<()> {
             Ok::<_, laravel::Error>((acme.id(), globex.id()))
         })
         .await?;
-    app.command_for_tenants("tenants:list", [acme])
+    app.command_for_tenants("tenants:list", [acme.clone()])
         .await
         .assert_successful()
-        .assert_output_contains(&acme.to_string())
-        .assert_output_missing(&globex.to_string());
+        .assert_output_contains(&acme.clone())
+        .assert_output_missing(&globex.clone());
     Ok(())
 }
 
@@ -480,5 +480,5 @@ async fn a_failing_created_pipeline_is_still_cleaned_up() -> laravel::Result<()>
 fn fake_tenants_need_no_application() {
     let tenant = fake_tenant(serde_json::json!({ "name": "Acme" }));
     assert_eq!(tenant.get_str("name"), Some("Acme"));
-    assert_ne!(tenant.id, fake_tenant(serde_json::Value::Null).id);
+    assert_ne!(tenant.id.clone(), fake_tenant(serde_json::Value::Null).id);
 }

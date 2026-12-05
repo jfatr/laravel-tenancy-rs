@@ -52,7 +52,7 @@ use std::{
 /// application's context is announced at its next tenant connection registration or lease.
 #[derive(Debug, Clone, laravel::event::Event)]
 pub struct TenantConnectionEvicted {
-    /// The evicted connection's name (`tenant_{key}` or `tenant_rls_{key}`).
+    /// The evicted connection's name (`tenant_{key}` or `rls_tenant_{key}`).
     pub connection: String,
 }
 

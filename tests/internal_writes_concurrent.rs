@@ -19,16 +19,16 @@ async fn concurrent_internal_writes_keep_each_other() -> laravel::Result<()> {
             let settings = MailSettings::new("smtp.acme.test", 2000 + round);
             // Two scopes, as two requests or jobs: each has its own context and connections.
             let (mailed, down) = tokio::join!(
-                app.scope(async || mail::set_mail(acme.id, &settings).await),
+                app.scope(async || mail::set_mail(acme.id.clone(), &settings).await),
                 app.scope(async || {
-                    maintenance::put_down(acme.id, MaintenanceMode::default()).await
+                    maintenance::put_down(acme.id.clone(), MaintenanceMode::default()).await
                 }),
             );
             mailed?;
             down?;
-            let stored = Tenant::find_tenant(acme.id).await?.unwrap();
+            let stored = Tenant::find_tenant(acme.id.clone()).await?.unwrap();
             assert_eq!(
-                mail::mail(acme.id).await?,
+                mail::mail(acme.id.clone()).await?,
                 Some(settings),
                 "round {round}: the mail settings were lost"
             );
@@ -38,8 +38,8 @@ async fn concurrent_internal_writes_keep_each_other() -> laravel::Result<()> {
                     .is_some_and(|mode| !mode.is_null()),
                 "round {round}: maintenance mode was lost"
             );
-            maintenance::bring_up(acme.id).await?;
-            mail::forget_mail(acme.id).await?;
+            maintenance::bring_up(acme.id.clone()).await?;
+            mail::forget_mail(acme.id.clone()).await?;
         }
         Ok::<_, laravel::Error>(())
     })

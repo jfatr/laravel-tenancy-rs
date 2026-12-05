@@ -114,7 +114,8 @@ async fn a_pinned_emails_unreported_failure_stays_unreported_under_another_tenan
     let World { acme, globex } = world(&app).await;
 
     app.scope(async || {
-        laravel_tenancy::mail::set_mail(acme.id, &MailSettings::new("smtp.acme.test", 587)).await?;
+        laravel_tenancy::mail::set_mail(acme.id.clone(), &MailSettings::new("smtp.acme.test", 587))
+            .await?;
         laravel_tenancy::run(&globex, async || {
             laravel_tenancy::run(&acme, async || {
                 mail::mailer(MAILER)

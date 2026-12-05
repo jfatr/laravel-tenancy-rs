@@ -369,10 +369,14 @@ async fn jobs_of_deleted_tenants_fail() -> laravel::Result<()> {
 async fn central_restores_the_tenant_of_the_model_it_was_initialized_with() -> laravel::Result<()> {
     let (_directory, app) = setup().await;
     app.scope(async || {
-        let customer = create!(Customer { name: "Initech" }).await?;
+        let customer = create!(Customer {
+            id: "initech",
+            name: "Initech"
+        })
+        .await?;
         // A row of the configured tenant model with the same key.
         create!(laravel_tenancy::Tenant {
-            id: customer.id,
+            id: customer.id.clone(),
             data: laravel::db::Json(serde_json::json!({ "name": "Other" }))
         })
         .await?;
@@ -421,10 +425,14 @@ async fn a_dropped_central_restores_the_tenant_before_queries_run() -> laravel::
 async fn writes_through_another_model_leave_the_current_tenant_alone() -> laravel::Result<()> {
     let (_directory, app) = setup().await;
     app.scope(async || {
-        let customer = create!(Customer { name: "Initech" }).await?;
+        let customer = create!(Customer {
+            id: "initech",
+            name: "Initech"
+        })
+        .await?;
         // A row of the configured tenant model with the same key.
         create!(laravel_tenancy::Tenant {
-            id: customer.id,
+            id: customer.id.clone(),
             data: laravel::db::Json(serde_json::json!({ "name": "Other" }))
         })
         .await?;
@@ -470,10 +478,14 @@ mod app {
 async fn central_restores_an_application_model_named_tenant() -> laravel::Result<()> {
     let (_directory, app) = setup().await;
     app.scope(async || {
-        let tenant = create!(app::Tenant { name: "Initech" }).await?;
+        let tenant = create!(app::Tenant {
+            id: "initech",
+            name: "Initech"
+        })
+        .await?;
         // A row of the crate's `Tenant` with the same key.
         create!(laravel_tenancy::Tenant {
-            id: tenant.id,
+            id: tenant.id.clone(),
             data: laravel::db::Json(serde_json::json!({ "name": "Other" }))
         })
         .await?;
@@ -535,7 +547,11 @@ mod catalog {
 async fn central_restores_a_tenant_through_its_own_finder() -> laravel::Result<()> {
     let (_directory, app) = setup().await;
     app.scope(async || {
-        let customer = create!(Customer { name: "Initech" }).await?;
+        let customer = create!(Customer {
+            id: "initech",
+            name: "Initech"
+        })
+        .await?;
         laravel_tenancy::initialize_by_id::<catalog::Account>(customer.id).await?;
 
         laravel_tenancy::central(async || ()).await?;

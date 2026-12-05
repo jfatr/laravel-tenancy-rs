@@ -39,8 +39,8 @@ async fn only_selects_tenants_from_more_ids_than_sqlite_binds_at_once() -> larav
             })
             .await?;
             // SQLite binds at most 32 766 parameters in one statement.
-            let mut ids: Vec<TenantId> = (1..=32_767).map(TenantId::from_u128).collect();
-            ids.push(tenant.id);
+            let mut ids: Vec<TenantId> = (1..=32_767).map(|n: u32| n.to_string()).collect();
+            ids.push(tenant.id.clone());
             let selected = TenantModelHandle::with_pending::<Tenant>()
                 .only(&ids, false)
                 .await?;
@@ -49,7 +49,10 @@ async fn only_selects_tenants_from_more_ids_than_sqlite_binds_at_once() -> larav
         .await?;
     let (id, selected) = selected;
     assert_eq!(
-        selected.iter().map(|tenant| tenant.id).collect::<Vec<_>>(),
+        selected
+            .iter()
+            .map(|tenant| tenant.id.clone())
+            .collect::<Vec<_>>(),
         vec![id]
     );
     Ok(())

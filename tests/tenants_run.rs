@@ -158,16 +158,16 @@ impl Escape {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
         let me = laravel_tenancy::tenant_id().expect("the process tenant");
         assert!(laravel_tenancy::end().await.is_err(), "end() is refused");
-        assert_eq!(laravel_tenancy::tenant_id(), Some(me));
+        assert_eq!(laravel_tenancy::tenant_id(), Some(me.clone()));
         let tenants = laravel_tenancy::central(async || Tenant::query().get().await).await??;
         let other = tenants.into_iter().find(|tenant| tenant.id != me).unwrap();
         assert!(
             laravel_tenancy::initialize(&other).await.is_err(),
             "initializing another tenant is refused"
         );
-        assert_eq!(laravel_tenancy::tenant_id(), Some(me));
+        assert_eq!(laravel_tenancy::tenant_id(), Some(me.clone()));
         let seen = laravel_tenancy::run(&other, async || laravel_tenancy::tenant_id()).await?;
-        assert_eq!(seen, Some(other.id));
+        assert_eq!(seen, Some(other.id.clone()));
         // Back on the process tenant, an unscoped query still hits its database.
         create!(Note {
             body: format!("escape @ {}", tenant_label())
@@ -195,18 +195,18 @@ impl Fallback {
         assert!(reinitialized.is_err(), "the EndingTenancy listener fails");
         assert_eq!(
             laravel_tenancy::tenant_id(),
-            Some(me),
+            Some(me.clone()),
             "falls back to the process tenant"
         );
 
-        *FAIL_INITIALIZING.lock().unwrap() = Some(me);
+        *FAIL_INITIALIZING.lock().unwrap() = Some(me.clone());
         let reinitialized = laravel_tenancy::reinitialize().await;
         *FAIL_INITIALIZING.lock().unwrap() = None;
         assert!(
             reinitialized.is_err(),
             "reinitialize initializes the tenant again"
         );
-        assert_eq!(laravel_tenancy::tenant_id(), Some(me));
+        assert_eq!(laravel_tenancy::tenant_id(), Some(me.clone()));
 
         let tenants = laravel_tenancy::central(async || Tenant::query().get().await).await??;
         let other = tenants.into_iter().find(|tenant| tenant.id != me).unwrap();
@@ -217,11 +217,11 @@ impl Fallback {
         .await?;
         assert_eq!(
             nested,
-            (Some(other.id), None),
+            (Some(other.id.clone()), None),
             "run inside central returns to central"
         );
 
-        *FAIL_INITIALIZING.lock().unwrap() = Some(other.id);
+        *FAIL_INITIALIZING.lock().unwrap() = Some(other.id.clone());
         let failed = laravel_tenancy::central(async || {
             ENDINGS.lock().unwrap().clear();
             let ran = laravel_tenancy::run(&other, async || ()).await;
@@ -235,7 +235,7 @@ impl Fallback {
             (true, false, None),
             "a failed nested run neither ends the process tenant nor leaves central"
         );
-        assert_eq!(laravel_tenancy::tenant_id(), Some(me));
+        assert_eq!(laravel_tenancy::tenant_id(), Some(me.clone()));
 
         let inside = laravel_tenancy::run(&other, async || {
             FAIL_ENDING.store(true, Ordering::SeqCst);
@@ -246,7 +246,7 @@ impl Fallback {
         .await?;
         assert_eq!(
             inside,
-            (true, Some(other.id)),
+            (true, Some(other.id.clone())),
             "inside run(..), a failed reinitialize falls back to the block's tenant"
         );
 
@@ -267,12 +267,12 @@ impl Fallback {
         .await?;
         assert_eq!(
             leaked,
-            (Some(false), true, Some(other.id)),
+            (Some(false), true, Some(other.id.clone())),
             "central(..) carries no fallback tenant; the run block gets it back"
         );
-        assert_eq!(laravel_tenancy::tenant_id(), Some(me));
+        assert_eq!(laravel_tenancy::tenant_id(), Some(me.clone()));
 
-        *FAIL_INITIALIZING.lock().unwrap() = Some(other.id);
+        *FAIL_INITIALIZING.lock().unwrap() = Some(other.id.clone());
         INITIALIZINGS.lock().unwrap().clear();
         let ran = laravel_tenancy::run(&other, async || ()).await;
         *FAIL_INITIALIZING.lock().unwrap() = None;
@@ -281,7 +281,7 @@ impl Fallback {
             INITIALIZINGS.lock().unwrap().contains(&me),
             "the process tenant is initialized again after a failed run"
         );
-        assert_eq!(laravel_tenancy::tenant_id(), Some(me));
+        assert_eq!(laravel_tenancy::tenant_id(), Some(me.clone()));
         // Under a cap of one, registering another tenant's connection while the process tenant
         // stays current must not close the process tenant's, the default connection.
         let other_current = laravel_tenancy::TenantModel::to_current(&other).unwrap();
@@ -315,7 +315,7 @@ impl EndingWrite {
         let tenants = laravel_tenancy::central(async || Tenant::query().get().await).await??;
         let other = tenants.into_iter().find(|tenant| tenant.id != me).unwrap();
         let after = laravel_tenancy::central(async || {
-            *WRITE_ON_ENDED.lock().unwrap() = Some(other.id);
+            *WRITE_ON_ENDED.lock().unwrap() = Some(other.id.clone());
             let ran = laravel_tenancy::run(&other, async || ()).await;
             *WRITE_ON_ENDED.lock().unwrap() = None;
             (ran.is_ok(), laravel_tenancy::tenant_id())
@@ -346,7 +346,7 @@ impl FallbackWrite {
         let note =
             || laravel_tenancy::current().and_then(|tenant| tenant.internal("note").cloned());
         let seen = laravel_tenancy::run(&other, async || {
-            write_note(other.id, "fresh").await?;
+            write_note(other.id.clone(), "fresh").await?;
             let written = note();
             FAIL_ENDING.store(true, Ordering::SeqCst);
             let reinitialized = laravel_tenancy::reinitialize().await;
@@ -381,7 +381,10 @@ impl NestedFallbackWrite {
         let note =
             || laravel_tenancy::current().and_then(|tenant| tenant.internal("note").cloned());
         let seen = laravel_tenancy::run(&other, async || {
-            laravel_tenancy::run(&other, async || write_note(other.id, "nested").await).await??;
+            laravel_tenancy::run(&other, async || {
+                write_note(other.id.clone(), "nested").await
+            })
+            .await??;
             let written = note();
             FAIL_ENDING.store(true, Ordering::SeqCst);
             let reinitialized = laravel_tenancy::reinitialize().await;
@@ -442,7 +445,7 @@ impl CancelledCentral {
             if completed {
                 break;
             }
-            if seen != Some(other.id) {
+            if seen != Some(other.id.clone()) {
                 lost.push((stop, seen));
             }
         }
@@ -479,12 +482,12 @@ impl RolledBackFallback {
         let seen = laravel_tenancy::run(&other, async || {
             let rolled = central
                 .transaction(async |_| {
-                    write_note(other.id, "uncommitted").await?;
+                    write_note(other.id.clone(), "uncommitted").await?;
                     laravel_tenancy::reinitialize().await?;
                     Err::<(), _>(laravel::abort_with(500, "rolled back"))
                 })
                 .await;
-            let stored = Tenant::find_tenant(other.id)
+            let stored = Tenant::find_tenant(other.id.clone())
                 .await?
                 .and_then(|tenant| tenant.data.0.get("tenancy_note").cloned());
             Ok::<_, laravel::Error>((rolled.unwrap_err().to_string(), stored, note()))
@@ -560,7 +563,7 @@ struct ProcessWrite;
 impl ProcessWrite {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
         let me = laravel_tenancy::tenant_id().expect("the process tenant");
-        write_note(me, "process").await?;
+        write_note(me.clone(), "process").await?;
         let written = context_note();
         FAIL_ENDING.store(true, Ordering::SeqCst);
         let reinitialized = laravel_tenancy::reinitialize().await;
@@ -588,7 +591,7 @@ struct SameKey;
 impl SameKey {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
         let me = laravel_tenancy::tenant_id().expect("the process tenant");
-        let shadow = laravel_tenancy::central(async || Shadow::find_tenant(me).await)
+        let shadow = laravel_tenancy::central(async || Shadow::find_tenant(me.clone()).await)
             .await??
             .expect("the process tenant's row");
         let ran = laravel_tenancy::run(&shadow, async || ()).await;
@@ -608,7 +611,7 @@ impl SameKey {
             laravel_tenancy::tenant_id(),
             notes.is_ok(),
         );
-        if seen != (true, true, Some(me), true) {
+        if seen != (true, true, Some(me.clone()), true) {
             return Err(laravel::abort_with(
                 500,
                 format!("run refused, initialize refused, tenant, notes reachable: {seen:?}"),
@@ -633,7 +636,7 @@ impl FinderRead {
         let other = shadows.into_iter().find(|tenant| tenant.id != me).unwrap();
         let seen = laravel_tenancy::run(&other, async || {
             // Written through the configured model: the context's `Shadow` copy isn't refreshed.
-            write_note(other.id, "finder").await?;
+            write_note(other.id.clone(), "finder").await?;
             let before = context_note();
             INITIALIZINGS.lock().unwrap().clear();
             laravel_tenancy::reinitialize().await?;
@@ -676,9 +679,12 @@ impl FallbackReload {
             reinitialized.is_err()
         };
         let seen = laravel_tenancy::run(&other, async || {
-            laravel_tenancy::run(&process, async || write_note(other.id, "inner").await).await??;
+            laravel_tenancy::run(&process, async || {
+                write_note(other.id.clone(), "inner").await
+            })
+            .await??;
             let inner = (failed_reinitialize().await, context_note());
-            *WRITE_ON_ENDED.lock().unwrap() = Some(other.id);
+            *WRITE_ON_ENDED.lock().unwrap() = Some(other.id.clone());
             let ended = (failed_reinitialize().await, context_note());
             *WRITE_ON_ENDED.lock().unwrap() = None;
             Ok::<_, laravel::Error>((inner, ended))
@@ -726,7 +732,7 @@ impl CancelledReload {
             (timed_out, marked, laravel_tenancy::tenant_id())
         })
         .await?;
-        if seen != (true, false, Some(other.id)) {
+        if seen != (true, false, Some(other.id.clone())) {
             return Err(laravel::abort_with(
                 500,
                 format!("timed out, marked central, tenant: {seen:?}"),
@@ -870,7 +876,7 @@ fn application_with(central_url: &str) -> Application {
         })
         .with_events(|events, _| {
             events.listen(|event: Event<EndingTenancy>| async move {
-                ENDINGS.lock().unwrap().push(event.tenant_id());
+                ENDINGS.lock().unwrap().push(event.tenant_id().to_owned());
                 if FAIL_ENDING.load(Ordering::SeqCst) {
                     return Err(laravel::abort_with(500, "ending fails"));
                 }
@@ -879,7 +885,7 @@ fn application_with(central_url: &str) -> Application {
             events.listen(|event: Event<TenancyEnded>| async move {
                 let write = {
                     let mut target = WRITE_ON_ENDED.lock().unwrap();
-                    if *target == Some(event.tenant_id()) {
+                    if target.as_deref() == Some(event.tenant_id()) {
                         target.take()
                     } else {
                         None
@@ -891,8 +897,11 @@ fn application_with(central_url: &str) -> Application {
                 Ok::<_, laravel::Error>(())
             });
             events.listen(|event: Event<InitializingTenancy>| async move {
-                INITIALIZINGS.lock().unwrap().push(event.tenant_id());
-                if *FAIL_INITIALIZING.lock().unwrap() == Some(event.tenant_id()) {
+                INITIALIZINGS
+                    .lock()
+                    .unwrap()
+                    .push(event.tenant_id().to_owned());
+                if FAIL_INITIALIZING.lock().unwrap().as_deref() == Some(event.tenant_id()) {
                     return Err(laravel::abort_with(500, "initializing fails"));
                 }
                 Ok(())
@@ -986,7 +995,7 @@ async fn scenarios() {
     );
 
     // `--tenants` selects; `--` separates the tenants from the command.
-    let only_acme = acme.id.to_string();
+    let only_acme = acme.id.clone();
     app.command_args([
         "tenants:run",
         "--tenants",
@@ -997,10 +1006,10 @@ async fn scenarios() {
     ])
     .await
     .assert_successful()
-    .assert_error_output_missing(&globex.id.to_string());
+    .assert_error_output_missing(&globex.id.clone());
     assert_eq!(notes(&app, &acme).await.len(), 2);
     assert_eq!(notes(&app, &globex).await.len(), 1);
-    let skip_acme = acme.id.to_string();
+    let skip_acme = acme.id.clone();
     app.command_args([
         "tenants:run",
         "--skip-tenants",
@@ -1109,7 +1118,7 @@ async fn child_logs(app: &Application, acme: &Tenant, globex: &Tenant) {
         .await
         .assert_successful();
     for tenant in [acme, globex] {
-        let directory = tenant_logs().directory(tenant.id);
+        let directory = tenant_logs().directory(&tenant.id);
         let logged: Vec<String> = std::fs::read_dir(&directory)
             .unwrap_or_else(|error| panic!("{}: {error}", directory.display()))
             .flat_map(|file| {
@@ -1190,7 +1199,7 @@ async fn executable_checks(app: &Application, acme: &Tenant, globex: &Tenant) {
         "no tenant ran"
     );
 
-    let acme_id = acme.id.to_string();
+    let acme_id = acme.id.clone();
     run_check(
         "empty-executable",
         &[
@@ -1269,7 +1278,7 @@ async fn in_memory_tenant(app: &Application, acme: &Tenant, globex: &Tenant) {
         })
         .await
         .unwrap();
-    let only_volatile = volatile.id.to_string();
+    let only_volatile = volatile.id.clone();
     app.command_args([
         "tenants:run",
         "--tenants",
@@ -1334,7 +1343,7 @@ async fn refusals_and_central_jobs(app: &Application, acme: &Tenant, globex: &Te
     app.command_args([
         "tenants:run",
         "--tenants",
-        &acme.id.to_string(),
+        &acme.id.clone(),
         "--",
         "notes:central-job",
     ])
