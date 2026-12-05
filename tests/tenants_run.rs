@@ -501,8 +501,8 @@ impl RolledBackFallback {
     }
 }
 
-/// Another tenant model over the `tenants` table, whose fresh finder reads tenancy first, as a
-/// finder that logs the current tenant would.
+/// Another tenant model over the `tenants` table, whose fresh and committed finders read tenancy
+/// first, as a finder that logs the current tenant would.
 #[model(table = "tenants")]
 #[derive(serde::Deserialize)]
 pub struct Shadow {
@@ -527,6 +527,20 @@ impl TenantModel for Shadow {
             .filter(Self::META.key.eq(id))
             .use_write_connection()
             .first()
+            .await
+    }
+
+    async fn find_tenant_committed(id: TenantId) -> laravel::Result<Option<Self>> {
+        let _ = laravel_tenancy::tenant_id();
+        if SLOW_FINDER.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        laravel::db::connection(&laravel_tenancy::database::central_connection_name())?
+            .outside_transaction()
+            .table(Self::META.table)
+            .filter(Self::META.key.eq(id))
+            .use_write_connection()
+            .first::<Self>()
             .await
     }
 }

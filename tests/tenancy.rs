@@ -521,6 +521,13 @@ mod catalog {
                 .map(|customer| serde_json::from_value(serde_json::to_value(customer)?))
                 .transpose()?)
         }
+
+        async fn find_tenant_committed(id: TenantId) -> laravel::Result<Option<Self>> {
+            let customer = super::Customer::find_tenant_committed(id).await?;
+            Ok(customer
+                .map(|customer| serde_json::from_value(serde_json::to_value(customer)?))
+                .transpose()?)
+        }
     }
 }
 

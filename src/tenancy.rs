@@ -30,10 +30,6 @@ const CENTRAL: &str = "tenancy.central";
 /// `tenants:run` subprocess, instead of the process tenant.
 const FALLBACK: &str = "tenancy.fallback";
 
-/// Hidden context key: the tenants with a write through the crate that waits on a transaction's
-/// commit (see [`refresh_current`]).
-const PENDING: &str = "tenancy.pending_writes";
-
 /// The tenant the whole process belongs to, in a `tenants:run` subprocess. Its key never changes;
 /// its attributes follow the writes [`refresh_current`] publishes.
 static PROCESS: OnceLock<RwLock<Snapshot>> = OnceLock::new();
@@ -111,77 +107,17 @@ fn set_model(model: Option<&str>) {
 /// connection's transaction commits first, the read sees only what the central connection
 /// committed, and a write committed later is seen at the next restore.
 ///
-/// While the write waits on a commit, the tenant is marked pending, and a restore inside a
-/// transaction reloads it from the context's own (committed) copy instead of the writer, which
-/// would read the uncommitted row (see [`reload`]). A write that bypasses the crate (a direct
-/// model save) inside the transaction isn't marked, and is still read uncommitted.
-///
 /// # Errors
 /// Returns an error when the current transaction already rolled back.
 pub(crate) async fn refresh_current(id: TenantId, model: &'static str) -> laravel::Result<()> {
     if context::Context::current().is_none() {
         return Ok(());
     }
-    mark_pending(id);
     laravel::db::after_commit(move || async move {
-        forget_pending(id);
         publish_committed(id, model).await;
         Ok(())
     })
     .await
-}
-
-fn pending() -> Vec<TenantId> {
-    context::get_hidden(PENDING).unwrap_or_default()
-}
-
-fn mark_pending(id: TenantId) {
-    let mut ids = pending();
-    if !ids.contains(&id) {
-        ids.push(id);
-        context::add_hidden(PENDING, &ids);
-    }
-}
-
-fn forget_pending(id: TenantId) {
-    let mut ids = pending();
-    if ids.contains(&id) {
-        ids.retain(|pending| *pending != id);
-        if ids.is_empty() {
-            context::forget_hidden(PENDING);
-        } else {
-            context::add_hidden(PENDING, &ids);
-        }
-    }
-}
-
-/// Whether a transaction is open, on any connection: an `after_commit` callback that runs right
-/// away means none is (the no-op stays registered until the transaction ends otherwise).
-async fn in_transaction() -> laravel::Result<bool> {
-    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let flag = ran.clone();
-    laravel::db::after_commit(move || async move {
-        flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    })
-    .await?;
-    Ok(!ran.load(std::sync::atomic::Ordering::SeqCst))
-}
-
-/// Whether the tenant with key `id` has a write through the crate waiting on an open
-/// transaction. A mark no transaction holds any more (its transaction or savepoint rolled back,
-/// or it was copied into a job) is forgotten at the first check outside a transaction; inside a
-/// later transaction it still counts until then, so such a restore uses the context's copy,
-/// which misses only writes made outside the crate.
-async fn awaits_commit(id: TenantId) -> laravel::Result<bool> {
-    if !pending().contains(&id) {
-        return Ok(false);
-    }
-    if in_transaction().await? {
-        return Ok(true);
-    }
-    forget_pending(id);
-    Ok(false)
 }
 
 /// Read the committed row of the tenant with key `id` through its model and publish it. A lookup
@@ -837,9 +773,10 @@ impl Drop for Restore {
 /// The snapshot's tenant as the database's writer holds it now, read with the model it was
 /// initialized with, so writes made since the snapshot are kept. The snapshot's own copy when
 /// that model isn't known in this process (the tenant came from [`initialize_current`]), when
-/// the tenant was deleted meanwhile, or when the lookup fails, with the lookup's error. Also the
-/// snapshot's copy while a write of the tenant through the crate waits on an open transaction:
-/// the writer would read the uncommitted row, and the write is published once it commits.
+/// the tenant was deleted meanwhile, or when the lookup fails, with the lookup's error. The lookup
+/// reads outside any open transaction (see [`TenantModel::find_tenant_committed`]), so a restore never
+/// picks up a row that may still roll back; the context's own uncommitted writes reach it when
+/// they commit ([`refresh_current`]).
 async fn reload(snapshot: &Snapshot) -> (CurrentTenant, laravel::Result<()>) {
     let Some(model) = snapshot
         .model
@@ -848,12 +785,7 @@ async fn reload(snapshot: &Snapshot) -> (CurrentTenant, laravel::Result<()>) {
     else {
         return (snapshot.tenant.clone(), Ok(()));
     };
-    match awaits_commit(snapshot.tenant.id).await {
-        Ok(false) => {}
-        Ok(true) => return (snapshot.tenant.clone(), Ok(())),
-        Err(error) => return (snapshot.tenant.clone(), Err(error)),
-    }
-    match model.find_fresh(snapshot.tenant.id).await {
+    match model.find_committed(snapshot.tenant.id).await {
         Ok(Some(fresh)) => (fresh, Ok(())),
         Ok(None) => (snapshot.tenant.clone(), Ok(())),
         Err(error) => (snapshot.tenant.clone(), Err(error)),

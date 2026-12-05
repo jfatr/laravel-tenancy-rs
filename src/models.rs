@@ -61,12 +61,12 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
     }
 
     /// Find a tenant by key on the central connection's writer, so rows written in this context
-    /// are seen even with a read replica. The tenancy context reloads the tenant it restores
-    /// with it ([`central`](crate::central), [`run`](crate::run),
-    /// [`reinitialize`](crate::reinitialize)).
+    /// are seen even with a read replica. The tenancy context publishes a tenant's committed
+    /// writes with it ([`set_config`](crate::tenant_config::set_config) and other writes through
+    /// the crate), after the transaction commits.
     ///
     /// A model that overrides [`find_tenant`](Self::find_tenant) must override this too, reading
-    /// the same rows on the writer (`use_write_connection()` on its query); otherwise the reload
+    /// the same rows on the writer (`use_write_connection()` on its query); otherwise the lookup
     /// looks for the tenant through [`central_query`](Self::central_query).
     ///
     /// # Errors
@@ -79,6 +79,44 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
                 .filter(Self::META.key.eq(id))
                 .use_write_connection()
                 .first()
+                .await
+        }
+    }
+
+    /// Find a tenant by key as the central connection has committed it: on the writer (so a read
+    /// replica's lag doesn't hide recent writes) and outside any transaction open in this task
+    /// ([`outside_transaction`](laravel::db::AnyConnection::outside_transaction)), so a row that
+    /// may still roll back is never read. The tenancy context reloads the tenant it restores with
+    /// it ([`central`](crate::central), [`run`](crate::run),
+    /// [`reinitialize`](crate::reinitialize)); when it finds nothing, the context reads
+    /// [`find_tenant_fresh`](Self::find_tenant_fresh) instead (a tenant created in a transaction
+    /// still open is then read as that transaction holds it).
+    ///
+    /// The default reads the model's table ([`Model::META`]) directly, so it doesn't apply what
+    /// [`query`](Self::query) adds (global scopes, eager loads, another table, view or
+    /// connection). A model whose `query` changes which rows it reads, or that overrides
+    /// [`find_tenant`](Self::find_tenant), must override this too, and read the same rows on the
+    /// writer outside the transaction, as the default does.
+    ///
+    /// The read takes a second pooled connection while a transaction holds one. In laravel-rust's
+    /// test mode every pool has one connection: on SQLite, which has no separate pool for reads
+    /// outside a transaction, a restore inside a transaction open on the central connection waits
+    /// for that connection until the pool's acquire timeout and then fails; on a pinned
+    /// (non-SQLite) test connection the outside read never sees the test's rows, so the context
+    /// falls back to [`find_tenant_fresh`](Self::find_tenant_fresh).
+    ///
+    /// # Errors
+    /// Returns database errors unchanged.
+    fn find_tenant_committed(
+        id: TenantId,
+    ) -> impl Future<Output = laravel::Result<Option<Self>>> + Send {
+        async move {
+            laravel::db::connection(&TenancyConfig::current().database.central_connection_name())?
+                .outside_transaction()
+                .table(Self::META.table)
+                .filter(Self::META.key.eq(id))
+                .use_write_connection()
+                .first::<Self>()
                 .await
         }
     }
@@ -184,6 +222,7 @@ pub struct TenantModelHandle {
     type_id: &'static str,
     find: fn(TenantId) -> Found,
     find_fresh: fn(TenantId) -> Found,
+    find_committed: fn(TenantId) -> Found,
     find_by: fn(String, String) -> Found,
     /// Every tenant, or only the listed ones, with or without pending tenants, in key order.
     all: fn(bool, Option<Vec<TenantId>>) -> FoundAll,
@@ -254,6 +293,12 @@ impl TenantModelHandle {
             find_fresh: |id| {
                 Box::pin(async move {
                     let tenant = T::find_tenant_fresh(id).await?;
+                    Ok(tenant.map(|tenant| tenant.to_current()).transpose()?)
+                })
+            },
+            find_committed: |id| {
+                Box::pin(async move {
+                    let tenant = T::find_tenant_committed(id).await?;
                     Ok(tenant.map(|tenant| tenant.to_current()).transpose()?)
                 })
             },
@@ -333,6 +378,18 @@ impl TenantModelHandle {
     /// connection's writer, so a write made just before is seen even with read replicas.
     pub(crate) async fn find_fresh(&self, id: TenantId) -> laravel::Result<Option<CurrentTenant>> {
         (self.find_fresh)(id).await
+    }
+
+    /// [`TenantModel::find_tenant_committed`] of the handle's model, or
+    /// [`find_fresh`](Self::find_fresh) when it finds nothing.
+    pub(crate) async fn find_committed(
+        &self,
+        id: TenantId,
+    ) -> laravel::Result<Option<CurrentTenant>> {
+        match (self.find_committed)(id).await? {
+            Some(tenant) => Ok(Some(tenant)),
+            None => self.find_fresh(id).await,
+        }
     }
 
     /// Find a tenant by another column, such as a slug (`tenant_model_column`).
