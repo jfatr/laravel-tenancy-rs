@@ -15,13 +15,14 @@ use laravel::{
     Application,
     console::{Console, clap, command},
     db::Json,
-    model::{create, model},
+    model::{Model, create, model},
     queue::{IntoMiddleware, Queueable, job},
     testing::MakesConsoleRequests,
     time::Timestamp,
 };
 use laravel_tenancy::{
-    EndingTenancy, InitializeTenancyForJob, InitializingTenancy, TenancyConfig, Tenant, TenantId,
+    EndingTenancy, InitializeTenancyForJob, InitializingTenancy, TenancyConfig, TenancyEnded,
+    Tenant, TenantId, TenantModel,
     commands::{RUN_EXECUTABLE_ENV, RUN_TENANT_ENV, TenantCommand},
     database::{DatabaseTenancyBootstrapper, DatabaseTenancyConfig},
     lifecycle::{PipelineStep, Pipelines},
@@ -41,6 +42,8 @@ static FAIL_ENDING: AtomicBool = AtomicBool::new(false);
 static FAIL_INITIALIZING: Mutex<Option<TenantId>> = Mutex::new(None);
 static ENDINGS: Mutex<Vec<TenantId>> = Mutex::new(Vec::new());
 static INITIALIZINGS: Mutex<Vec<TenantId>> = Mutex::new(Vec::new());
+/// The tenant whose `TenancyEnded` listener writes an internal attribute of that same tenant.
+static WRITE_ON_ENDED: Mutex<Option<TenantId>> = Mutex::new(None);
 /// What each `CentralProbe` run saw, in the child.
 static PROBES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -287,6 +290,214 @@ impl Fallback {
     }
 }
 
+/// Write an internal attribute of `tenant` through the configured model, as `set_config` does.
+async fn write_note(tenant: TenantId, note: &str) -> laravel::Result<()> {
+    let mut values = serde_json::Map::new();
+    values.insert("tenancy_note".into(), serde_json::json!(note));
+    TenancyConfig::current_or_default()
+        .model
+        .write_internal(tenant, values)
+        .await?;
+    Ok(())
+}
+
+/// A nested `run` inside `central(..)` whose tenant is written while it ends returns to central.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:ending-write")]
+struct EndingWrite;
+
+#[command]
+impl EndingWrite {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let me = laravel_tenancy::tenant_id().expect("the process tenant");
+        let tenants = laravel_tenancy::central(async || Tenant::query().get().await).await??;
+        let other = tenants.into_iter().find(|tenant| tenant.id != me).unwrap();
+        let after = laravel_tenancy::central(async || {
+            *WRITE_ON_ENDED.lock().unwrap() = Some(other.id);
+            let ran = laravel_tenancy::run(&other, async || ()).await;
+            *WRITE_ON_ENDED.lock().unwrap() = None;
+            (ran.is_ok(), laravel_tenancy::tenant_id())
+        })
+        .await?;
+        if after != (true, None) {
+            return Err(laravel::abort_with(
+                500,
+                format!("inside central after the nested run: {after:?}, process tenant {me}"),
+            ));
+        }
+        console.line("ending write ok");
+        Ok(())
+    }
+}
+
+/// A failed `reinitialize` inside `run(..)` falls back to the block's tenant as last written.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:fallback-write")]
+struct FallbackWrite;
+
+#[command]
+impl FallbackWrite {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let me = laravel_tenancy::tenant_id().expect("the process tenant");
+        let tenants = laravel_tenancy::central(async || Tenant::query().get().await).await??;
+        let other = tenants.into_iter().find(|tenant| tenant.id != me).unwrap();
+        let note =
+            || laravel_tenancy::current().and_then(|tenant| tenant.internal("note").cloned());
+        let seen = laravel_tenancy::run(&other, async || {
+            write_note(other.id, "fresh").await?;
+            let written = note();
+            FAIL_ENDING.store(true, Ordering::SeqCst);
+            let reinitialized = laravel_tenancy::reinitialize().await;
+            FAIL_ENDING.store(false, Ordering::SeqCst);
+            Ok::<_, laravel::Error>((written, reinitialized.is_err(), note()))
+        })
+        .await??;
+        let fresh = Some(serde_json::json!("fresh"));
+        if seen != (fresh.clone(), true, fresh) {
+            return Err(laravel::abort_with(
+                500,
+                format!("written, reinitialize failed, after the fallback: {seen:?}"),
+            ));
+        }
+        console.line("fallback write ok");
+        Ok(())
+    }
+}
+
+/// Another tenant model over the `tenants` table, whose fresh finder reads tenancy first, as a
+/// finder that logs the current tenant would.
+#[model(table = "tenants")]
+#[derive(serde::Deserialize)]
+pub struct Shadow {
+    pub id: TenantId,
+    pub data: Json<serde_json::Value>,
+    pub pending_since: Option<Timestamp>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl TenantModel for Shadow {
+    fn query() -> laravel::db::Builder<Self> {
+        Self::query()
+    }
+
+    async fn find_tenant_fresh(id: TenantId) -> laravel::Result<Option<Self>> {
+        let _ = laravel_tenancy::tenant_id();
+        Self::central_query()
+            .filter(Self::META.key.eq(id))
+            .use_write_connection()
+            .first()
+            .await
+    }
+}
+
+/// The note the current tenant's context copy carries.
+fn context_note() -> Option<serde_json::Value> {
+    laravel_tenancy::current().and_then(|tenant| tenant.internal("note").cloned())
+}
+
+/// A write to the process tenant reaches the process copy, which a failed `reinitialize` outside
+/// any block falls back to.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:process-write")]
+struct ProcessWrite;
+
+#[command]
+impl ProcessWrite {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let me = laravel_tenancy::tenant_id().expect("the process tenant");
+        write_note(me, "process").await?;
+        let written = context_note();
+        FAIL_ENDING.store(true, Ordering::SeqCst);
+        let reinitialized = laravel_tenancy::reinitialize().await;
+        FAIL_ENDING.store(false, Ordering::SeqCst);
+        let seen = (written, reinitialized.is_err(), context_note());
+        let process = Some(serde_json::json!("process"));
+        if seen != (process.clone(), true, process) {
+            return Err(laravel::abort_with(
+                500,
+                format!("written, reinitialize failed, after the fallback: {seen:?}"),
+            ));
+        }
+        console.line("process write ok");
+        Ok(())
+    }
+}
+
+/// Another model's row with the process tenant's key is refused, and the process's default
+/// connection still reaches the process tenant's database.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:same-key")]
+struct SameKey;
+
+#[command]
+impl SameKey {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let me = laravel_tenancy::tenant_id().expect("the process tenant");
+        let shadow = laravel_tenancy::central(async || Shadow::find_tenant(me).await)
+            .await??
+            .expect("the process tenant's row");
+        let ran = laravel_tenancy::run(&shadow, async || ()).await;
+        let initialized = laravel_tenancy::initialize(&shadow).await;
+        let refused = |result: &laravel::Result<()>| {
+            result.as_ref().is_err_and(|error| {
+                matches!(
+                    error.downcast_ref::<laravel_tenancy::Error>(),
+                    Some(laravel_tenancy::Error::Unsupported(_))
+                )
+            })
+        };
+        let notes = Note::query().count().await;
+        let seen = (
+            refused(&ran),
+            refused(&initialized),
+            laravel_tenancy::tenant_id(),
+            notes.is_ok(),
+        );
+        if seen != (true, true, Some(me), true) {
+            return Err(laravel::abort_with(
+                500,
+                format!("run refused, initialize refused, tenant, notes reachable: {seen:?}"),
+            ));
+        }
+        console.line("same key ok");
+        Ok(())
+    }
+}
+
+/// `reinitialize` inside `run(..)` initializes the tenant again from the database, even when its
+/// model's fresh finder reads tenancy while the context is between two tenants.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:finder-read")]
+struct FinderRead;
+
+#[command]
+impl FinderRead {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let me = laravel_tenancy::tenant_id().expect("the process tenant");
+        let shadows = laravel_tenancy::central(async || Shadow::query().get().await).await??;
+        let other = shadows.into_iter().find(|tenant| tenant.id != me).unwrap();
+        let seen = laravel_tenancy::run(&other, async || {
+            // Written through the configured model: the context's `Shadow` copy isn't refreshed.
+            write_note(other.id, "finder").await?;
+            let before = context_note();
+            INITIALIZINGS.lock().unwrap().clear();
+            laravel_tenancy::reinitialize().await?;
+            let initialized = INITIALIZINGS.lock().unwrap().contains(&other.id);
+            Ok::<_, laravel::Error>((before, initialized, context_note()))
+        })
+        .await??;
+        if !seen.1 || seen.2 != Some(serde_json::json!("finder")) || seen.0 == seen.2 {
+            return Err(laravel::abort_with(
+                500,
+                format!("before, initialized again, after: {seen:?}"),
+            ));
+        }
+        console.line("finder read ok");
+        Ok(())
+    }
+}
+
 /// A job dispatched centrally: in a tenant subprocess it must still run central, on the central
 /// database (which has no `notes` table).
 #[derive(Queueable)]
@@ -406,6 +617,11 @@ fn application_with(central_url: &str) -> Application {
                 .add::<Escape>()
                 .add::<Fallback>()
                 .add::<CentralJob>()
+                .add::<EndingWrite>()
+                .add::<FallbackWrite>()
+                .add::<ProcessWrite>()
+                .add::<SameKey>()
+                .add::<FinderRead>()
                 .add::<LogLine>();
         })
         .with_events(|events, _| {
@@ -415,6 +631,20 @@ fn application_with(central_url: &str) -> Application {
                     return Err(laravel::abort_with(500, "ending fails"));
                 }
                 Ok(())
+            });
+            events.listen(|event: Event<TenancyEnded>| async move {
+                let write = {
+                    let mut target = WRITE_ON_ENDED.lock().unwrap();
+                    if *target == Some(event.tenant_id()) {
+                        target.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(tenant) = write {
+                    write_note(tenant, "written while ending").await?;
+                }
+                Ok::<_, laravel::Error>(())
             });
             events.listen(|event: Event<InitializingTenancy>| async move {
                 INITIALIZINGS.lock().unwrap().push(event.tenant_id());
@@ -577,6 +807,33 @@ async fn scenarios() {
     .assert_successful();
 
     refusals_and_central_jobs(&app, &acme, &globex).await;
+
+    // Writes to the tenant of a nested block keep the context where the block leaves it.
+    let ending_write = app
+        .command_args([
+            "tenants:run",
+            "--tenants",
+            &only_acme,
+            "--",
+            "notes:ending-write",
+        ])
+        .await;
+    let fallback_write = app
+        .command_args([
+            "tenants:run",
+            "--tenants",
+            &only_acme,
+            "--",
+            "notes:fallback-write",
+        ])
+        .await;
+    ending_write.assert_successful();
+    fallback_write.assert_successful();
+    for command in ["notes:process-write", "notes:same-key", "notes:finder-read"] {
+        app.command_args(["tenants:run", "--tenants", &only_acme, "--", command])
+            .await
+            .assert_successful();
+    }
 
     // An unknown command fails in the child with clap's status.
     app.command_args(["tenants:run", "--tenants", &only_acme, "--", "nope"])

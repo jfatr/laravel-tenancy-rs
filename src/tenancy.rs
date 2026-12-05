@@ -12,7 +12,7 @@ use crate::{
 };
 use laravel::context;
 use serde_json::{Map, Value};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, PoisonError, RwLock};
 
 /// Hidden context key holding the current tenant.
 const TENANT: &str = "tenancy.tenant";
@@ -30,8 +30,9 @@ const CENTRAL: &str = "tenancy.central";
 /// `tenants:run` subprocess, instead of the process tenant.
 const FALLBACK: &str = "tenancy.fallback";
 
-/// The tenant the whole process belongs to, in a `tenants:run` subprocess.
-static PROCESS: OnceLock<Snapshot> = OnceLock::new();
+/// The tenant the whole process belongs to, in a `tenants:run` subprocess. Its key never changes;
+/// its attributes follow the writes [`refresh_current`] publishes.
+static PROCESS: OnceLock<RwLock<Snapshot>> = OnceLock::new();
 /// The lease on the process tenant's connection, which is the application's default connection
 /// for the whole process: the connection cap must never close it, as no scope reopens it.
 static PROCESS_LEASE: OnceLock<Option<crate::database::ConnectionLease>> = OnceLock::new();
@@ -93,32 +94,86 @@ fn set_model(model: Option<&str>) {
     }
 }
 
-/// Replace the context's copy of the current tenant when its attributes were just written
-/// through the model whose type path is `model` and it is current as that model. A tenant a live
-/// [`run`] or [`central`] will restore is reloaded from the database then, so it needs no copy
-/// here. Does nothing outside the application.
-pub(crate) fn refresh_current(tenant: &CurrentTenant, model: &str) {
+/// Publish a tenant's attributes, just written through the model whose type path is `model`, to
+/// every copy a context can show for that tenant: the current tenant, the tenant a scoped block
+/// falls back to, and the process tenant of a `tenants:run` subprocess, each when it is that
+/// tenant as that model. A tenant a live [`run`] or [`central`] will restore is reloaded from the
+/// database then, so it needs no copy here. Does nothing outside the application.
+///
+/// The copies change once the write commits: right away outside a transaction, after the
+/// outermost transaction commits otherwise, and never when it rolls back. That transaction is the
+/// innermost one of any connection (laravel-rust has no hook per connection), so a central write
+/// inside a tenant connection's transaction that later rolls back leaves the copies as they were
+/// until the next restore.
+///
+/// # Errors
+/// Returns an error when the current transaction already rolled back.
+pub(crate) async fn refresh_current(
+    tenant: CurrentTenant,
+    model: &'static str,
+) -> laravel::Result<()> {
+    if context::Context::current().is_none() {
+        return Ok(());
+    }
+    laravel::db::after_commit(move || async move {
+        refresh_now(&tenant, model);
+        Ok(())
+    })
+    .await
+}
+
+/// [`refresh_current`] once the write committed. Only the stored copies change, never the
+/// lifecycle marks, so a context that left the process tenant stays central.
+fn refresh_now(tenant: &CurrentTenant, model: &str) {
     if context::Context::current().is_none() {
         return;
     }
-    adopt();
     if is_current(tenant.id, Some(model)) {
-        set_tenant(tenant);
+        context::add_hidden(TENANT, tenant);
+    }
+    if let Some(mut fallback) = context::get_hidden::<Snapshot>(FALLBACK)
+        && matches(&fallback, tenant.id, Some(model))
+    {
+        fallback.tenant = tenant.clone();
+        context::add_hidden(FALLBACK, &fallback);
+    }
+    if let Some(process) = PROCESS.get() {
+        let mut process = process.write().unwrap_or_else(PoisonError::into_inner);
+        if matches(&process, tenant.id, Some(model)) {
+            process.tenant = tenant.clone();
+        }
+    }
+}
+
+/// The process tenant's snapshot, in a `tenants:run` subprocess.
+fn process_snapshot() -> Option<Snapshot> {
+    PROCESS.get().map(|process| {
+        process
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    })
+}
+
+/// Whether `snapshot` holds the tenant with key `id` of the model whose type path is `model`. A
+/// model either side doesn't know (a tenant made current with [`initialize_current`]) matches any
+/// model; a path two model types share matches none.
+fn matches(snapshot: &Snapshot, id: TenantId, model: Option<&str>) -> bool {
+    snapshot.tenant.id == id && models_match(snapshot.model.as_deref(), model)
+}
+
+fn models_match(current: Option<&str>, model: Option<&str>) -> bool {
+    match (current, model) {
+        (Some(current), Some(model)) => current == model && !TenantModelHandle::is_ambiguous(model),
+        _ => true,
     }
 }
 
 /// Whether the context stores the tenant with key `id` of the model whose type path is `model`,
-/// so a row of that model may be copied into the context. A model either side doesn't know (a
-/// tenant made current with [`initialize_current`]) matches any model; a path two model types
-/// share matches none.
+/// so a row of that model may be copied into the context, by the rule of [`matches`].
 fn is_current(id: TenantId, model: Option<&str>) -> bool {
     stored().is_some_and(|current| current.id == id)
-        && match (context::get_hidden::<String>(MODEL), model) {
-            (Some(current), Some(model)) => {
-                current == model && !TenantModelHandle::is_ambiguous(model)
-            }
-            _ => true,
-        }
+        && models_match(context::get_hidden::<String>(MODEL).as_deref(), model)
 }
 
 /// Whether making `tenant` of the model whose type path is `model` current changes nothing. Under
@@ -162,14 +217,12 @@ fn left_process_tenant() -> bool {
 /// Inside a scoped block ([`run`]) a context that lost its tenant through a failure adopts the
 /// block's tenant instead, whose connection the block's queries use.
 pub(crate) fn adopt() {
-    if let Some(process) = PROCESS.get()
+    if PROCESS.get().is_some()
         && context::get_hidden::<Value>(TENANT).is_none()
         && context::get_hidden::<bool>(CENTRAL).is_none()
+        && let Some(snapshot) = context::get_hidden::<Snapshot>(FALLBACK).or_else(process_snapshot)
     {
-        match context::get_hidden::<Snapshot>(FALLBACK) {
-            Some(fallback) => fallback.apply(),
-            None => process.apply(),
-        }
+        snapshot.apply();
     }
 }
 
@@ -214,7 +267,7 @@ pub(crate) async fn boot_process_tenant(id: TenantId) -> laravel::Result<()> {
         .ok_or(Error::TenantCouldNotBeIdentifiedById(id))?;
     initialize_context(tenant, Some(model.type_id())).await?;
     let snapshot = Snapshot::current().ok_or(Error::NotInitialized)?;
-    if PROCESS.set(snapshot).is_err() {
+    if PROCESS.set(RwLock::new(snapshot)).is_err() {
         return Err(Error::Unsupported("a process tenant is already set").into());
     }
     if let Some(connection) = crate::database::tenant_connection_name() {
@@ -264,7 +317,7 @@ pub(crate) fn current_id() -> Option<TenantId> {
         return Some(tenant.id);
     }
     // The same conditions as `adopt`.
-    let process = PROCESS.get()?;
+    let process = process_snapshot()?;
     if context::get_hidden::<Value>(TENANT).is_some()
         || context::get_hidden::<bool>(CENTRAL).is_some()
     {
@@ -341,7 +394,8 @@ pub async fn find<T: TenantModel>(id: TenantId) -> laravel::Result<Option<T>> {
 /// # Errors
 /// Returns serialization, bootstrapper and listener errors. When a bootstrapper fails, those
 /// that ran are reverted and the context becomes central. Returns [`Error::Unsupported`] for
-/// another tenant in a `tenants:run` subprocess.
+/// another tenant in a `tenants:run` subprocess, or for a tenant of another model with the
+/// process tenant's key (the process's default connection is that key's).
 ///
 /// # Panics
 /// Panics outside the application.
@@ -363,7 +417,7 @@ async fn initialize_model<T: TenantModel>(tenant: &T) -> laravel::Result<()> {
 /// process tenant: the process-wide default connection stays the tenant's, so plain queries
 /// would hit the wrong database. [`run`] and [`central`] scope their queries instead.
 fn process_guard(target: Option<TenantId>, refusal: &'static str) -> laravel::Result<()> {
-    match PROCESS.get() {
+    match process_snapshot() {
         Some(process) if target != Some(process.tenant.id) => {
             Err(Error::Unsupported(refusal).into())
         }
@@ -373,6 +427,8 @@ fn process_guard(target: Option<TenantId>, refusal: &'static str) -> laravel::Re
 
 const OTHER_TENANT: &str = "initializing another tenant in a tenants:run subprocess, whose \
     whole process belongs to its tenant; use run(..), which scopes its queries";
+const SAME_KEY_OTHER_MODEL: &str = "initializing a tenant of another model with the process \
+    tenant's key in a tenants:run subprocess, whose default connection is that key's";
 const END: &str = "end() in a tenants:run subprocess, whose whole process belongs to its \
     tenant; use central(..), which scopes its queries";
 
@@ -410,6 +466,14 @@ pub(crate) async fn initialize_context(
 ) -> laravel::Result<()> {
     if is_unchanged(&tenant, model) {
         return Ok(());
+    }
+    if let Some(process) = process_snapshot()
+        && tenant.id == process.tenant.id
+        && !matches(&process, tenant.id, model)
+        // Under a path two model types share, the process tenant's own copy still matches.
+        && !(model.is_some() && process.model.as_deref() == model && process.tenant == tenant)
+    {
+        return Err(Error::Unsupported(SAME_KEY_OTHER_MODEL).into());
     }
     // Ending the current tenant may fail (a listener); the new tenant is initialized anyway, so
     // callers such as `run`'s restore never stay central, and the error is returned at the end.
@@ -577,7 +641,7 @@ pub async fn reinitialize() -> laravel::Result<()> {
     // Reloaded after the end, so a write by an ending listener is kept, and while the guard is
     // armed, so a cancelled reload still puts the tenant back.
     let reloaded = match guard.tenant() {
-        Some(previous) => Some(reload(previous).await),
+        Some(previous) => Some(reload_between(previous).await),
         None => None,
     };
     match (guard.disarm(), reloaded) {
@@ -684,6 +748,22 @@ async fn reload(snapshot: &Snapshot) -> (CurrentTenant, laravel::Result<()>) {
     }
 }
 
+/// [`reload`] between ending a tenant and initializing the next: in a `tenants:run` subprocess the
+/// empty context is marked central meanwhile, so a tenancy read inside the model's finder doesn't
+/// adopt the process (or a block's) tenant. The mark is dropped again on every result, so a
+/// failure afterwards falls back as it does elsewhere.
+async fn reload_between(snapshot: &Snapshot) -> (CurrentTenant, laravel::Result<()>) {
+    let mark = PROCESS.get().is_some() && !left_process_tenant();
+    if mark {
+        leave_process_tenant();
+    }
+    let reloaded = reload(snapshot).await;
+    if mark {
+        context::forget_hidden(CENTRAL);
+    }
+    reloaded
+}
+
 /// Put back the tenant (or the central context) `guard` saved, after a scoped helper.
 async fn restore(guard: Restore) -> laravel::Result<()> {
     if let Some(previous) = guard.tenant() {
@@ -714,7 +794,7 @@ async fn restore(guard: Restore) -> laravel::Result<()> {
 async fn reinstate(guard: Restore) -> laravel::Result<()> {
     let ended = Box::pin(end_context()).await;
     let reloaded = match guard.tenant() {
-        Some(previous) => Some(reload(previous).await),
+        Some(previous) => Some(reload_between(previous).await),
         None => None,
     };
     match (guard.disarm(), reloaded) {
@@ -947,7 +1027,7 @@ mod tests {
                 attributes: serde_json::json!({ "name": "Other" }),
                 ..copy.clone()
             };
-            refresh_current(&other, AMBIGUOUS);
+            refresh_current(other.clone(), AMBIGUOUS).await?;
             assert_eq!(current(), Some(copy.clone()));
 
             initialize_context(other.clone(), Some(AMBIGUOUS)).await?;

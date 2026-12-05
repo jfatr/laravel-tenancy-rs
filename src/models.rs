@@ -286,7 +286,8 @@ impl TenantModelHandle {
                         .ok_or(Error::TenantCouldNotBeIdentifiedById(id))?;
                     tenant.write_internal(values).await?;
                     let tenant = tenant.to_current()?;
-                    crate::tenancy::refresh_current(&tenant, std::any::type_name::<T>());
+                    crate::tenancy::refresh_current(tenant.clone(), std::any::type_name::<T>())
+                        .await?;
                     Ok(tenant)
                 })
             },
@@ -329,8 +330,8 @@ impl TenantModelHandle {
         (self.find)(id).await
     }
 
-    /// [`find`](Self::find) inside a transaction on the central connection, so its reads go to
-    /// the writer and a write made just before is seen even with read replicas.
+    /// [`TenantModel::find_tenant_fresh`] of the handle's model: the tenant read on the central
+    /// connection's writer, so a write made just before is seen even with read replicas.
     pub(crate) async fn find_fresh(&self, id: TenantId) -> laravel::Result<Option<CurrentTenant>> {
         (self.find_fresh)(id).await
     }

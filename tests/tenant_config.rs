@@ -483,3 +483,27 @@ async fn writes_made_without_the_tenancy_api_survive_the_restore() -> laravel::R
     })
     .await
 }
+
+#[laravel::test]
+async fn a_rolled_back_write_is_not_seen_by_the_context() -> laravel::Result<()> {
+    let (_directory, app, acme, _) = setup().await;
+    app.scope(async || {
+        laravel_tenancy::initialize(&acme).await?;
+        let central =
+            laravel::db::connection(&laravel_tenancy::database::central_connection_name())?;
+
+        let saved = central
+            .transaction(async |_| {
+                tenant_config::set_config::<Mail>(acme.id, json!({ "port": 2525 })).await?;
+                Err::<(), _>(laravel::abort_with(500, "rolled back"))
+            })
+            .await;
+
+        assert!(saved.is_err());
+        let stored = Tenant::find_tenant(acme.id).await?.unwrap();
+        assert!(stored.data.0.get("tenancy_config_mail").is_none());
+        assert_eq!(tenant_config::config::<Mail>()?.port, 587);
+        Ok(())
+    })
+    .await
+}
