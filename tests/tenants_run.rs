@@ -401,6 +401,106 @@ impl NestedFallbackWrite {
     }
 }
 
+/// `central(..)` inside `run(..)`, dropped (as a timeout would) at each point it waits after its
+/// callback ran, leaves the block's tenant current.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:cancelled-central")]
+struct CancelledCentral;
+
+#[command]
+impl CancelledCentral {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        use std::task::Poll;
+        let me = laravel_tenancy::tenant_id().expect("the process tenant");
+        let tenants = laravel_tenancy::central(async || Tenant::query().get().await).await??;
+        let other = tenants.into_iter().find(|tenant| tenant.id != me).unwrap();
+        let mut lost = Vec::new();
+        for stop in 1..=16_usize {
+            let (completed, seen) = laravel_tenancy::run(&other, async || {
+                let finished = AtomicBool::new(false);
+                let mut call = Box::pin(laravel_tenancy::central(|| async {
+                    finished.store(true, Ordering::SeqCst);
+                }));
+                let mut waits = 0_usize;
+                let completed = std::future::poll_fn(|cx| match call.as_mut().poll(cx) {
+                    Poll::Ready(_) => Poll::Ready(true),
+                    Poll::Pending if finished.load(Ordering::SeqCst) => {
+                        waits += 1;
+                        if waits >= stop {
+                            Poll::Ready(false)
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                    Poll::Pending => Poll::Pending,
+                })
+                .await;
+                drop(call);
+                (completed, laravel_tenancy::tenant_id())
+            })
+            .await?;
+            if completed {
+                break;
+            }
+            if seen != Some(other.id) {
+                lost.push((stop, seen));
+            }
+        }
+        if !lost.is_empty() {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "tenant after dropping central at wait n: {lost:?}, block tenant {}",
+                    other.id
+                ),
+            ));
+        }
+        console.line("cancelled central ok");
+        Ok(())
+    }
+}
+
+/// `reinitialize` inside a central transaction that rolls back leaves the block's tenant as
+/// committed, not as the transaction wrote it.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:rolled-back-fallback")]
+struct RolledBackFallback;
+
+#[command]
+impl RolledBackFallback {
+    async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+        let me = laravel_tenancy::tenant_id().expect("the process tenant");
+        let tenants = laravel_tenancy::central(async || Tenant::query().get().await).await??;
+        let other = tenants.into_iter().find(|tenant| tenant.id != me).unwrap();
+        let central =
+            laravel::db::connection(&laravel_tenancy::database::central_connection_name())?;
+        let note =
+            || laravel_tenancy::current().and_then(|tenant| tenant.internal("note").cloned());
+        let seen = laravel_tenancy::run(&other, async || {
+            let rolled = central
+                .transaction(async |_| {
+                    write_note(other.id, "uncommitted").await?;
+                    laravel_tenancy::reinitialize().await?;
+                    Err::<(), _>(laravel::abort_with(500, "rolled back"))
+                })
+                .await;
+            let stored = Tenant::find_tenant(other.id)
+                .await?
+                .and_then(|tenant| tenant.data.0.get("tenancy_note").cloned());
+            Ok::<_, laravel::Error>((rolled.unwrap_err().to_string(), stored, note()))
+        })
+        .await??;
+        if seen.2 != seen.1 {
+            return Err(laravel::abort_with(
+                500,
+                format!("transaction, committed note, note in the context: {seen:?}"),
+            ));
+        }
+        console.line("rolled back fallback ok");
+        Ok(())
+    }
+}
+
 /// Another tenant model over the `tenants` table, whose fresh finder reads tenancy first, as a
 /// finder that logs the current tenant would.
 #[model(table = "tenants")]
@@ -745,6 +845,8 @@ fn application_with(central_url: &str) -> Application {
                 .add::<EndingWrite>()
                 .add::<FallbackWrite>()
                 .add::<NestedFallbackWrite>()
+                .add::<CancelledCentral>()
+                .add::<RolledBackFallback>()
                 .add::<ProcessWrite>()
                 .add::<SameKey>()
                 .add::<FinderRead>()
@@ -964,6 +1066,8 @@ async fn scenarios() {
         "notes:nested-fallback-write",
         "notes:fallback-reload",
         "notes:cancelled-reload",
+        "notes:cancelled-central",
+        "notes:rolled-back-fallback",
     ] {
         app.command_args(["tenants:run", "--tenants", &only_acme, "--", command])
             .await

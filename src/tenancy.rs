@@ -30,6 +30,10 @@ const CENTRAL: &str = "tenancy.central";
 /// `tenants:run` subprocess, instead of the process tenant.
 const FALLBACK: &str = "tenancy.fallback";
 
+/// Hidden context key: the tenants with a write through the crate that waits on a transaction's
+/// commit (see [`refresh_current`]).
+const PENDING: &str = "tenancy.pending_writes";
+
 /// The tenant the whole process belongs to, in a `tenants:run` subprocess. Its key never changes;
 /// its attributes follow the writes [`refresh_current`] publishes.
 static PROCESS: OnceLock<RwLock<Snapshot>> = OnceLock::new();
@@ -107,23 +111,87 @@ fn set_model(model: Option<&str>) {
 /// connection's transaction commits first, the read sees only what the central connection
 /// committed, and a write committed later is seen at the next restore.
 ///
+/// While the write waits on a commit, the tenant is marked pending, and a restore inside a
+/// transaction reloads it from the context's own (committed) copy instead of the writer, which
+/// would read the uncommitted row (see [`reload`]). A write that bypasses the crate (a direct
+/// model save) inside the transaction isn't marked, and is still read uncommitted.
+///
 /// # Errors
 /// Returns an error when the current transaction already rolled back.
 pub(crate) async fn refresh_current(id: TenantId, model: &'static str) -> laravel::Result<()> {
     if context::Context::current().is_none() {
         return Ok(());
     }
+    mark_pending(id);
     laravel::db::after_commit(move || async move {
+        forget_pending(id);
         publish_committed(id, model).await;
         Ok(())
     })
     .await
 }
 
+fn pending() -> Vec<TenantId> {
+    context::get_hidden(PENDING).unwrap_or_default()
+}
+
+fn mark_pending(id: TenantId) {
+    let mut ids = pending();
+    if !ids.contains(&id) {
+        ids.push(id);
+        context::add_hidden(PENDING, &ids);
+    }
+}
+
+fn forget_pending(id: TenantId) {
+    let mut ids = pending();
+    if ids.contains(&id) {
+        ids.retain(|pending| *pending != id);
+        if ids.is_empty() {
+            context::forget_hidden(PENDING);
+        } else {
+            context::add_hidden(PENDING, &ids);
+        }
+    }
+}
+
+/// Whether a transaction is open, on any connection: an `after_commit` callback that runs right
+/// away means none is (the no-op stays registered until the transaction ends otherwise).
+async fn in_transaction() -> laravel::Result<bool> {
+    let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = ran.clone();
+    laravel::db::after_commit(move || async move {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    })
+    .await?;
+    Ok(!ran.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Whether the tenant with key `id` has a write through the crate waiting on an open
+/// transaction. A mark no transaction holds any more (its transaction or savepoint rolled back,
+/// or it was copied into a job) is forgotten at the first check outside a transaction; inside a
+/// later transaction it still counts until then, so such a restore uses the context's copy,
+/// which misses only writes made outside the crate.
+async fn awaits_commit(id: TenantId) -> laravel::Result<bool> {
+    if !pending().contains(&id) {
+        return Ok(false);
+    }
+    if in_transaction().await? {
+        return Ok(true);
+    }
+    forget_pending(id);
+    Ok(false)
+}
+
 /// Read the committed row of the tenant with key `id` through its model and publish it. A lookup
 /// error is reported, never returned: the write already committed. An unknown or ambiguous model
-/// path, or a deleted row, publishes nothing.
+/// path, a deleted row, or a context that holds no copy of the tenant, publishes nothing (and
+/// a context without a copy skips the read).
 async fn publish_committed(id: TenantId, model: &'static str) {
+    if !holds_copy(id, model) {
+        return;
+    }
     let Some(handle) = TenantModelHandle::by_type(model) else {
         return;
     };
@@ -132,6 +200,22 @@ async fn publish_committed(id: TenantId, model: &'static str) {
         Ok(None) => {}
         Err(error) => laravel::report(error),
     }
+}
+
+/// Whether the context holds a copy of the tenant with key `id` as `model` that
+/// [`refresh_now`] would replace: the current tenant, the fallback or the process tenant.
+fn holds_copy(id: TenantId, model: &str) -> bool {
+    context::Context::current().is_some()
+        && (is_current(id, Some(model))
+            || context::get_hidden::<Snapshot>(FALLBACK)
+                .is_some_and(|fallback| matches(&fallback, id, Some(model)))
+            || PROCESS.get().is_some_and(|process| {
+                matches(
+                    &process.read().unwrap_or_else(PoisonError::into_inner),
+                    id,
+                    Some(model),
+                )
+            }))
 }
 
 /// [`refresh_current`] once the write committed. Only the stored copies change, never the
@@ -753,7 +837,9 @@ impl Drop for Restore {
 /// The snapshot's tenant as the database's writer holds it now, read with the model it was
 /// initialized with, so writes made since the snapshot are kept. The snapshot's own copy when
 /// that model isn't known in this process (the tenant came from [`initialize_current`]), when
-/// the tenant was deleted meanwhile, or when the lookup fails, with the lookup's error.
+/// the tenant was deleted meanwhile, or when the lookup fails, with the lookup's error. Also the
+/// snapshot's copy while a write of the tenant through the crate waits on an open transaction:
+/// the writer would read the uncommitted row, and the write is published once it commits.
 async fn reload(snapshot: &Snapshot) -> (CurrentTenant, laravel::Result<()>) {
     let Some(model) = snapshot
         .model
@@ -762,6 +848,11 @@ async fn reload(snapshot: &Snapshot) -> (CurrentTenant, laravel::Result<()>) {
     else {
         return (snapshot.tenant.clone(), Ok(()));
     };
+    match awaits_commit(snapshot.tenant.id).await {
+        Ok(false) => {}
+        Ok(true) => return (snapshot.tenant.clone(), Ok(())),
+        Err(error) => return (snapshot.tenant.clone(), Err(error)),
+    }
     match model.find_fresh(snapshot.tenant.id).await {
         Ok(Some(fresh)) => (fresh, Ok(())),
         Ok(None) => (snapshot.tenant.clone(), Ok(())),
@@ -803,25 +894,32 @@ impl Drop for CentralMark {
     }
 }
 
-/// Disarm `guard`, putting back the enclosing block's fallback tenant, then reload that tenant
-/// from the database, as every restored tenant is: the copy the guard saved at entry misses the
-/// writes committed since. A lookup that fails is reported and leaves the saved copy.
+/// Reload the enclosing block's fallback tenant from the database, as every restored tenant is
+/// (the copy the guard saved at entry misses the writes committed since), then disarm `guard`,
+/// putting that fallback back. The reload runs while the guard is armed, so a cancelled lookup
+/// still restores the context. A lookup that fails is reported and leaves the saved copy.
 async fn disarm_fresh(guard: Restore) -> Previous {
+    let saved = guard
+        .fallback
+        .clone()
+        .and_then(|fallback| serde_json::from_value::<Snapshot>(fallback).ok());
+    let reloaded = match &saved {
+        Some(fallback) => Some(reload_between(fallback).await),
+        None => None,
+    };
     let previous = guard.disarm();
-    if let Some(fallback) = context::get_hidden::<Snapshot>(FALLBACK) {
-        let (tenant, reloaded) = reload_between(&fallback).await;
-        match reloaded {
-            Ok(()) => {
-                // Read again: a refresh during the reload may have replaced it.
-                if let Some(mut current) = context::get_hidden::<Snapshot>(FALLBACK)
-                    && current.tenant.id == tenant.id
-                {
-                    current.tenant = tenant;
-                    context::add_hidden(FALLBACK, &current);
-                }
+    match reloaded {
+        Some((tenant, Ok(()))) => {
+            // Read again: a refresh during the reload may have replaced it.
+            if let Some(mut current) = context::get_hidden::<Snapshot>(FALLBACK)
+                && current.tenant.id == tenant.id
+            {
+                current.tenant = tenant;
+                context::add_hidden(FALLBACK, &current);
             }
-            Err(error) => laravel::report(error),
         }
+        Some((_, Err(error))) => laravel::report(error),
+        None => {}
     }
     previous
 }
