@@ -8,7 +8,9 @@
 //! recently. A connection is *in use* while a [`ConnectionLease`] for it is alive; the tenancy
 //! scopes ([`run`](crate::run), [`scoped`](super::scoped), the identification and job
 //! middleware, the database jobs) hold one for their whole duration, so a running scope never
-//! loses its connection.
+//! loses its connection. In a `tenants:run` subprocess the process tenant's connection is the
+//! application's default connection for the whole process, outside any scope: it holds a lease
+//! for as long as the process lives.
 //!
 //! When every open connection is in use, the registry temporarily exceeds the cap instead of
 //! waiting or failing: waiting could deadlock nested or interdependent scopes (a scope of one

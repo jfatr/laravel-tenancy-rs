@@ -28,6 +28,9 @@ const FALLBACK: &str = "tenancy.fallback";
 
 /// The tenant the whole process belongs to, in a `tenants:run` subprocess.
 static PROCESS: OnceLock<Snapshot> = OnceLock::new();
+/// The lease on the process tenant's connection, which is the application's default connection
+/// for the whole process: the connection cap must never close it, as no scope reopens it.
+static PROCESS_LEASE: OnceLock<Option<crate::database::ConnectionLease>> = OnceLock::new();
 
 /// The tenancy state of a context: the tenant, the bootstrappers that ran for it and their
 /// [state](crate::state), as raw context values that move together.
@@ -158,6 +161,7 @@ pub(crate) async fn boot_process_tenant(id: TenantId) -> laravel::Result<()> {
         return Err(Error::Unsupported("a process tenant is already set").into());
     }
     if let Some(connection) = crate::database::tenant_connection_name() {
+        let _ = PROCESS_LEASE.set(crate::database::lease_connection(&connection));
         laravel::db::manager().set_default_connection(connection);
     }
     Ok(())

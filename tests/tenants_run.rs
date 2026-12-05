@@ -256,6 +256,11 @@ impl Fallback {
             "the process tenant is initialized again after a failed run"
         );
         assert_eq!(laravel_tenancy::tenant_id(), Some(me));
+        // Under a cap of one, registering another tenant's connection while the process tenant
+        // stays current must not close the process tenant's, the default connection.
+        let other_current = laravel_tenancy::TenantModel::to_current(&other).unwrap();
+        laravel_tenancy::database::TenantDatabase::of(&other_current)?.register()?;
+        Note::query().get().await?;
         console.line("fallback ok");
         Ok(())
     }
@@ -362,6 +367,9 @@ fn application_with(central_url: &str) -> Application {
                     .bootstrapper(DatabaseTenancyBootstrapper::default())
                     .database(DatabaseTenancyConfig {
                         sqlite_path: Some(tenants.clone()),
+                        // Every tenant connection beyond one is evicted when idle, in the
+                        // parent and in every `tenants:run` child.
+                        max_open_connections: Some(1),
                         ..DatabaseTenancyConfig::default().migrations(migrations)
                     })
                     .pipelines(Pipelines {
