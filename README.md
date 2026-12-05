@@ -250,16 +250,46 @@ dispatch the events. Dispatch inside `central(..)` for a central job.
 
 `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:rollback [--step]`,
 `tenants:seed`, `tenants:down`, `tenants:up`, `tenants:pending-create`, `tenants:pending-clear`,
-`tenants:rls`, `tenants:purge-impersonation-tokens`, with `--tenants`, `--skip-tenants`,
-`--with-pending` and `--skip-failing`.
+`tenants:rls`, `tenants:purge-impersonation-tokens`, `tenants:run`, with `--tenants`,
+`--skip-tenants`, `--with-pending` and `--skip-failing`.
+
+### `tenants:run`
+
+```sh
+app tenants:run --tenants <id> --skip-failing -- reports:send --since "last monday"
+```
+
+Runs any command once per tenant and reports each tenant's exit status. Put `--` before the
+command when it follows `--tenants` or `--skip-tenants`. The arguments are passed on as given,
+never re-split. Without `--skip-failing` the first failing tenant stops the run with its status.
+
+laravel-rust gives every command a fresh context and has no public way to call one command from
+another, so there are two modes:
+
+- **Subprocess (any command).** For each tenant, `tenants:run` spawns the application's own
+  executable (`std::env::current_exe()`, or `TENANCY_RUN_EXECUTABLE`) with
+  `--no-interaction <command> <args…>` and `TENANCY_RUN_TENANT=<id>`. In that process the
+  provider initializes the tenant at boot. Every context then adopts it (`current()`, `tenant()`
+  and the bootstrappers' state). Inside `central(..)` the context is central; leaving the
+  tenant any other way, such as a failed `reinitialize()`, falls back to the process tenant. With database tenancy, the tenant's connection becomes the default connection,
+  so plain model queries hit the tenant database. The central connection name is unchanged.
+  Only the tenant's key goes into the environment. The process stays the tenant's: `end()` and
+  initializing another tenant fail there; use `central(..)` and `run(other, ..)`, which scope
+  their queries. A context adopts the tenant the first time a tenancy helper (`current()`,
+  `scoped()`, …) runs in it, so log lines carry `tenant_id`, and queued jobs carry the tenant,
+  only from then on; call `laravel_tenancy::initialized()` first in a command that needs them.
+- **In-process (opt-in).** Commands registered with
+  `service_provider().tenant_command::<C>()` implement `commands::TenantCommand` (a
+  `clap::Parser` with an async `handle(self, &mut Console)`). They run in this process inside
+  `run(tenant, …)`, one tenant at a time, with no subprocess.
 
 ### Several tenants at once: `-p/--processes`
 
 `tenants:migrate`, `tenants:migrate-fresh`, `tenants:rollback` and `tenants:seed` take
 `-p/--processes <N>` (alias `--parallel`), as v4. The default, `1`, runs the tenants one by one in
 the command's own process. With `N > 1` each tenant runs in a process of its own, up to `N` at
-once: the command runs the application's binary again (`current_exe() tenants:migrate --tenants
-<id>`, plus `--step` / `--with-pending`). Each tenant's output is printed when its process ends,
+once: the command runs the application's binary again (`current_exe()`, or
+`TENANCY_RUN_EXECUTABLE`, with `tenants:migrate --tenants <id>`, plus `--step` / `--with-pending`). Each tenant's output is printed when its process ends,
 every line prefixed with `[<tenant id>]`, then the failed tenants are listed. Without
 `--skip-failing`, no tenant starts after the first failure (the running ones finish); with it,
 every tenant runs. The command fails when any tenant failed.
@@ -349,7 +379,7 @@ temporary directory or database.
 | v4 | Reason |
 | --- | --- |
 | Global `TenantScope` | No global scopes in laravel-rust: use `scoped()` or RLS |
-| `tenants:run`, `tenants:tinker`, `tenants:dump` | No public API to call one command from another; no tinker/schema dump per connection |
+| `tenants:tinker`, `tenants:dump` | No REPL in Rust; schema dumps go through laravel-rust's internal `Migrator` |
 | `RootUrlBootstrapper`, `UrlGeneratorBootstrapper` | URL root and route defaults can't change per context |
 | `TenantConfigBootstrapper`, `MailConfigBootstrapper`, `LogChannelBootstrapper`, `BroadcastingConfigBootstrapper`, `BroadcastChannelPrefixBootstrapper` | Config, mailers, log channels and broadcasting are fixed at boot (logs already carry `tenant_id`) |
 | `CacheTagsBootstrapper` | The cache has no tags |

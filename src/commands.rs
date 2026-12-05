@@ -1,10 +1,8 @@
 //! `tenants:*` console commands, as stancl/tenancy's `Commands`.
 //!
-//! laravel-rust has no public way to call one command from another, so `tenants:run` (which runs
-//! an arbitrary Artisan command per tenant) has no equivalent; use [`run_for_multiple`] in a
-//! command of your own instead.
-//!
-//! [`run_for_multiple`]: crate::run_for_multiple
+//! [`RunTenants`] (`tenants:run`) runs any command once per tenant. laravel-rust has no public
+//! way to call one command from another inside the same context, so it runs the command in a
+//! subprocess per tenant, or in-process for commands registered as [`TenantCommand`]s.
 //!
 //! `tenants:migrate`, `tenants:migrate-fresh`, `tenants:rollback` and `tenants:seed` take
 //! `-p/--processes <N>` (alias `--parallel`), as stancl/tenancy v4: with `N > 1` each tenant runs
@@ -12,10 +10,24 @@
 //! Processes rather than tasks, because a context's values (where the current tenant lives) are
 //! shared by every future of the context, so two tenants can't be current in one command at once.
 
-use crate::{CurrentTenant, Domain, TenancyConfig, TenantId, database, maintenance};
+use crate::{BoxFuture, CurrentTenant, Domain, TenancyConfig, TenantId, database, maintenance};
 use laravel::console::{Console, Verbosity, clap, command};
+use laravel::container::Inject;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
+use std::{collections::BTreeMap, ffi::OsString, fmt, path::PathBuf, sync::Arc};
+
+/// Environment variable naming the tenant a `tenants:run` subprocess runs for.
+///
+/// When it is set, [`TenancyServiceProvider`](crate::TenancyServiceProvider) initializes that
+/// tenant at boot for the whole process: [`current`](crate::current) and the bootstrappers'
+/// state fall back to it in every context, and with database tenancy its connection becomes the
+/// default connection.
+pub const RUN_TENANT_ENV: &str = "TENANCY_RUN_TENANT";
+
+/// Environment variable overriding the executable `tenants:run` and `-p/--processes` spawn,
+/// which is [`std::env::current_exe`] otherwise.
+pub const RUN_EXECUTABLE_ENV: &str = "TENANCY_RUN_EXECUTABLE";
 
 /// Tenant selection shared by the commands (`HasTenantOptions`).
 #[derive(Debug, Clone, clap::Args)]
@@ -115,6 +127,56 @@ pub struct TenantProcessOutput {
     pub stderr: String,
 }
 
+/// The executable tenant processes run: [`RUN_EXECUTABLE_ENV`] when set, this binary otherwise.
+fn executable() -> laravel::Result<PathBuf> {
+    match std::env::var_os(RUN_EXECUTABLE_ENV) {
+        Some(path) if !path.is_empty() => Ok(PathBuf::from(path)),
+        _ => std::env::current_exe().map_err(|error| {
+            laravel::abort_with(
+                500,
+                format!("Can't find this binary to run tenants in processes: {error}"),
+            )
+        }),
+    }
+}
+
+/// How a tenant process is told its tenant.
+#[derive(Debug, Clone, Copy)]
+enum TenantSelection {
+    /// `--tenants <tenant>` after the arguments, for a `tenants:*` command.
+    Option,
+    /// [`RUN_TENANT_ENV`], with `--no-interaction` before the arguments, for any command
+    /// (`tenants:run`): the whole process belongs to the tenant.
+    Environment,
+}
+
+/// The process that runs `executable <arguments…>` for `tenant`, killed when its handle (or the
+/// future waiting for it) is dropped. Stdio is inherited unless the caller sets it.
+fn tenant_process(
+    executable: &Path,
+    arguments: &[impl AsRef<std::ffi::OsStr>],
+    tenant: TenantId,
+    selection: TenantSelection,
+) -> tokio::process::Command {
+    let mut process = tokio::process::Command::new(executable);
+    process.kill_on_drop(true);
+    match selection {
+        TenantSelection::Option => {
+            process
+                .args(arguments)
+                .arg("--tenants")
+                .arg(tenant.to_string());
+        }
+        TenantSelection::Environment => {
+            process
+                .arg("--no-interaction")
+                .args(arguments)
+                .env(RUN_TENANT_ENV, tenant.to_string());
+        }
+    }
+    process
+}
+
 /// Run `executable` (normally this binary, [`std::env::current_exe`]) for one tenant:
 /// `<executable> <arguments…> --tenants <tenant>`, without standard input and with `NO_COLOR` set,
 /// and wait for it, keeping its output. The process is killed if the returned future is dropped.
@@ -127,13 +189,9 @@ pub async fn spawn_for_tenant(
     arguments: &[String],
     tenant: TenantId,
 ) -> std::io::Result<TenantProcessOutput> {
-    let output = tokio::process::Command::new(executable)
-        .args(arguments)
-        .arg("--tenants")
-        .arg(tenant.to_string())
+    let output = tenant_process(executable, arguments, tenant, TenantSelection::Option)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
-        .kill_on_drop(true)
         .output()
         .await?;
     Ok(TenantProcessOutput {
@@ -194,12 +252,7 @@ async fn for_each_process(
     verb: &str,
     processes: &Processes,
 ) -> laravel::Result<()> {
-    let executable = std::env::current_exe().map_err(|error| {
-        laravel::abort_with(
-            500,
-            format!("Can't find this binary to run tenants in processes: {error}"),
-        )
-    })?;
+    let executable = executable()?;
     let total = tenants.len();
     let mut waiting = tenants.into_iter().map(|tenant| tenant.id);
     let mut running = tokio::task::JoinSet::new();
@@ -613,7 +666,273 @@ impl PurgeImpersonationTokens {
     }
 }
 
-/// Register every `tenants:*` command.
+/// A command `tenants:run` runs in this process, inside [`run`](crate::run) for each tenant,
+/// instead of in a subprocess. Register it with
+/// [`TenancyServiceProvider::tenant_command`](crate::TenancyServiceProvider::tenant_command).
+///
+/// ```ignore
+/// /// Recount every project's open issues.
+/// #[derive(clap::Parser)]
+/// #[command(name = "projects:recount")]
+/// struct Recount {
+///     #[arg(long)]
+///     dry_run: bool,
+/// }
+///
+/// impl TenantCommand for Recount {
+///     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
+///         let projects = Project::query().count().await?; // the tenant's database
+///         console.line(format!("{projects} projects"));
+///         Ok(())
+///     }
+/// }
+/// ```
+pub trait TenantCommand: clap::Parser + Send + 'static {
+    /// Run the command with the tenant current.
+    fn handle(self, console: &mut Console) -> impl Future<Output = laravel::Result<()>> + Send;
+}
+
+type Runner = Arc<
+    dyn for<'a> Fn(
+            CurrentTenant,
+            Vec<OsString>,
+            &'a mut Console,
+        ) -> BoxFuture<'a, laravel::Result<u8>>
+        + Send
+        + Sync,
+>;
+
+/// The [`TenantCommand`]s `tenants:run` runs in-process, by name.
+#[derive(Clone, Default)]
+pub struct TenantCommands {
+    commands: BTreeMap<String, Runner>,
+}
+
+impl fmt::Debug for TenantCommands {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.commands.keys()).finish()
+    }
+}
+
+impl TenantCommands {
+    /// Register `C` under its clap name.
+    pub fn add<C: TenantCommand>(&mut self) -> &mut Self {
+        let name = <C as clap::CommandFactory>::command().get_name().to_owned();
+        let program = name.clone();
+        let runner: Runner = Arc::new(move |tenant, arguments, console| {
+            let program = program.clone();
+            Box::pin(async move {
+                let parsed =
+                    C::try_parse_from(std::iter::once(OsString::from(program)).chain(arguments));
+                let command = match parsed {
+                    Ok(command) => command,
+                    Err(error) => {
+                        let code = u8::try_from(error.exit_code()).unwrap_or(2);
+                        if error.use_stderr() {
+                            console.error(error.to_string());
+                        } else {
+                            console.line(error.to_string());
+                        }
+                        return Ok(code);
+                    }
+                };
+                crate::run_current(tenant, || command.handle(console)).await??;
+                Ok(0)
+            })
+        });
+        self.commands.insert(name, runner);
+        self
+    }
+
+    /// Whether a command named `name` runs in-process.
+    #[must_use]
+    pub fn contains(&self, name: &str) -> bool {
+        self.commands.contains_key(name)
+    }
+
+    /// The names of the in-process commands.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.commands.keys().map(String::as_str)
+    }
+}
+
+/// Run a command for tenant(s), as stancl/tenancy's `tenants:run`.
+///
+/// ```text
+/// app tenants:run --tenants <id> --skip-failing -- reports:send --since "last monday"
+/// ```
+///
+/// Put `--` before the command when it follows `--tenants` or `--skip-tenants`, which take
+/// several values. The command's arguments are passed on unchanged, without re-splitting.
+///
+/// A command registered as a [`TenantCommand`] runs in this process inside [`run`](crate::run).
+/// Any other command runs in a subprocess per tenant: the application's own executable
+/// ([`RUN_EXECUTABLE_ENV`] overrides it) with `--no-interaction <command> <arguments…>` and
+/// [`RUN_TENANT_ENV`] set to the tenant's key, so the whole subprocess belongs to the tenant (see
+/// [`RUN_TENANT_ENV`]). The subprocess inherits stdin, stdout and stderr.
+///
+/// Without `--skip-failing`, the first tenant whose command fails stops the run, and
+/// `tenants:run` exits with that command's status. With it, every tenant runs and `tenants:run`
+/// exits with status 1 when any failed.
+///
+/// [`TenancyServiceProvider`](crate::TenancyServiceProvider) registers it, because its boot is what
+/// makes the subprocess belong to the tenant; [`register`] leaves it out.
+#[derive(Debug, clap::Parser)]
+#[command(name = "tenants:run")]
+pub struct RunTenants {
+    #[command(flatten)]
+    options: TenantOptions,
+    /// Continue with the next tenant when one fails.
+    #[arg(long = "skip-failing")]
+    skip_failing: bool,
+    /// The command to run and its arguments.
+    #[arg(
+        value_name = "COMMAND",
+        required = true,
+        num_args = 1..,
+        trailing_var_arg = true
+    )]
+    command: Vec<OsString>,
+}
+
+/// The exit status of a subprocess, as a command's exit status.
+fn exit_code(status: std::process::ExitStatus) -> u8 {
+    match status.code() {
+        Some(code) => u8::try_from(code).unwrap_or(1),
+        None => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                status
+                    .signal()
+                    .and_then(|signal| u8::try_from(128 + signal).ok())
+                    .unwrap_or(1)
+            }
+            #[cfg(not(unix))]
+            {
+                1
+            }
+        }
+    }
+}
+
+/// Run `command` for `tenant` in a subprocess with inherited stdio, and return its exit status.
+async fn run_subprocess(
+    executable: &Path,
+    tenant: TenantId,
+    command: &[OsString],
+) -> std::io::Result<u8> {
+    let status = tenant_process(executable, command, tenant, TenantSelection::Environment)
+        .status()
+        .await?;
+    Ok(exit_code(status))
+}
+
+/// Whether a spawn error means the executable itself can't start, for every tenant alike.
+fn unusable_executable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+    )
+}
+
+const IN_MEMORY: &str = "an in-memory SQLite database only this process can open; register the \
+    command with `TenancyServiceProvider::tenant_command`, or use a file database";
+
+#[command]
+impl RunTenants {
+    async fn handle(
+        self,
+        console: &mut Console,
+        in_process: Inject<TenantCommands>,
+    ) -> laravel::Result<u8> {
+        let name = self.command[0].to_string_lossy().into_owned();
+        let arguments = self.command[1..].to_vec();
+        let runner = in_process.commands.get(&name).cloned();
+        let executable = if runner.is_some() {
+            None
+        } else {
+            // The child keeps the default connection only when no bootstrapper gives it a
+            // tenant connection.
+            let mut connections = vec![database::central_connection_name()];
+            if !database::uses_database_tenancy() {
+                connections.push(laravel::db::manager().default_connection_name());
+            }
+            for connection in connections {
+                if database::in_memory(&connection) {
+                    return Err(laravel::abort_with(
+                        500,
+                        format!(
+                            "tenants:run can't run `{name}` in a subprocess: the `{connection}` connection is {IN_MEMORY}."
+                        ),
+                    ));
+                }
+            }
+            Some(executable()?)
+        };
+        let mut failed = Vec::new();
+        for tenant in self.options.tenants().await? {
+            let id = tenant.id;
+            console.info(format!("Tenant: {id}"));
+            let code = match (&runner, &executable) {
+                (Some(runner), _) => match runner(tenant, arguments.clone(), console).await {
+                    Ok(code) => code,
+                    Err(error) => {
+                        console.error(error.to_string());
+                        1
+                    }
+                },
+                (None, Some(_))
+                    if matches!(database::tenant_database_in_memory(&tenant), Ok(true)) =>
+                {
+                    console.error(format!(
+                        "tenants:run can't run `{name}` in a subprocess for tenant {id}: its database is {IN_MEMORY}."
+                    ));
+                    1
+                }
+                (None, Some(executable)) => {
+                    match run_subprocess(executable, id, &self.command).await {
+                        Ok(code) => code,
+                        Err(error) if unusable_executable(&error) => {
+                            return Err(laravel::abort_with(
+                                500,
+                                format!(
+                                    "tenants:run can't start `{}`: {error}",
+                                    executable.display()
+                                ),
+                            ));
+                        }
+                        Err(error) => {
+                            console.error(format!(
+                                "tenants:run can't run `{name}` for tenant {id}: {error}"
+                            ));
+                            1
+                        }
+                    }
+                }
+                (None, None) => unreachable!("a command runs in-process or in a subprocess"),
+            };
+            if code == 0 {
+                continue;
+            }
+            console.error(format!(
+                "`{name}` failed for tenant {id} with exit status {code}."
+            ));
+            if !self.skip_failing {
+                return Ok(code);
+            }
+            failed.push(id);
+        }
+        if failed.is_empty() {
+            return Ok(0);
+        }
+        console.error(format!("`{name}` failed for {} tenant(s).", failed.len()));
+        Ok(1)
+    }
+}
+
+/// Register every `tenants:*` command except `tenants:run` ([`RunTenants`]), which only works with
+/// [`TenancyServiceProvider`](crate::TenancyServiceProvider) and is registered by it.
 pub fn register(commands: &mut laravel::console::Commands) {
     commands
         .add::<ListTenants>()

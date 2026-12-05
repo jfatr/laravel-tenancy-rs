@@ -12,6 +12,7 @@ use crate::{
 };
 use laravel::context;
 use serde_json::{Map, Value};
+use std::sync::OnceLock;
 
 /// Hidden context key holding the current tenant.
 const TENANT: &str = "tenancy.tenant";
@@ -19,10 +20,18 @@ const TENANT: &str = "tenancy.tenant";
 const BOOTSTRAPPED: &str = "tenancy.bootstrapped";
 /// Logged context key, so every log line carries the tenant.
 const LOGGED_TENANT_ID: &str = "tenant_id";
+/// Hidden context key marking a context that left the [process tenant](boot_process_tenant).
+const CENTRAL: &str = "tenancy.central";
+/// Hidden context key holding the tenant an empty context falls back to inside a scoped block of a
+/// `tenants:run` subprocess, instead of the process tenant.
+const FALLBACK: &str = "tenancy.fallback";
+
+/// The tenant the whole process belongs to, in a `tenants:run` subprocess.
+static PROCESS: OnceLock<Snapshot> = OnceLock::new();
 
 /// The tenancy state of a context: the tenant, the bootstrappers that ran for it and their
 /// [state](crate::state), as raw context values that move together.
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Snapshot {
     tenant: CurrentTenant,
     bootstrapped: Vec<String>,
@@ -31,6 +40,12 @@ struct Snapshot {
 
 impl Snapshot {
     fn current() -> Option<Self> {
+        adopt();
+        Self::raw()
+    }
+
+    /// The context's own state, without adopting the process tenant.
+    fn raw() -> Option<Self> {
         Some(Self {
             tenant: context::get_hidden(TENANT)?,
             bootstrapped: context::get_hidden(BOOTSTRAPPED).unwrap_or_default(),
@@ -55,6 +70,9 @@ fn keep(first: &mut Option<laravel::Error>, result: laravel::Result<()>) {
 fn set_tenant(tenant: &CurrentTenant) {
     context::add_hidden(TENANT, tenant);
     context::add(LOGGED_TENANT_ID, &tenant.id);
+    if PROCESS.get().is_some() {
+        context::forget_hidden(CENTRAL);
+    }
 }
 
 fn clear() {
@@ -62,6 +80,76 @@ fn clear() {
     context::forget_hidden(BOOTSTRAPPED);
     crate::state::clear();
     context::forget(LOGGED_TENANT_ID);
+}
+
+/// Mark the context as central on purpose, in a scoped block ([`central`], a job's fresh
+/// initialization), so it doesn't adopt the process tenant. Any other way of losing the tenant,
+/// such as a failed [`reinitialize`], falls back to the process tenant.
+fn leave_process_tenant() {
+    if PROCESS.get().is_some() {
+        context::add_hidden(CENTRAL, true);
+    }
+}
+
+/// Whether the context left the process tenant on purpose, read without adopting it.
+fn left_process_tenant() -> bool {
+    PROCESS.get().is_some() && context::get_hidden::<bool>(CENTRAL).is_some()
+}
+
+/// Copy the process tenant into the current context, unless the context has a tenant or left it.
+///
+/// Every context starts without a tenant (commands, requests and jobs each get a fresh one), so
+/// in a `tenants:run` subprocess the accessors adopt the tenant the provider initialized at boot.
+/// Inside a scoped block ([`run`]) a context that lost its tenant through a failure adopts the
+/// block's tenant instead, whose connection the block's queries use.
+pub(crate) fn adopt() {
+    if let Some(process) = PROCESS.get()
+        && context::get_hidden::<Value>(TENANT).is_none()
+        && context::get_hidden::<bool>(CENTRAL).is_none()
+    {
+        match context::get_hidden::<Snapshot>(FALLBACK) {
+            Some(fallback) => fallback.apply(),
+            None => process.apply(),
+        }
+    }
+}
+
+/// The context's tenant as stored, without adopting the process tenant: the lifecycle reads it so
+/// a context emptied by a transition or a failure is initialized afresh, not adopted.
+fn stored() -> Option<CurrentTenant> {
+    context::get_hidden(TENANT)
+}
+
+/// In a `tenants:run` subprocess, make the tenant a scoped block just initialized the one its
+/// context falls back to; [`Restore`] puts the previous one back.
+fn hold_fallback() {
+    if PROCESS.get().is_some()
+        && let Some(snapshot) = Snapshot::raw()
+    {
+        context::add_hidden(FALLBACK, &snapshot);
+    }
+}
+
+/// Make the whole process belong to the tenant with key `id`, as the provider does at boot in a
+/// `tenants:run` subprocess: initialize it (running its bootstrappers), make every later context
+/// adopt it, and make its database connection the application's default connection.
+///
+/// # Errors
+/// Returns [`Error::TenantCouldNotBeIdentifiedById`] when no tenant has the key, the errors of
+/// [`initialize`], and an error when a process tenant was already set.
+pub(crate) async fn boot_process_tenant(id: TenantId) -> laravel::Result<()> {
+    let tenant = crate::database::on_central(TenancyConfig::current().model.find(id))
+        .await?
+        .ok_or(Error::TenantCouldNotBeIdentifiedById(id))?;
+    initialize_context(tenant).await?;
+    let snapshot = Snapshot::current().ok_or(Error::NotInitialized)?;
+    if PROCESS.set(snapshot).is_err() {
+        return Err(Error::Unsupported("a process tenant is already set").into());
+    }
+    if let Some(connection) = crate::database::tenant_connection_name() {
+        laravel::db::manager().set_default_connection(connection);
+    }
+    Ok(())
 }
 
 /// Whether a tenant is current, as `tenancy()->initialized`.
@@ -88,6 +176,7 @@ pub fn tenant_id() -> Option<TenantId> {
 /// Panics outside the application.
 #[must_use]
 pub fn current() -> Option<CurrentTenant> {
+    adopt();
     context::get_hidden(TENANT)
 }
 
@@ -120,6 +209,7 @@ pub fn tenant_or_fail<T: TenantModel>() -> laravel::Result<T> {
 /// Panics outside the application.
 #[must_use]
 pub fn bootstrapped() -> Vec<String> {
+    adopt();
     context::get_hidden(BOOTSTRAPPED).unwrap_or_default()
 }
 
@@ -138,19 +228,46 @@ pub async fn find<T: TenantModel>(id: TenantId) -> laravel::Result<Option<T>> {
 /// [bootstrappers](crate::TenancyBootstrapper) between [`BootstrappingTenancy`] and
 /// [`TenancyBootstrapped`], then dispatches [`TenancyInitialized`].
 ///
+/// In a `tenants:run` subprocess, whose whole process belongs to one tenant, only that tenant
+/// can be initialized; use [`run`] for another one.
+///
 /// # Errors
 /// Returns serialization, bootstrapper and listener errors. When a bootstrapper fails, those
-/// that ran are reverted and the context becomes central.
+/// that ran are reverted and the context becomes central. Returns [`Error::Unsupported`] for
+/// another tenant in a `tenants:run` subprocess.
 ///
 /// # Panics
 /// Panics outside the application.
 pub async fn initialize<T: TenantModel>(tenant: &T) -> laravel::Result<()> {
-    initialize_current(CurrentTenant {
+    process_guard(Some(tenant.tenant_key()), OTHER_TENANT)?;
+    adopt();
+    initialize_model(tenant).await
+}
+
+async fn initialize_model<T: TenantModel>(tenant: &T) -> laravel::Result<()> {
+    initialize_context(CurrentTenant {
         id: tenant.tenant_key(),
         attributes: serde_json::to_value(tenant)?,
     })
     .await
 }
+
+/// In a `tenants:run` subprocess, a public lifecycle call may not move a context off the
+/// process tenant: the process-wide default connection stays the tenant's, so plain queries
+/// would hit the wrong database. [`run`] and [`central`] scope their queries instead.
+fn process_guard(target: Option<TenantId>, refusal: &'static str) -> laravel::Result<()> {
+    match PROCESS.get() {
+        Some(process) if target != Some(process.tenant.id) => {
+            Err(Error::Unsupported(refusal).into())
+        }
+        _ => Ok(()),
+    }
+}
+
+const OTHER_TENANT: &str = "initializing another tenant in a tenants:run subprocess, whose \
+    whole process belongs to its tenant; use run(..), which scopes its queries";
+const END: &str = "end() in a tenants:run subprocess, whose whole process belongs to its \
+    tenant; use central(..), which scopes its queries";
 
 /// Make the tenant with key `id` current, as `tenancy()->initialize($id)`.
 ///
@@ -172,12 +289,20 @@ pub async fn initialize_by_id<T: TenantModel>(id: TenantId) -> laravel::Result<(
 /// # Errors
 /// See [`initialize`].
 pub async fn initialize_current(tenant: CurrentTenant) -> laravel::Result<()> {
-    if tenant_id().as_ref() == Some(&tenant.id) {
+    process_guard(Some(tenant.id.clone()), OTHER_TENANT)?;
+    adopt();
+    initialize_context(tenant).await
+}
+
+/// [`initialize_current`] without the `tenants:run` subprocess guard, for the scoped helpers and
+/// the identification middleware.
+pub(crate) async fn initialize_context(tenant: CurrentTenant) -> laravel::Result<()> {
+    if stored().is_some_and(|current| current.id == tenant.id) {
         return Ok(());
     }
     // Ending the current tenant may fail (a listener); the new tenant is initialized anyway, so
     // callers such as `run`'s restore never stay central, and the error is returned at the end.
-    let ended = Box::pin(end()).await;
+    let ended = Box::pin(end_context()).await;
 
     set_tenant(&tenant);
     context::add_hidden(BOOTSTRAPPED, Vec::<String>::new());
@@ -270,13 +395,26 @@ async fn revert_bootstrappers(tenant: &CurrentTenant) -> laravel::Result<()> {
 /// and [`RevertedToCentralContext`], then dispatches [`TenancyEnded`]. The context is central
 /// afterwards even when a step fails.
 ///
+/// In a `tenants:run` subprocess, whose whole process belongs to one tenant, use [`central`]
+/// instead.
+///
 /// # Errors
-/// Returns bootstrapper and listener errors.
+/// Returns bootstrapper and listener errors, and [`Error::Unsupported`] while a tenant is current
+/// in a `tenants:run` subprocess.
 ///
 /// # Panics
 /// Panics outside the application.
 pub async fn end() -> laravel::Result<()> {
-    let Some(tenant) = current() else {
+    if initialized() {
+        process_guard(None, END)?;
+    }
+    end_context().await
+}
+
+/// [`end`] without the `tenants:run` subprocess guard, for the scoped helpers and the
+/// identification middleware.
+pub(crate) async fn end_context() -> laravel::Result<()> {
+    let Some(tenant) = stored() else {
         return Ok(());
     };
     let mut first = None;
@@ -317,46 +455,89 @@ pub async fn reinitialize() -> laravel::Result<()> {
     let Some(tenant) = current() else {
         return Ok(());
     };
-    end().await?;
-    initialize_current(tenant).await
+    end_context().await?;
+    initialize_context(tenant).await
 }
 
 /// Restores the context's raw tenancy state if the callback panics or the future is dropped.
 /// Every other exit restores through [`restore`], which runs the lifecycle.
 struct Restore {
-    previous: Option<Snapshot>,
+    previous: Option<Previous>,
+    /// The context's fallback tenant before the block, put back when the block ends.
+    fallback: Option<Value>,
     armed: bool,
+}
+
+/// The tenancy state a scoped helper returns the context to.
+enum Previous {
+    Tenant(Snapshot),
+    /// No tenant; `left` when the context left the process tenant on purpose.
+    Central {
+        left: bool,
+    },
 }
 
 impl Restore {
     fn new() -> Self {
+        let previous = match Snapshot::current() {
+            Some(snapshot) => Previous::Tenant(snapshot),
+            None => Previous::Central {
+                left: left_process_tenant(),
+            },
+        };
         Self {
-            previous: Snapshot::current(),
+            previous: Some(previous),
+            fallback: context::get_hidden(FALLBACK),
             armed: true,
         }
     }
 
-    fn disarm(mut self) -> Option<Snapshot> {
+    /// Put the previous fallback back, before restoring, so a failed restore falls back to the
+    /// enclosing block's tenant.
+    fn put_back_fallback(&self) {
+        match &self.fallback {
+            Some(fallback) => context::add_hidden(FALLBACK, fallback),
+            None => context::forget_hidden(FALLBACK),
+        }
+    }
+
+    fn disarm(mut self) -> Previous {
         self.armed = false;
-        self.previous.take()
+        self.put_back_fallback();
+        self.previous.take().expect("a guard is disarmed once")
     }
 }
 
 impl Drop for Restore {
     fn drop(&mut self) {
         if self.armed && context::Context::current().is_some() {
+            self.put_back_fallback();
             match &self.previous {
-                Some(snapshot) => snapshot.apply(),
-                None => clear(),
+                Some(Previous::Tenant(snapshot)) => snapshot.apply(),
+                Some(Previous::Central { left }) => {
+                    clear();
+                    if *left {
+                        leave_process_tenant();
+                    }
+                }
+                None => {}
             }
         }
     }
 }
 
-async fn restore(previous: Option<Snapshot>) -> laravel::Result<()> {
+async fn restore(previous: Previous) -> laravel::Result<()> {
     match previous {
-        Some(previous) => Box::pin(initialize_current(previous.tenant)).await,
-        None => Box::pin(end()).await,
+        Previous::Tenant(previous) => Box::pin(initialize_context(previous.tenant)).await,
+        Previous::Central { left } => {
+            // Mark first: a nested tenant that failed to initialize left the context empty, and
+            // must not be mistaken for the process tenant and ended. The mark never hides a
+            // tenant the context still has.
+            if left {
+                leave_process_tenant();
+            }
+            Box::pin(end_context()).await
+        }
     }
 }
 
@@ -382,8 +563,11 @@ where
     Fut: Future,
 {
     let guard = Restore::new();
-    let outcome = match Box::pin(initialize(tenant)).await {
-        Ok(()) => Ok(Box::pin(scoped(callback())).await),
+    let outcome = match Box::pin(initialize_model(tenant)).await {
+        Ok(()) => {
+            hold_fallback();
+            Ok(Box::pin(scoped(callback())).await)
+        }
         Err(error) => Err(error),
     };
     finish(guard, outcome).await
@@ -408,8 +592,11 @@ where
     Fut: Future,
 {
     let guard = Restore::new();
-    let outcome = match Box::pin(initialize_current(tenant)).await {
-        Ok(()) => Ok(Box::pin(scoped(callback())).await),
+    let outcome = match Box::pin(initialize_context(tenant)).await {
+        Ok(()) => {
+            hold_fallback();
+            Ok(Box::pin(scoped(callback())).await)
+        }
         Err(error) => Err(error),
     };
     finish(guard, outcome).await
@@ -433,10 +620,11 @@ where
     let guard = Restore::new();
     let mut outcome = Ok(());
     for tenant in tenants {
-        if let Err(error) = Box::pin(initialize(&tenant)).await {
+        if let Err(error) = Box::pin(initialize_model(&tenant)).await {
             outcome = Err(error);
             break;
         }
+        hold_fallback();
         if let Err(error) = Box::pin(scoped(callback(tenant))).await {
             outcome = Err(error);
             break;
@@ -460,8 +648,14 @@ where
     Fut: Future,
 {
     let guard = Restore::new();
-    let outcome = match Box::pin(end()).await {
-        Ok(()) => Ok(Box::pin(scoped(callback())).await),
+    let outcome = match Box::pin(end_context()).await {
+        Ok(()) => {
+            leave_process_tenant();
+            // A central context has no block tenant to fall back to, and jobs dispatched here
+            // copy the hidden context: drop the enclosing block's (restored by the guard).
+            context::forget_hidden(FALLBACK);
+            Ok(Box::pin(scoped(callback())).await)
+        }
         Err(error) => Err(error),
     };
     finish(guard, outcome).await
@@ -476,5 +670,7 @@ where
     Fut: Future,
 {
     clear();
+    leave_process_tenant();
+    context::forget_hidden(FALLBACK);
     run(tenant, callback).await
 }

@@ -107,10 +107,33 @@ pub fn central_connection_name() -> String {
     TenancyConfig::current().database.central_connection_name()
 }
 
-fn uses_database_tenancy() -> bool {
+pub(crate) fn uses_database_tenancy() -> bool {
     let bootstrappers = TenancyConfig::current().bootstrappers;
     bootstrappers.contains(DatabaseTenancyBootstrapper::NAME)
         || bootstrappers.contains(crate::rls::PostgresRlsBootstrapper::NAME)
+}
+
+/// Whether the registered connection `name` is an in-memory SQLite database, which only this
+/// process can open. `false` when no connection has the name.
+pub(crate) fn in_memory(name: &str) -> bool {
+    laravel::db::manager()
+        .configuration(name)
+        .is_ok_and(|config| config::in_memory_sqlite(&config.source))
+}
+
+/// Whether [`DatabaseTenancyBootstrapper`] gives `tenant` an in-memory SQLite database.
+///
+/// # Errors
+/// Fails when the tenant's database can't be resolved.
+pub(crate) fn tenant_database_in_memory(tenant: &CurrentTenant) -> laravel::Result<bool> {
+    if !TenancyConfig::current()
+        .bootstrappers
+        .contains(DatabaseTenancyBootstrapper::NAME)
+    {
+        return Ok(false);
+    }
+    let config = TenantDatabase::of(tenant)?.connection_config()?;
+    Ok(config::in_memory_sqlite(&config.source))
 }
 
 /// Record the tenant connection, for bootstrappers that provide one.

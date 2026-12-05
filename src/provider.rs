@@ -1,11 +1,12 @@
 use crate::{
     Domain, TenancyConfig, Tenant, TenantModel,
     cache::TenantAwareStore,
+    commands::{RUN_TENANT_ENV, TenantCommand, TenantCommands},
     lifecycle::{self, DomainChange},
 };
 use laravel::{
     config::{Config, Env},
-    container::Registrar,
+    container::{Container, Registrar},
     event::Event,
     foundation::ServiceProvider,
     model::{Created, Deleted, Updated},
@@ -24,16 +25,25 @@ pub struct TenantAwareStoreSettings {
 /// - reads [`TenancyConfig`] from the environment unless the application sets the section;
 /// - turns the tenant model's and [`Domain`]'s `Created`/`Updated`/`Deleted` events into
 ///   [`lifecycle`] events and runs the configured [pipelines](lifecycle::Pipelines);
-/// - registers the `tenants:*` [commands](crate::commands) and the `tenancy` cache driver
-///   ([`TenantAwareStore`]).
+/// - registers the `tenants:*` [commands](crate::commands), the
+///   [tenant-aware commands](Self::tenant_command) `tenants:run` runs in-process, and the
+///   `tenancy` cache driver ([`TenantAwareStore`]);
+/// - in a `tenants:run` subprocess (the [`RUN_TENANT_ENV`] variable is set), initializes that
+///   tenant at boot for the whole process.
 ///
 /// Migrations, identification middleware and job middleware stay application-owned.
-pub struct TenancyServiceProvider<T = Tenant>(PhantomData<fn() -> T>);
+pub struct TenancyServiceProvider<T = Tenant> {
+    commands: TenantCommands,
+    model: PhantomData<fn() -> T>,
+}
 
 /// The provider for the default [`Tenant`] model.
 #[must_use]
 pub fn service_provider() -> TenancyServiceProvider<Tenant> {
-    TenancyServiceProvider(PhantomData)
+    TenancyServiceProvider {
+        commands: TenantCommands::default(),
+        model: PhantomData,
+    }
 }
 
 impl<T: TenantModel> TenancyServiceProvider<T> {
@@ -41,14 +51,26 @@ impl<T: TenantModel> TenancyServiceProvider<T> {
     /// with [`TenancyConfig::model`] when the application sets the section itself.
     #[must_use]
     pub fn for_model() -> Self {
-        Self(PhantomData)
+        Self {
+            commands: TenantCommands::default(),
+            model: PhantomData,
+        }
+    }
+
+    /// Let `tenants:run` run `C` in this process, inside [`run`](crate::run) for each tenant,
+    /// instead of spawning a subprocess per tenant (jonobuilds' `TenantCommands`).
+    #[must_use]
+    pub fn tenant_command<C: TenantCommand>(mut self) -> Self {
+        self.commands.add::<C>();
+        self
     }
 }
 
 impl<T> std::fmt::Debug for TenancyServiceProvider<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("TenancyServiceProvider")
-            .field(&std::any::type_name::<T>())
+        f.debug_struct("TenancyServiceProvider")
+            .field("model", &std::any::type_name::<T>())
+            .field("commands", &self.commands)
             .finish()
     }
 }
@@ -68,6 +90,8 @@ impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
 
     fn register(&self, app: &mut Registrar) {
         crate::commands::register(app.commands());
+        app.commands().add::<crate::commands::RunTenants>();
+        app.instance(self.commands.clone());
         app.cache()
             .extend("tenancy", |_app, definition| async move {
                 let store = definition
@@ -118,5 +142,18 @@ impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
             )
             .await
         });
+    }
+
+    async fn boot(&self, _app: &Container) -> laravel::Result<()> {
+        let Some(id) = std::env::var_os(RUN_TENANT_ENV) else {
+            return Ok(());
+        };
+        let id = id.to_str().and_then(|id| id.parse().ok()).ok_or_else(|| {
+            laravel::abort_with(
+                500,
+                format!("{RUN_TENANT_ENV} is not a tenant key: `{}`", id.display()),
+            )
+        })?;
+        crate::tenancy::boot_process_tenant(id).await
     }
 }

@@ -50,3 +50,7 @@ module_name_repetitions = "allow"
 [[test]]
 name = "processes"
 harness = false
+
+[[test]]
+name = "tenants_run"
+harness = false

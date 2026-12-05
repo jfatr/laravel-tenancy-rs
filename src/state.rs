@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 const STATE: &str = "tenancy.state";
 
 pub(crate) fn all() -> Map<String, Value> {
+    crate::tenancy::adopt();
     context::get_hidden(STATE).unwrap_or_default()
 }
 

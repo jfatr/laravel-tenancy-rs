@@ -85,7 +85,7 @@ fn source_text(config: &ConnectionConfig) -> String {
 
 /// An in-memory SQLite database lives only in its connections: replacing its pools would
 /// destroy it.
-fn in_memory_sqlite(source: &Source) -> bool {
+pub(crate) fn in_memory_sqlite(source: &Source) -> bool {
     #[cfg(feature = "database-sqlite")]
     {
         use laravel::db::sqlx::sqlite::SqliteConnectOptions;

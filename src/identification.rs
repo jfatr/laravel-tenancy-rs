@@ -2,7 +2,7 @@
 
 use crate::{
     CurrentTenant, Domain, Error, TenancyConfig, TenantId, TenantModel, TenantModelHandle,
-    cache::global, database, end, initialize_current,
+    cache::global, database,
 };
 use laravel::{
     http::{Middleware, Next, Request, Response},
@@ -507,9 +507,9 @@ impl<T: TenantModel> Middleware for InitializeTenancy<T> {
             Ok(tenant) => tenant,
             Err(error) => return self.fail(error, request, next).await,
         };
-        initialize_current(tenant).await?;
+        crate::tenancy::initialize_context(tenant).await?;
         let response = database::scoped(next.run(request)).await;
-        end().await?;
+        crate::tenancy::end_context().await?;
         Ok(response)
     }
 }
