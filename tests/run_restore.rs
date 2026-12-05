@@ -151,3 +151,107 @@ async fn reinitialize_inside_a_transaction_works_with_a_one_connection_pool() ->
     })
     .await
 }
+
+/// An application whose central pool has one connection, waiting `acquire_timeout` for it.
+async fn one_connection_app(
+    directory: &tempfile::TempDir,
+    acquire_timeout: laravel::time::Span,
+) -> Application {
+    let app = Application::configure()
+        .for_testing(directory.path())
+        .with_env("APP_URL", "http://support.test")
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env(
+            "DATABASE_URL",
+            format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("app.sqlite").display()
+            ),
+        )
+        .with_env("DB_MAX_CONNECTIONS", "1")
+        .with_providers(|providers| {
+            providers.add(laravel_tenancy::service_provider());
+        })
+        .with_config(move |config, _| {
+            config.set(TenancyConfig::default().central_domains(["support.test"]));
+            let sqlite = config.database.connections.remove("sqlite").unwrap();
+            config
+                .database
+                .connections
+                .insert("sqlite".into(), sqlite.acquire_timeout(acquire_timeout));
+        })
+        .with_migrations(migrations())
+        .create();
+    app.command("migrate --no-interaction")
+        .await
+        .assert_successful();
+    app
+}
+
+#[laravel::test]
+async fn reinitialize_inside_a_transaction_works_with_a_short_acquire_timeout()
+-> laravel::Result<()> {
+    use laravel::time::ToSpan;
+
+    let directory = tempfile::tempdir().unwrap();
+    let app = one_connection_app(&directory, 500.milliseconds()).await;
+    app.scope(async || {
+        let acme = create!(Tenant {
+            data: Json(serde_json::json!({ "name": "Acme" }))
+        })
+        .await?;
+        laravel_tenancy::initialize(&acme).await?;
+        let central =
+            laravel::db::connection(&laravel_tenancy::database::central_connection_name())?;
+
+        let reinitialized = central
+            .transaction(async |_| laravel_tenancy::reinitialize().await)
+            .await;
+
+        assert!(reinitialized.is_ok(), "{reinitialized:?}");
+        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id));
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn reinitialize_with_a_busy_pool_keeps_rolled_back_writes_out_of_the_context()
+-> laravel::Result<()> {
+    use laravel::time::ToSpan;
+
+    let directory = tempfile::tempdir().unwrap();
+    let app = one_connection_app(&directory, 3.seconds()).await;
+    app.scope(async || {
+        let acme = create!(Tenant {
+            data: Json(serde_json::json!({ "name": "Acme" }))
+        })
+        .await?;
+        laravel_tenancy::initialize(&acme).await?;
+        let central =
+            laravel::db::connection(&laravel_tenancy::database::central_connection_name())?;
+
+        let saved = central
+            .transaction(async |_| {
+                let mut values = serde_json::Map::new();
+                values.insert("tenancy_note".into(), serde_json::json!("uncommitted"));
+                TenancyConfig::current_or_default()
+                    .model
+                    .write_internal(acme.id, values)
+                    .await?;
+                laravel_tenancy::reinitialize().await?;
+                Err::<(), _>(laravel::abort_with(500, "rolled back"))
+            })
+            .await;
+
+        assert_eq!(saved.unwrap_err().to_string(), "rolled back");
+        let stored = <Tenant as laravel_tenancy::TenantModel>::find_tenant(acme.id)
+            .await?
+            .unwrap();
+        assert!(stored.data.0.get("tenancy_note").is_none());
+        let note = laravel_tenancy::current().and_then(|tenant| tenant.internal("note").cloned());
+        assert_eq!(note, None);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}

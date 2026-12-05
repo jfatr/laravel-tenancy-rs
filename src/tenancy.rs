@@ -776,7 +776,8 @@ impl Drop for Restore {
 /// the tenant was deleted meanwhile, or when the lookup fails, with the lookup's error. The lookup
 /// reads outside any open transaction (see [`TenantModel::find_tenant_committed`]), so a restore never
 /// picks up a row that may still roll back; the context's own uncommitted writes reach it when
-/// they commit ([`refresh_current`]).
+/// they commit ([`refresh_current`]). The snapshot's copy, too, when that read doesn't finish in
+/// time (see [`TenantModelHandle::find_committed`]).
 async fn reload(snapshot: &Snapshot) -> (CurrentTenant, laravel::Result<()>) {
     let Some(model) = snapshot
         .model
