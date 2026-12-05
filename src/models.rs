@@ -357,12 +357,26 @@ impl TenantModelHandle {
                 Box::pin(async move {
                     // Read and write in one transaction with the row locked, so a write that
                     // runs at the same time reads this one's result instead of overwriting it.
-                    // SQLite has no row locks: there the later writer fails to take the write
-                    // lock and the transaction is retried from a fresh read.
-                    let central =
-                        laravel::db::connection(&crate::database::central_connection_name())?;
+                    let name = crate::database::central_connection_name();
+                    let central = laravel::db::connection(&name)?;
+                    let sqlite = central.driver() == laravel::db::Driver::Sqlite;
                     let tenant = central
                         .transaction_with_attempts(3, async move |_| {
+                            if sqlite {
+                                // SQLite has no row locks, and a transaction that has read can't
+                                // wait for the write lock: it fails at once while another writer
+                                // holds it. A write first takes the lock, waiting through the busy
+                                // timeout, before anything is read. It matches no row (an empty
+                                // `IN` is `0 = 1`), so no trigger fires and no key is assigned.
+                                let key = T::META.key.name();
+                                laravel::db::connection(&name)?
+                                    .table(T::META.table)
+                                    .filter(T::META.key.is_in(Vec::<TenantId>::new()))
+                                    .update(
+                                        laravel::db::Values::new().set(key, laravel::db::col(key)),
+                                    )
+                                    .await?;
+                            }
                             // The locking read gives the row to write: it holds the latest
                             // committed data, even inside a transaction whose plain reads see
                             // an older snapshot (MySQL's REPEATABLE READ).
