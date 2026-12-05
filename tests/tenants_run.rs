@@ -124,7 +124,9 @@ struct LogLine;
 #[command]
 impl LogLine {
     async fn handle(self) -> laravel::Result<()> {
-        tracing::info!("logged by the child");
+        // The tenant from the environment: asking tenancy would adopt it first.
+        let tenant = std::env::var(RUN_TENANT_ENV).unwrap_or_default();
+        tracing::info!("logged by the child of {tenant}");
         Ok(())
     }
 }
@@ -607,6 +609,10 @@ async fn child_logs(app: &Application, acme: &Tenant, globex: &Tenant) {
             .filter(|line| line.contains("logged by the child"))
             .collect();
         assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(
+            logged[0].contains(&format!("logged by the child of {}", tenant.id)),
+            "{logged:?}"
+        );
     }
 }
 

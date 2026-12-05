@@ -295,7 +295,11 @@ the process running the pipeline (the queue worker too, when it's queued) needs 
 layer, or the step fails rather than leave the files behind.
 `DeleteStorage` closes the files kept in the tenant's storage, and the log writers wait only
 while it renames the directory aside before removing it. Lines a tenant logs after its logs were deleted (requests still running)
-start new files.
+start new files. Both steps only reach the files open in the process running them: lines that
+other processes still running for the tenant (a `tenants:run` child, a queue worker) write to a
+file they already opened are lost, so stop those first.
+In a `tenants:run` subprocess, lines go to the process tenant's files from the start, as its
+accessors report it, and lines inside `central(..)` stay central.
 Tenancy opens no `tenant` span itself, because the context field already marks the lines; to
 export the tenant with OpenTelemetry spans, or to route a task spawned outside the application's
 context, instrument it with `logs::span()`.
