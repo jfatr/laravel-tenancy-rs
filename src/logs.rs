@@ -44,7 +44,7 @@ use crate::TenantId;
 use laravel::config::Config;
 use laravel::context::{self, Context};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -224,14 +224,14 @@ pub fn span() -> tracing::Span {
 }
 
 /// Wait until every line logged so far is in its tenant's file. Call it before the process
-/// exits (see the [module](self) docs). While a tenant's storage is being deleted, its lines wait
-/// for the deletion to end, and so does this.
+/// exits (see the [module](self) docs).
 ///
 /// It blocks until the writer threads answer, so async code calls it through
 /// `laravel::task::spawn_blocking`.
 ///
 /// # Errors
-/// Returns the first error a writer got while writing its files out; every writer is flushed.
+/// Returns the first error a writer got writing a line or flushing a file since the previous
+/// `flush` (a line that couldn't be written is dropped); every writer is flushed.
 pub fn flush() -> io::Result<()> {
     let mut first = None;
     for sink in live_sinks() {
@@ -245,29 +245,62 @@ pub fn flush() -> io::Result<()> {
     first.map_or(Ok(()), Err)
 }
 
-/// Run `delete` while no writer has `tenant`'s files open in its storage directory: each sink
-/// writing there closes them and keeps the tenant's lines in memory until `delete` returns, then
-/// writes them to new files. Other tenants' lines are written meanwhile.
-pub(crate) fn while_closed<T>(tenant: TenantId, delete: impl FnOnce() -> T) -> T {
-    /// Releases the held sinks once `delete` returns or unwinds.
-    struct Held(TenantId, Vec<Arc<Sink>>);
+/// Held while slow work is handed to the writers that store files in tenant storage (a pause, a
+/// log deletion), so none enters such a writer's queue while another is paused waiting for it, and
+/// two callers never pause them in crossed order. Only those writers are ever paused, so work for
+/// the others doesn't take it; writer threads never do.
+fn slow_work() -> std::sync::MutexGuard<'static, ()> {
+    static SLOW_WORK: Mutex<()> = Mutex::new(());
+    SLOW_WORK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-    impl Drop for Held {
-        fn drop(&mut self) {
-            for sink in &self.1 {
-                let _ = sink.sender.send(Message::Release(self.0));
-            }
+/// Run `f` while no writer has `tenant`'s files open in its storage directory: each sink writing
+/// there first writes out its queue, then closes them and pauses, so lines keep their order in its
+/// queue, until `f` returns or unwinds. Keep `f` short (a rename): every tenant's lines wait
+/// meanwhile, and are dropped once the queue is full. `f` must not wait for the writers
+/// ([`flush`], [`delete_tenant_logs`]).
+pub(crate) fn while_closed<T>(tenant: TenantId, f: impl FnOnce() -> T) -> T {
+    let sinks: Vec<_> = live_sinks()
+        .into_iter()
+        .filter(|sink| sink.in_storage)
+        .collect();
+    if sinks.is_empty() {
+        return f();
+    }
+    let _slow_work = slow_work();
+    // Drain every queue while no writer is paused, so none waits for another's backlog.
+    let synced: Vec<_> = sinks
+        .iter()
+        .filter_map(|sink| {
+            let (done, wait) = sync_channel(1);
+            sink.sender.send(Message::Sync(done)).ok().map(|()| wait)
+        })
+        .collect();
+    for wait in synced {
+        let _ = wait.recv();
+    }
+    // Dropping a sender, after `f` returns or while it unwinds, resumes its writer.
+    let mut paused_sinks = Vec::new();
+    let mut acknowledgements = Vec::new();
+    for sink in &sinks {
+        let (paused, wait) = sync_channel(1);
+        let (resume, resumed) = sync_channel(1);
+        let pause = Message::Pause {
+            tenant,
+            paused,
+            resume: resumed,
+        };
+        if sink.sender.send(pause).is_ok() {
+            paused_sinks.push(resume);
+            acknowledgements.push(wait);
         }
     }
-
-    let mut held = Held(tenant, Vec::new());
-    for sink in live_sinks().into_iter().filter(|sink| sink.in_storage) {
-        let (done, wait) = sync_channel(1);
-        if sink.sender.send(Message::Hold(tenant, done)).is_ok() && wait.recv().is_ok() {
-            held.1.push(sink);
-        }
+    for wait in acknowledgements {
+        let _ = wait.recv();
     }
-    delete()
+    let result = f();
+    drop(paused_sinks);
+    result
 }
 
 /// Delete `tenant`'s log files (`PipelineStep::DeleteLogs`). Lines the tenant logs afterwards
@@ -294,14 +327,25 @@ fn delete_from(sinks: Vec<Arc<Sink>>, tenant: TenantId) -> io::Result<()> {
              deleted",
         ));
     }
-    let mut first = None;
-    for sink in sinks {
-        let (done, wait) = sync_channel(1);
-        if sink.sender.send(Message::Delete(tenant, done)).is_ok()
-            && let Ok(Err(error)) = wait.recv()
-        {
-            first.get_or_insert(error);
+    let delete = |sinks: &[Arc<Sink>]| {
+        let mut first = None;
+        for sink in sinks {
+            let (done, wait) = sync_channel(1);
+            if sink.sender.send(Message::Delete(tenant, done)).is_ok()
+                && let Ok(Err(error)) = wait.recv()
+            {
+                first.get_or_insert(error);
+            }
         }
+        first
+    };
+    let (in_storage, elsewhere): (Vec<_>, Vec<_>) =
+        sinks.into_iter().partition(|sink| sink.in_storage);
+    let mut first = delete(&elsewhere);
+    if !in_storage.is_empty() {
+        let _slow_work = slow_work();
+        let error = delete(&in_storage);
+        first = first.or(error);
     }
     first.map_or(Ok(()), Err)
 }
@@ -339,9 +383,14 @@ enum Message {
         line: String,
     },
     Flush(SyncSender<io::Result<()>>),
-    /// Close the tenant's file and keep its lines in memory until `Release`.
-    Hold(TenantId, SyncSender<()>),
-    Release(TenantId),
+    /// Answer once every earlier message is handled.
+    Sync(SyncSender<()>),
+    /// Close the tenant's file, answer `paused`, and wait until `resume`'s sender is dropped.
+    Pause {
+        tenant: TenantId,
+        paused: SyncSender<()>,
+        resume: Receiver<()>,
+    },
     Delete(TenantId, SyncSender<io::Result<()>>),
 }
 
@@ -541,29 +590,13 @@ struct Open {
     used: u64,
 }
 
-/// A tenant whose storage is being deleted: how many deletions hold it, and its lines meanwhile.
-#[derive(Default)]
-struct Held {
-    holds: usize,
-    lines: Vec<(String, String)>,
-}
-
-/// A `Flush` waiting for the tenants whose lines were held when it arrived.
-struct Parked {
-    done: SyncSender<io::Result<()>>,
-    /// The result of flushing the open files when it arrived.
-    result: io::Result<()>,
-    waiting: HashSet<TenantId>,
-}
-
 /// The writer thread's state: the open files, by tenant.
 struct Writer {
     directory: Directory,
     max_open_files: usize,
     open: HashMap<TenantId, Open>,
-    held: HashMap<TenantId, Held>,
-    /// `Flush` replies parked until the lines held when they arrived are written.
-    flushes: Vec<Parked>,
+    /// The first error writing a line or flushing a file since the last `Flush` reply.
+    failed: Option<io::Error>,
     tick: u64,
 }
 
@@ -573,8 +606,7 @@ impl Writer {
             directory,
             max_open_files,
             open: HashMap::new(),
-            held: HashMap::new(),
-            flushes: Vec::new(),
+            failed: None,
             tick: 0,
         }
     }
@@ -593,50 +625,25 @@ impl Writer {
     fn handle(&mut self, message: Message) {
         match message {
             Message::Line { tenant, date, line } => {
-                if let Some(held) = self.held.get_mut(&tenant) {
-                    // Bounded like the queue: past it, lines are dropped as a full queue drops them.
-                    if held.lines.len() < QUEUE {
-                        held.lines.push((date, line));
-                    }
-                } else {
-                    self.write_line(tenant, date, &line);
-                }
+                let result = self.write(tenant, date, &line);
+                let _ = self.report(tenant, "line couldn't be written", result);
             }
             Message::Flush(done) => {
                 let result = self.flush();
-                let waiting: HashSet<TenantId> = self
-                    .held
-                    .iter()
-                    .filter(|(_, held)| !held.lines.is_empty())
-                    .map(|(tenant, _)| *tenant)
-                    .collect();
-                if waiting.is_empty() {
-                    let _ = done.send(result);
-                } else {
-                    self.flushes.push(Parked {
-                        done,
-                        result,
-                        waiting,
-                    });
-                }
+                let _ = done.send(self.failed.take().map_or(result, Err));
             }
-            Message::Hold(tenant, done) => {
-                self.close(tenant);
-                self.held.entry(tenant).or_default().holds += 1;
+            Message::Sync(done) => {
                 let _ = done.send(());
             }
-            Message::Release(tenant) => {
-                let Some(held) = self.held.get_mut(&tenant) else {
-                    return;
-                };
-                held.holds -= 1;
-                if held.holds == 0
-                    && let Some(held) = self.held.remove(&tenant)
-                {
-                    for (date, line) in held.lines {
-                        self.write_line(tenant, date, &line);
-                    }
-                    self.answer_flushes(tenant);
+            Message::Pause {
+                tenant,
+                paused,
+                resume,
+            } => {
+                self.close(tenant);
+                if paused.send(()).is_ok() {
+                    // Returns once the sender is dropped.
+                    let _ = resume.recv();
                 }
             }
             Message::Delete(tenant, done) => {
@@ -645,49 +652,22 @@ impl Writer {
                     Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
                     _ => Ok(()),
                 };
-                // Lines held before a deletion go with the files once they are gone; later ones
-                // still wait. When the deletion fails, they are written on `Release`.
-                if result.is_ok()
-                    && let Some(held) = self.held.get_mut(&tenant)
-                    && !held.lines.is_empty()
-                {
-                    held.lines.clear();
-                    self.answer_flushes(tenant);
-                }
                 let _ = done.send(result);
             }
         }
     }
 
-    /// `tenant`'s held lines are no longer pending: answer the parked flushes left waiting for
-    /// nothing else.
-    fn answer_flushes(&mut self, tenant: TenantId) {
-        for parked in &mut self.flushes {
-            parked.waiting.remove(&tenant);
+    /// Report a failed write or flush on stderr, since a logger can't report its own failures
+    /// through `tracing`, and keep the first one for the next `Flush` reply. Failed lines are
+    /// dropped rather than retried.
+    fn report(&mut self, tenant: TenantId, what: &str, result: io::Result<()>) -> io::Result<()> {
+        if let Err(error) = &result {
+            eprintln!("tenant {tenant}'s log {what}: {error}");
+            if self.failed.is_none() {
+                self.failed = Some(io::Error::new(error.kind(), error.to_string()));
+            }
         }
-        if self.flushes.iter().all(|parked| !parked.waiting.is_empty()) {
-            return;
-        }
-        let result = self.flush();
-        let (ready, waiting) = std::mem::take(&mut self.flushes)
-            .into_iter()
-            .partition(|parked| parked.waiting.is_empty());
-        self.flushes = waiting;
-        for parked in ready {
-            let _ = parked.done.send(match (parked.result, &result) {
-                (Err(error), _) => Err(error),
-                (Ok(()), Err(error)) => Err(io::Error::new(error.kind(), error.to_string())),
-                (Ok(()), Ok(())) => Ok(()),
-            });
-        }
-    }
-
-    fn write_line(&mut self, tenant: TenantId, date: String, line: &str) {
-        // A logger can't report its own failures through `tracing`, and stderr is all that's
-        // left; a failed line is dropped rather than retried.
-        if let Err(error) = self.write(tenant, date, line) {
-            eprintln!("tenant {tenant}'s log line couldn't be written: {error}");
-        }
+        result
     }
 
     fn write(&mut self, tenant: TenantId, date: String, line: &str) -> io::Result<()> {
@@ -732,28 +712,26 @@ impl Writer {
     /// Flush and close `tenant`'s open file, if any.
     fn close(&mut self, tenant: TenantId) {
         if let Some(mut open) = self.open.remove(&tenant) {
-            let _ = report(tenant, open.file.flush());
+            let result = open.file.flush();
+            let _ = self.report(tenant, "lines couldn't be written", result);
         }
     }
 
     /// Flush every open file, returning the first error.
     fn flush(&mut self) -> io::Result<()> {
+        let results: Vec<_> = self
+            .open
+            .iter_mut()
+            .map(|(tenant, open)| (*tenant, open.file.flush()))
+            .collect();
         let mut first = None;
-        for (tenant, open) in &mut self.open {
-            if let Err(error) = report(*tenant, open.file.flush()) {
+        for (tenant, result) in results {
+            if let Err(error) = self.report(tenant, "lines couldn't be written", result) {
                 first.get_or_insert(error);
             }
         }
         first.map_or(Ok(()), Err)
     }
-}
-
-/// Report a failed flush on stderr, as a failed line is, and pass the result on.
-fn report(tenant: TenantId, result: io::Result<()>) -> io::Result<()> {
-    if let Err(error) = &result {
-        eprintln!("tenant {tenant}'s log lines couldn't be written: {error}");
-    }
-    result
 }
 
 fn open_file(directory: &Path, date: &str) -> io::Result<File> {
@@ -822,15 +800,6 @@ mod tests {
         assert!(delete_from(Vec::new(), tenant()).is_err());
     }
 
-    fn held_writer(root: &std::path::Path) -> Writer {
-        let mut writer = Writer::new(Directory::PerTenant(root.to_path_buf()), 4);
-        let (done, wait) = sync_channel(1);
-        writer.handle(Message::Hold(tenant(), done));
-        wait.recv().unwrap();
-        writer.handle(line("held"));
-        writer
-    }
-
     fn line(text: &str) -> Message {
         Message::Line {
             tenant: tenant(),
@@ -840,92 +809,55 @@ mod tests {
     }
 
     #[test]
-    fn a_flush_waits_for_held_lines() {
+    fn a_flush_reports_a_line_that_couldnt_be_written() {
         let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("logs");
-        let mut writer = held_writer(&root);
+        let root = directory.path().to_path_buf();
+        // The tenant's directory can't be created where a file is.
+        std::fs::write(root.join(tenant().to_string()), "").unwrap();
+        let mut writer = Writer::new(Directory::PerTenant(root), 4);
+        writer.handle(line("lost"));
         let (done, wait) = sync_channel(1);
         writer.handle(Message::Flush(done));
-        assert!(wait.try_recv().is_err());
-        writer.handle(Message::Release(tenant()));
-        wait.try_recv().unwrap().unwrap();
-        assert_eq!(contents(&root.join(tenant().to_string())), "held\n");
+        assert!(wait.recv().unwrap().is_err());
+        // Reported once.
+        let (done, wait) = sync_channel(1);
+        writer.handle(Message::Flush(done));
+        wait.recv().unwrap().unwrap();
     }
 
     #[test]
-    fn a_flush_waits_only_for_lines_held_before_it() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("logs");
-        let mut writer = held_writer(&root);
-        let (done, wait) = sync_channel(1);
-        writer.handle(Message::Flush(done));
-        let other: TenantId = "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a70".parse().unwrap();
-        let (held, ack) = sync_channel(1);
-        writer.handle(Message::Hold(other, held));
-        ack.recv().unwrap();
-        writer.handle(Message::Line {
-            tenant: other,
-            date: "2026-12-04".into(),
-            line: "later\n".into(),
-        });
-        writer.handle(Message::Release(tenant()));
-        wait.try_recv().unwrap().unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_deletion_keeps_the_held_lines() {
-        use std::os::unix::fs::PermissionsExt;
+    fn a_paused_writer_keeps_the_order_of_its_lines() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("logs");
         let logs = root.join(tenant().to_string());
-        std::fs::create_dir_all(&logs).unwrap();
-        std::fs::write(logs.join("2026-12-03.log"), "old\n").unwrap();
-        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let mut writer = held_writer(&root);
-        let (done, wait) = sync_channel(1);
-        writer.handle(Message::Delete(tenant(), done));
-        let failed = wait.recv().unwrap().is_err();
-        let kept = writer.held[&tenant()].lines.len();
-        std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(failed);
-        assert_eq!(kept, 1);
-    }
-
-    #[test]
-    fn a_deletion_drops_the_lines_held_before_it() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().join("logs");
-        let mut writer = held_writer(&root);
-        let (done, wait) = sync_channel(1);
-        writer.handle(Message::Delete(tenant(), done));
-        wait.recv().unwrap().unwrap();
-        writer.handle(Message::Release(tenant()));
-        writer.flush().unwrap();
-        assert!(!root.join(tenant().to_string()).exists());
-    }
-
-    #[test]
-    fn a_held_tenant_writes_its_lines_after_the_release() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().to_path_buf();
-        let mut writer = Writer::new(Directory::PerTenant(root.clone()), 4);
-        let line = |text: &str| Message::Line {
-            tenant: tenant(),
-            date: "2026-12-04".into(),
-            line: format!("{text}\n"),
-        };
-        writer.handle(line("before"));
-        let (done, wait) = sync_channel(1);
-        writer.handle(Message::Hold(tenant(), done));
+        let tombstone = directory.path().join("tombstone");
+        let (sender, receiver) = sync_channel(16);
+        let writer = Writer::new(Directory::PerTenant(root), 4);
+        let thread = std::thread::spawn(move || writer.run(&receiver));
+        sender.send(line("before")).unwrap();
+        let (paused, wait) = sync_channel(1);
+        let (resume, resumed) = sync_channel(1);
+        sender
+            .send(Message::Pause {
+                tenant: tenant(),
+                paused,
+                resume: resumed,
+            })
+            .unwrap();
         wait.recv().unwrap();
-        assert!(writer.open.is_empty());
-        std::fs::remove_dir_all(&root).unwrap();
-        writer.handle(line("held"));
-        assert!(!root.exists());
-        writer.handle(Message::Release(tenant()));
-        writer.flush().unwrap();
-        assert_eq!(contents(&root.join(tenant().to_string())), "held\n");
+        // The file is closed and the writer waits: the directory moves with every earlier line,
+        // and a later line stays queued.
+        std::fs::rename(&logs, &tombstone).unwrap();
+        sender.send(line("after")).unwrap();
+        assert!(!logs.exists());
+        drop(resume);
+        let (done, flushed) = sync_channel(1);
+        sender.send(Message::Flush(done)).unwrap();
+        flushed.recv().unwrap().unwrap();
+        drop(sender);
+        thread.join().unwrap();
+        assert_eq!(contents(&tombstone), "before\n");
+        assert_eq!(contents(&logs), "after\n");
     }
 
     #[test]

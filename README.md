@@ -293,8 +293,8 @@ fn main() -> std::process::ExitCode {
 Add `PipelineStep::DeleteLogs` to the `deleted` pipeline to delete a tenant's log files with it;
 the process running the pipeline (the queue worker too, when it's queued) needs the `TenantLogs`
 layer, or the step fails rather than leave the files behind.
-`DeleteStorage` closes the files kept in the tenant's storage, and holds the tenant's lines until
-the directory is gone. Lines a tenant logs after its logs were deleted (requests still running)
+`DeleteStorage` closes the files kept in the tenant's storage, and the log writers wait only
+while it renames the directory aside before removing it. Lines a tenant logs after its logs were deleted (requests still running)
 start new files.
 Tenancy opens no `tenant` span itself, because the context field already marks the lines; to
 export the tenant with OpenTelemetry spans, or to route a task spawned outside the application's

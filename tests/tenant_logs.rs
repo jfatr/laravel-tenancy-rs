@@ -4,7 +4,7 @@
 
 use laravel::{Application, db::Json, model::create, testing::prelude::*};
 use laravel_tenancy::{
-    TenancyConfig, Tenant, TenantId,
+    TenancyConfig, Tenant, TenantId, TenantModel, filesystem,
     lifecycle::{PipelineStep, Pipelines},
     logs::{self, TenantLogs},
 };
@@ -176,6 +176,46 @@ async fn tenant_lines_go_to_the_tenants_own_file() -> laravel::Result<()> {
         messages(&lines(&sink.directory(globex.id))).last(),
         Some(&"globex again")
     );
+    Ok(())
+}
+
+#[laravel::test]
+async fn deleting_the_storage_moves_the_logs_kept_there() -> laravel::Result<()> {
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(directory.path()).await;
+    let sink = TenantLogs::in_tenant_storage(app.config());
+    // Two sinks in the storage directory both pause while it moves.
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry()
+            .with(sink.clone().layer())
+            .with(sink.clone().layer()),
+    );
+    let acme = app.scope(async || tenant("Acme").await).await?;
+    app.scope(async || {
+        laravel_tenancy::run(&acme, async || tracing::info!("before")).await?;
+        let current = acme.to_current()?;
+        laravel::task::spawn_blocking(move || filesystem::delete_tenant_storage(&current))
+            .await??;
+        laravel_tenancy::run(&acme, async || tracing::info!("after")).await
+    })
+    .await?;
+    logs::flush().unwrap();
+
+    let storage = sink.directory(acme.id);
+    let storage = storage.parent().unwrap();
+    let entries: Vec<_> = std::fs::read_dir(storage)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, ["logs"]);
+    // Both sinks append to the same file.
+    assert_eq!(
+        messages(&lines(&sink.directory(acme.id))),
+        ["after", "after"]
+    );
+    let mut tombstone = storage.file_name().unwrap().to_owned();
+    tombstone.push(".deleting");
+    assert!(!storage.with_file_name(tombstone).exists());
     Ok(())
 }
 

@@ -160,17 +160,36 @@ pub fn create_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
 /// Delete the tenant's storage directory (`DeleteTenantStorage`).
 ///
 /// Tenant log files kept there ([`TenantLogs::in_tenant_storage`](crate::logs::TenantLogs::in_tenant_storage))
-/// are closed first, and the tenant's lines wait until the directory is gone. It blocks, so
-/// async code calls it through `laravel::task::spawn_blocking`.
+/// are closed first, and the log writers wait while the directory is renamed to
+/// `{name}.deleting` next to it, which is then removed; lines logged meanwhile go to new files. A
+/// `{name}.deleting` left by a failed deletion is removed first, and a call running while another
+/// one removes it returns once it is gone. It blocks, so async code calls it through
+/// `laravel::task::spawn_blocking`.
 ///
 /// # Errors
-/// Returns filesystem errors other than a missing directory.
+/// Returns filesystem errors other than a missing directory, also when `{name}.deleting` can't be
+/// removed.
 pub fn delete_tenant_storage(tenant: &CurrentTenant) -> laravel::Result<()> {
+    fn remove(path: &Path) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
     let path = tenant_storage_path(tenant);
-    crate::logs::while_closed(tenant.id, || match std::fs::remove_dir_all(path) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-        _ => Ok(()),
-    })
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".deleting");
+    let tombstone = path.with_file_name(name);
+    remove(&tombstone)?;
+    // Only the rename runs while the writers wait; it stays on the same filesystem. A missing
+    // directory may have been renamed by a concurrent call: either way the tombstone must go.
+    match crate::logs::while_closed(tenant.id, || std::fs::rename(&path, &tombstone)) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    remove(&tombstone)?;
+    Ok(())
 }
 
 /// The public symlink of a tenant's public storage, `public/public-{key}`.

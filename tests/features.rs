@@ -566,6 +566,16 @@ async fn cache_and_storage_are_scoped_per_tenant() -> laravel::Result<()> {
         filesystem::remove_storage_symlink(&current).await?;
         filesystem::delete_tenant_storage(&current)?;
         assert!(!filesystem::tenant_storage_path(&current).exists());
+        // A deletion that finds only another one's tombstone removes it before succeeding.
+        let path = filesystem::tenant_storage_path(&current);
+        let tombstone = path.with_file_name(format!(
+            "{}.deleting",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(tombstone.join("app"))?;
+        std::fs::write(tombstone.join("app/left.txt"), "left")?;
+        filesystem::delete_tenant_storage(&current)?;
+        assert!(!tombstone.exists());
         Ok::<_, laravel::Error>(())
     })
     .await?;
