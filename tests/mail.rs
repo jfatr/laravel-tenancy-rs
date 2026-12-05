@@ -270,6 +270,34 @@ async fn invalid_settings_are_refused() -> laravel::Result<()> {
 }
 
 #[laravel::test]
+async fn settings_held_for_a_tenant_the_model_does_not_have_are_not_used() -> laravel::Result<()> {
+    let (_directory, app, outbox) = setup().await;
+    let World { acme, .. } = world(&app).await;
+
+    app.scope(async || {
+        laravel_tenancy::mail::set_mail(acme.id, &MailSettings::new("smtp.acme.test", 587)).await?;
+        // The tenant as a context captured it, settings included, before its row went away.
+        let held = laravel_tenancy::Tenant::find_tenant(acme.id)
+            .await?
+            .unwrap();
+        held.clone().delete().await?;
+        laravel_tenancy::run(&held, async || {
+            mail::to("a@acme.test").send(message("held")).await?;
+            mail::to("a@acme.test").send_background(pinned(message("held background")))
+        })
+        .await??;
+        wait_for(&outbox, 1).await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    let mut sent = take(&outbox);
+    sent.sort();
+    assert_eq!(sent, ["fallback held", "fallback held background"]);
+    Ok(())
+}
+
+#[laravel::test]
 async fn a_tenant_of_another_model_falls_back_without_failing() -> laravel::Result<()> {
     let (_directory, app, outbox) = setup().await;
 

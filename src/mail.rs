@@ -20,10 +20,11 @@
 //!     .credentials("mailer", "secret")).await?;
 //! ```
 //!
-//! The settings are read from the tenant's row on every send, so a change takes effect at once.
-//! A tenant identified with a model other than [`TenancyConfig::model`] (such as a route's
-//! `InitializeTenancy::by_path().model::<Customer>()`) is not in that model's table; its settings
-//! are then those the context holds, as of when tenancy was initialized.
+//! The settings are read from the tenant's row in [`TenancyConfig::model`] on every send, so a
+//! change takes effect at once. A tenant that model doesn't have, because it was deleted since its
+//! context was captured (a queued email) or was identified with another model (such as a route's
+//! `InitializeTenancy::by_path().model::<Customer>()`), has no mail server: its mail goes through
+//! the next mailer of the failover.
 //!
 //! Queued mail runs with the context of the code that queued it, so a queued email is sent with
 //! the settings of the tenant that was current when it was queued, even though the worker runs
@@ -369,9 +370,6 @@ pub(crate) fn register(drivers: &mut laravel::mail::Drivers) {
 struct TenantPin {
     /// The tenant's key, or `None` for the central context.
     tenant: Option<TenantId>,
-    /// The tenant's encrypted settings as the context held them, for a tenant that isn't in
-    /// [`TenancyConfig::model`].
-    settings: Option<String>,
 }
 
 impl TransportOption for TenantPin {
@@ -399,43 +397,26 @@ pub const fn pinned<M: Mailable>(mailable: M) -> Pinned<M> {
 
 impl<M: Mailable> Mailable for Pinned<M> {
     fn build(&self) -> laravel::Result<Message> {
-        let current = crate::current();
-        let settings = current
-            .as_ref()
-            .and_then(|tenant| tenant.internal(SETTINGS_KEY))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
         Ok(self.0.build()?.with(TenantPin {
-            tenant: current.map(|tenant| tenant.id),
-            settings,
+            tenant: crate::tenant_id(),
         }))
     }
 }
 
 /// The settings an email is sent with: those of the tenant it was pinned to, or of the current
-/// tenant, read fresh from [`TenancyConfig::model`]. A tenant that model doesn't have was
-/// identified with another model; its settings are then those the pin or the context holds.
+/// tenant, read fresh from [`TenancyConfig::model`]. A tenant that model doesn't have (deleted
+/// since its context was captured, or identified with another model) has none.
 async fn settings_for(email: &Email) -> laravel::Result<Option<MailSettings>> {
-    let held = match email.option::<TenantPin>()? {
-        Some(pin) => pin.tenant.map(|id| {
-            let mut attributes = Map::new();
-            attributes.insert(
-                format!("{}{SETTINGS_KEY}", crate::INTERNAL_PREFIX),
-                pin.settings.map_or(Value::Null, Value::String),
-            );
-            CurrentTenant {
-                id,
-                attributes: Value::Object(attributes),
-            }
-        }),
-        None => crate::current(),
+    let tenant = match email.option::<TenantPin>()? {
+        Some(pin) => pin.tenant,
+        None => crate::tenant_id(),
     };
-    let Some(held) = held else {
+    let Some(tenant) = tenant else {
         return Ok(None);
     };
-    match TenancyConfig::current().model.find(held.id).await? {
+    match TenancyConfig::current().model.find(tenant).await? {
         Some(fresh) => settings_of(&fresh),
-        None => settings_of(&held),
+        None => Ok(None),
     }
 }
 
@@ -468,7 +449,10 @@ mod smtp {
     use std::fmt::Display;
     use std::future::Future;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
+    use tokio::task::JoinSet;
+    use tokio::time::Instant;
 
     /// Ports that carry mail submission.
     const SUBMISSION_PORTS: [u16; 4] = [25, 465, 587, 2525];
@@ -481,11 +465,12 @@ mod smtp {
     /// connection goes to the addresses that were checked, in order. [`allow_private_hosts`] lifts
     /// these checks, for a development server such as Mailpit on `localhost:1025`.
     ///
-    /// A send fails, so the failover can use the next mailer, while nothing was transmitted: when
-    /// the host can't be reached, refuses the sender or a recipient, or takes too long before the
-    /// message is sent. Once the message has been sent, a refusal from the server fails too, but a
-    /// lost connection or a missing reply leaves the outcome unknown: that is reported to the
-    /// error handler and the send counts as done, so the failover doesn't send a second copy.
+    /// A send fails, so the failover can use the next mailer, while the server can't have taken
+    /// the message: when the host can't be reached, refuses the sender or a recipient, takes too
+    /// long, or the connection breaks before the whole message has been handed to it. Once it
+    /// has, a refusal from the server fails too, but a lost connection or a missing reply leaves
+    /// the outcome unknown: that is reported to the error handler and the send counts as done, so
+    /// the failover doesn't send a second copy.
     ///
     /// [`allow_private_hosts`]: Smtp::allow_private_hosts
     #[derive(Debug, Clone)]
@@ -512,8 +497,10 @@ mod smtp {
         }
 
         /// How long each step may take: reaching the server and getting it to accept the
-        /// recipients, then sending the message and getting the server's reply. Twenty seconds by
-        /// default.
+        /// recipients, then sending the message and getting the server's reply. Within the first
+        /// step, the host's addresses race: the next one starts when the previous one fails or
+        /// after its share of the time left, and the first connection that is ready is used.
+        /// Twenty seconds by default.
         #[must_use]
         pub const fn timeout(mut self, timeout: Duration) -> Self {
             self.timeout = timeout;
@@ -570,27 +557,9 @@ mod smtp {
             email: &Email,
             raw: &[u8],
         ) -> laravel::Result<AsyncSmtpConnection> {
+            let deadline = Instant::now() + self.timeout;
             let addresses = self.resolve(settings).await?;
-            let tls = || TlsParameters::new(settings.host.clone()).map_err(failed("tls"));
-            let hello = ClientId::default();
-            let wrapper = match settings.encryption {
-                Encryption::Tls => Some(tls()?),
-                Encryption::StartTls | Encryption::None => None,
-            };
-            let mut conn = AsyncSmtpConnection::connect_tokio1(
-                &addresses[..],
-                Some(self.timeout),
-                &hello,
-                wrapper,
-                None,
-            )
-            .await
-            .map_err(failed("connect"))?;
-            if settings.encryption == Encryption::StartTls {
-                conn.starttls(tls()?, &hello)
-                    .await
-                    .map_err(failed("starttls"))?;
-            }
+            let mut conn = Self::connect(settings, &addresses, deadline).await?;
             if let (Some(user), Some(password)) = (&settings.username, &settings.password) {
                 conn.auth(
                     &[Mechanism::Plain, Mechanism::Login],
@@ -646,6 +615,81 @@ mod smtp {
         }
     }
 
+    impl Smtp {
+        /// Reach the server and secure the connection. Nothing is transmitted yet, so the
+        /// addresses race: the next one starts when the previous one fails or after its share of
+        /// the time left until `deadline`, without stopping the earlier ones, and the first
+        /// connection that is ready is used. Dropping the others sends nothing.
+        async fn connect(
+            settings: &MailSettings,
+            addresses: &[SocketAddr],
+            deadline: Instant,
+        ) -> laravel::Result<AsyncSmtpConnection> {
+            let wrapper = match settings.encryption {
+                Encryption::Tls => Some(tls(&settings.host)?),
+                Encryption::StartTls | Encryption::None => None,
+            };
+            let mut queue = addresses.iter().copied();
+            let mut attempts = JoinSet::new();
+            let mut last = None;
+            loop {
+                if let Some(address) = queue.next() {
+                    attempts.spawn(handshake(
+                        address,
+                        settings.host.clone(),
+                        settings.encryption,
+                        wrapper.clone(),
+                    ));
+                }
+                let waiting = u32::try_from(queue.len()).unwrap_or(u32::MAX);
+                let wake = if waiting == 0 {
+                    deadline
+                } else {
+                    let now = Instant::now();
+                    now + deadline.saturating_duration_since(now) / waiting.saturating_add(1)
+                };
+                match tokio::time::timeout_at(wake, attempts.join_next()).await {
+                    Ok(Some(Ok(Ok(conn)))) => return Ok(conn),
+                    Ok(Some(Ok(Err(error)))) => last = Some(error),
+                    Ok(Some(Err(error))) => last = Some(failed("connect")(error)),
+                    Ok(None) => {
+                        return Err(last.unwrap_or_else(|| {
+                            laravel::Error::msg("tenant mail: the host has no address")
+                        }));
+                    }
+                    Err(_) if waiting == 0 => {
+                        return Err(laravel::Error::msg("tenant mail: the server timed out"));
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+
+    /// The TLS parameters for `host`.
+    fn tls(host: &str) -> laravel::Result<TlsParameters> {
+        TlsParameters::new(host.to_owned()).map_err(failed("tls"))
+    }
+
+    /// Open a connection to one address of the host and secure it.
+    async fn handshake(
+        address: SocketAddr,
+        host: String,
+        encryption: Encryption,
+        wrapper: Option<TlsParameters>,
+    ) -> laravel::Result<AsyncSmtpConnection> {
+        let hello = ClientId::default();
+        let mut conn = AsyncSmtpConnection::connect_tokio1(address, None, &hello, wrapper, None)
+            .await
+            .map_err(failed("connect"))?;
+        if encryption == Encryption::StartTls {
+            conn.starttls(tls(&host)?, &hello)
+                .await
+                .map_err(failed("starttls"))?;
+        }
+        Ok(conn)
+    }
+
     /// Map a `lettre` error to a send failure. `lettre`'s errors carry no credentials.
     fn failed<E: Display>(what: &'static str) -> impl Fn(E) -> laravel::Error {
         move |error| laravel::Error::msg(format!("tenant mail: {what}: {error}"))
@@ -669,25 +713,40 @@ mod smtp {
         ) -> laravel::Result<SentMessage> {
             self.check(settings)?;
             let raw = email.to_mime().await?;
-            let mut conn = within(self.timeout, self.prepare(settings, email, &raw)).await?;
-            let outcome = tokio::time::timeout(self.timeout, conn.message(&raw)).await;
-            conn.abort().await;
-            match outcome {
-                Ok(Ok(_)) => Ok(SentMessage::default()),
+            let prepared = Box::pin(self.prepare(settings, email, &raw));
+            let mut conn = within(self.timeout, prepared).await?;
+            // `lettre` asks for the next part only once it has written the previous one, so this
+            // is set once the whole body has been handed to the connection and only the end
+            // marker and the reply are left.
+            let written = AtomicBool::new(false);
+            let body = std::iter::once(&raw[..]).chain(std::iter::from_fn(|| {
+                written.store(true, Ordering::Relaxed);
+                None
+            }));
+            let outcome = tokio::time::timeout(self.timeout, conn.message_iter(body)).await;
+            let error = match outcome {
+                Ok(Ok(_)) => {
+                    // A server that never answers QUIT doesn't hold the send.
+                    let _ = tokio::time::timeout(self.timeout, conn.quit()).await;
+                    return Ok(SentMessage::default());
+                }
                 Ok(Err(error)) if error.is_permanent() || error.is_transient() => {
-                    Err(failed("the server refused the email")(error))
+                    return Err(failed("the server refused the email")(error));
                 }
-                Ok(Err(error)) => {
-                    laravel::report(failed("outcome unknown after the message was sent")(error));
-                    Ok(SentMessage::default())
-                }
-                Err(_) => {
-                    laravel::report(laravel::Error::msg(
-                        "tenant mail: outcome unknown after the message was sent: the server timed out",
-                    ));
-                    Ok(SentMessage::default())
-                }
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "the server timed out".to_owned(),
+            };
+            // The session is broken or still reading the message, so it is dropped without QUIT.
+            drop(conn);
+            if !written.load(Ordering::Relaxed) {
+                return Err(laravel::Error::msg(format!(
+                    "tenant mail: the connection broke before the message was sent: {error}"
+                )));
             }
+            laravel::report(laravel::Error::msg(format!(
+                "tenant mail: outcome unknown after the message was sent: {error}"
+            )));
+            Ok(SentMessage::default())
         }
     }
 
