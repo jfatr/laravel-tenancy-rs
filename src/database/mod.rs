@@ -332,8 +332,7 @@ pub async fn delete_database(tenant: &CurrentTenant) -> laravel::Result<()> {
     .await
 }
 
-/// Runs `work` with `tenant` current, initialized without its model ([`run_current`]): features
-/// that read the tenant's row take it as a row of [`TenancyConfig::model`](crate::TenancyConfig).
+/// Runs `work` with `tenant` current ([`run_current`]), as the model its copy names.
 async fn with_tenant_connection<T, F>(tenant: &CurrentTenant, work: F) -> laravel::Result<T>
 where
     F: AsyncFnOnce(AnyConnection) -> laravel::Result<T>,

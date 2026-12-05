@@ -23,7 +23,9 @@ const SUFFIX: &str = "tenancy.storage_suffix";
 /// starts with a dot (`.`, `..`, hidden names and the deletion tombstones), or one with a path
 /// separator or a NUL, and on Windows one with a `:` (a drive prefix such as `C:`, or an alternate
 /// data stream). Storage directories, public symlinks and log directories are named after
-/// the key, so such a key would reach outside its own directory.
+/// the key, so such a key would reach outside its own directory. Keys that differ only in case
+/// are not refused: on a case-insensitive file system (macOS's and Windows's defaults) they name
+/// the same directories and share their files.
 ///
 /// # Errors
 /// Returns [`std::io::ErrorKind::InvalidInput`] for such a key.

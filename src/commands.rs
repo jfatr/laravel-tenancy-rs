@@ -25,12 +25,19 @@ use std::{collections::BTreeMap, ffi::OsString, fmt, path::PathBuf, sync::Arc};
 /// default connection.
 pub const RUN_TENANT_ENV: &str = "TENANCY_RUN_TENANT";
 
+/// Environment variable naming, as the hex of its UTF-8 bytes, the tenant of a `tenants:run`
+/// subprocess whose key holds a NUL, which [`RUN_TENANT_ENV`] can't carry. Read before
+/// [`RUN_TENANT_ENV`]; the spawner sets only one of the two.
+pub const RUN_TENANT_HEX_ENV: &str = "TENANCY_RUN_TENANT_HEX";
+
 /// Environment variable overriding the executable `tenants:run` and `-p/--processes` spawn,
 /// which is [`std::env::current_exe`] otherwise.
 pub const RUN_EXECUTABLE_ENV: &str = "TENANCY_RUN_EXECUTABLE";
 
-/// Tenant selection shared by the commands (`HasTenantOptions`).
-#[derive(Debug, Clone, clap::Args)]
+/// Tenant selection shared by the commands (`HasTenantOptions`). Built by clap (`#[command(flatten)]`)
+/// or from [`Default`], then its fields set: it may gain fields.
+#[derive(Debug, Clone, Default, clap::Args)]
+#[non_exhaustive]
 pub struct TenantOptions {
     /// The tenants to run for. Every tenant when empty.
     #[arg(long = "tenants", num_args = 1..)]
@@ -41,6 +48,10 @@ pub struct TenantOptions {
     /// Include pending tenants.
     #[arg(long = "with-pending")]
     pub with_pending: bool,
+    /// A tenant to run for, as the hex of its key's UTF-8 bytes: how a tenant process gets a key
+    /// holding a NUL, which a command line can't carry. Added to `--tenants`.
+    #[arg(long = "tenant-hex", hide = true)]
+    pub tenant_hex: Option<String>,
 }
 
 impl TenantOptions {
@@ -49,9 +60,18 @@ impl TenantOptions {
     /// # Errors
     /// Returns database errors.
     pub async fn tenants(&self) -> laravel::Result<Vec<CurrentTenant>> {
+        let mut tenants = self.tenants.clone();
+        if let Some(hex) = &self.tenant_hex {
+            tenants.push(crate::current::key_from_hex(hex).ok_or_else(|| {
+                laravel::abort_with(
+                    500,
+                    format!("--tenant-hex is not a hex tenant key: `{hex}`"),
+                )
+            })?);
+        }
         // Both lists filter in the query, under the key column's collation, in one read: a
         // tenant's process (`--tenants=<key>`) reads one row.
-        let ids = (!self.tenants.is_empty()).then_some(self.tenants.as_slice());
+        let ids = (!tenants.is_empty()).then_some(tenants.as_slice());
         TenancyConfig::current()
             .model
             .select(ids, &self.skip_tenants, self.with_pending)
@@ -139,11 +159,13 @@ fn executable() -> laravel::Result<PathBuf> {
 /// How a tenant process is told its tenant.
 #[derive(Debug, Clone, Copy)]
 enum TenantSelection {
-    /// `--tenants=<key>`, one argument, after the arguments, for a `tenants:*` command; the child
+    /// `--tenants=<key>`, one argument, after the arguments, for a `tenants:*` command (a key
+    /// holding a NUL, which no argument can carry, as `--tenant-hex=<hex of the key>`); the child
     /// boots central even when this process is a `tenants:run` subprocess.
     Option,
-    /// [`RUN_TENANT_ENV`], with `--no-interaction` before the arguments, for any command
-    /// (`tenants:run`): the whole process belongs to the tenant.
+    /// [`RUN_TENANT_ENV`] (a key holding a NUL in [`RUN_TENANT_HEX_ENV`]), with `--no-interaction`
+    /// before the arguments, for any command (`tenants:run`): the whole process belongs to the
+    /// tenant.
     Environment,
 }
 
@@ -156,21 +178,30 @@ fn tenant_process(
     selection: TenantSelection,
 ) -> tokio::process::Command {
     let mut process = tokio::process::Command::new(executable);
-    process.kill_on_drop(true);
-    match selection {
-        TenantSelection::Option => {
-            // A child of a `tenants:run` subprocess would boot as that process's tenant.
-            process
-                .args(arguments)
-                // One argument, so a key that starts with `-` stays a value.
-                .arg(format!("--tenants={tenant}"))
-                .env_remove(RUN_TENANT_ENV);
+    // A child of a `tenants:run` subprocess would boot as that process's tenant; the spawner
+    // sets at most one of the two below.
+    process
+        .kill_on_drop(true)
+        .env_remove(RUN_TENANT_ENV)
+        .env_remove(RUN_TENANT_HEX_ENV);
+    // A NUL can't be passed in an argument or an environment variable: such a key goes as hex.
+    let hex = tenant
+        .contains('\0')
+        .then(|| crate::current::hex_key(tenant));
+    match (selection, hex) {
+        (TenantSelection::Option, None) => {
+            // One argument, so a key that starts with `-` stays a value.
+            process.args(arguments).arg(format!("--tenants={tenant}"));
         }
-        TenantSelection::Environment => {
-            process
-                .arg("--no-interaction")
-                .args(arguments)
-                .env(RUN_TENANT_ENV, tenant);
+        (TenantSelection::Option, Some(hex)) => {
+            process.args(arguments).arg(format!("--tenant-hex={hex}"));
+        }
+        (TenantSelection::Environment, hex) => {
+            process.arg("--no-interaction").args(arguments);
+            match hex {
+                None => process.env(RUN_TENANT_ENV, tenant),
+                Some(hex) => process.env(RUN_TENANT_HEX_ENV, hex),
+            };
         }
     }
     process
@@ -178,7 +209,7 @@ fn tenant_process(
 
 /// Run `executable` (normally this binary, [`std::env::current_exe`]) for one tenant:
 /// `<executable> <arguments…> --tenants=<key>` (one argument, so a key starting with `-` stays
-/// a value), without standard input and with `NO_COLOR` set,
+/// a value; a key holding a NUL as `--tenant-hex=<hex of the key>`), without standard input and with `NO_COLOR` set,
 /// and wait for it, keeping its output. The process is killed if the returned future is dropped.
 ///
 /// # Errors
@@ -736,7 +767,7 @@ impl TenantCommands {
                         return Ok(code);
                     }
                 };
-                crate::tenancy::run_configured(tenant, || command.handle(console)).await??;
+                crate::tenancy::run_current(tenant, || command.handle(console)).await??;
                 Ok(0)
             })
         });
@@ -1024,5 +1055,63 @@ mod tests {
         assert_eq!(arguments, ["tenants:migrate", "--tenants=-acme"]);
         let child = <Child as clap::Parser>::try_parse_from(["app", "--tenants=-acme"]).unwrap();
         assert_eq!(child.options.tenants, ["-acme"]);
+    }
+
+    #[test]
+    fn a_key_with_a_nul_goes_as_hex() {
+        let key = "ac\0me";
+        let option = tenant_process(
+            Path::new("app"),
+            &["tenants:migrate"],
+            key,
+            TenantSelection::Option,
+        );
+        let arguments: Vec<_> = option
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(arguments, ["tenants:migrate", "--tenant-hex=6163006d65"]);
+
+        let environment =
+            tenant_process(Path::new("app"), &["x"], key, TenantSelection::Environment);
+        let envs: Vec<_> = environment
+            .as_std()
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert!(
+            envs.contains(&(RUN_TENANT_ENV.to_owned(), None)),
+            "{envs:?}"
+        );
+        assert!(
+            envs.contains(&(RUN_TENANT_HEX_ENV.to_owned(), Some("6163006d65".to_owned()))),
+            "{envs:?}"
+        );
+        assert_eq!(
+            crate::current::key_from_hex("6163006d65").as_deref(),
+            Some(key)
+        );
+        assert_eq!(crate::current::key_from_hex("616"), None);
+        assert_eq!(crate::current::key_from_hex("ff"), None);
+    }
+
+    #[test]
+    fn a_bad_tenant_hex_fails_before_any_read() {
+        #[derive(clap::Parser)]
+        struct Child {
+            #[command(flatten)]
+            options: TenantOptions,
+        }
+        let child = <Child as clap::Parser>::try_parse_from(["app", "--tenant-hex=zz"]).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(runtime.block_on(child.options.tenants()).is_err());
     }
 }

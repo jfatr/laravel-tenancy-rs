@@ -16,13 +16,24 @@ a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.2", features = ["database-postgres"] }
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.3", default-features = false, features = ["database-postgres"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.4", default-features = false, features = ["database-postgres"] }
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
 uses (`database-sqlite`, `database-postgres`, `database-mysql`), and `mail-smtp` to send tenants'
 mail over SMTP. `laravel-rust` is a caret
 dependency (`0.2`), so the crate combines with any 0.2.x application.
+
+## Upgrading from 0.3
+
+0.4.0 breaks a few struct literals and exhaustive matches (the full list is in
+[CHANGELOG.md](CHANGELOG.md)):
+
+- `CurrentTenant { id, attributes }` → `CurrentTenant::new(id, attributes)`, or
+  `tenant.to_current()`, which also records the tenant's model.
+- `TenantOptions { … }` → `TenantOptions::default()`, then set its fields.
+- `DatabaseTenancyConfig { … }` and `TenancyConfig { … }` literals need `..Default::default()`.
+- `match` on `Error` or `PipelineStep` needs a `_` arm: both are `#[non_exhaustive]` now.
 
 ## Quick start (single database)
 
@@ -84,7 +95,14 @@ async fn open_issues(tenant: &Tenant) -> laravel::Result<u64> {
 `Tenant` (`tenants` table) has a string key (a UUID v7 when none is given), a `data` JSON column for virtual columns and internal
 keys (`tenancy_db_name`, …) and a `pending_since` column. Storage directories, public symlinks
 and log directories are named after the key, so they refuse a key that is empty, starts with a
-dot, or holds a path separator or a NUL. Use your own model — Support's `Customer` — by
+dot, or holds a path separator or a NUL. On a case-insensitive file system (macOS's and
+Windows's defaults) two keys that differ only in case, such as `acme` and `ACME`, name the same
+directories and share their files: keep keys distinct beyond case there, for example lowercase.
+`CurrentTenant`, the copy the context stores, also records the model it was read through
+(`CurrentTenant::model()`), so two models' tenants that share a key stay apart. Since 0.4.0, its
+fields aren't all public, so build one with `CurrentTenant::new(id, attributes)` (a copy of no
+known model) or `TenantModel::to_current()`.
+Use your own model — Support's `Customer` — by
 implementing [`TenantModel`]:
 
 ```rust,ignore
@@ -282,10 +300,11 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
   apply at once. A tenant that model doesn't have (deleted since its mail was queued, or
   identified with another model, such as a route's `.model::<Customer>()`, even one sharing a
   key with a row of that model) has no mail server:
-  its mail goes to the fallback. A tenant initialized without its model (`initialize_current`,
-  `run_current`, the database helpers given a `CurrentTenant`) is taken as a row of
-  `TenancyConfig::model`, so its mail goes through that model's row with its key. Queued mail carries the dispatcher's context, so the worker
-  sends with the tenant that queued it.
+  its mail goes to the fallback. A `CurrentTenant` remembers the model it was made from
+  (`to_current()`, every tenant the crate reads), so `initialize_current`, `run_current` and the
+  database helpers keep it; only a copy built with `CurrentTenant::new` (or `fake_tenant`) is
+  taken as a row of `TenancyConfig::model`. Queued mail carries the dispatcher's context, so the
+  worker sends with the tenant that queued it.
 - `send_background` shares the live context: an unpinned background email uses whichever tenant
   is current when its transport runs, possibly the central context or another tenant after a
   nested `run(..)` restores it. Wrap such mailables in `mail::pinned(..)`, which fixes the tenant
@@ -450,7 +469,9 @@ another, so there are two modes:
 
 - **Subprocess (any command).** For each tenant, `tenants:run` spawns the application's own
   executable (`std::env::current_exe()`, or `TENANCY_RUN_EXECUTABLE`) with
-  `--no-interaction <command> <args…>` and `TENANCY_RUN_TENANT=<id>`. In that process the
+  `--no-interaction <command> <args…>` and `TENANCY_RUN_TENANT=<id>` (a key holding a NUL,
+  which no environment variable can carry, goes as `TENANCY_RUN_TENANT_HEX=<hex of the key>`;
+  code that checks for a `tenants:run` child should check both). In that process the
   provider initializes the tenant at boot. Every context then adopts it (`current()`, `tenant()`
   and the bootstrappers' state). Inside `central(..)` the context is central; leaving the
   tenant any other way, such as a failed `reinitialize()`, falls back to the process tenant. With database tenancy, the tenant's connection becomes the default connection,
@@ -483,7 +504,7 @@ another, so there are two modes:
 `-p/--processes <N>` (alias `--parallel`), as v4. The default, `1`, runs the tenants one by one in
 the command's own process. With `N > 1` each tenant runs in a process of its own, up to `N` at
 once: the command runs the application's binary again (`current_exe()`, or
-`TENANCY_RUN_EXECUTABLE`, with `tenants:migrate --tenants=<key>`, plus `--step` / `--with-pending`). Each tenant's output is printed when its process ends,
+`TENANCY_RUN_EXECUTABLE`, with `tenants:migrate --tenants=<key>`, or `--tenant-hex=<hex of the key>` for a key holding a NUL, plus `--step` / `--with-pending`). Each tenant's output is printed when its process ends,
 every line prefixed with `[<tenant id>]`, then the failed tenants are listed. Without
 `--skip-failing`, no tenant starts after the first failure (the running ones finish); with it,
 every tenant runs. The command fails when any tenant failed.
@@ -513,7 +534,7 @@ The `testing` feature adds `laravel_tenancy::testing`. Enable it in your tests o
 
 ```toml
 [dev-dependencies]
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.3", features = ["testing"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.4", features = ["testing"] }
 ```
 
 `refresh_database` rolls back each test's writes on the central database. A tenant database is a

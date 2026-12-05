@@ -165,7 +165,8 @@ impl TenantLogs {
 
     /// The directory holding `tenant`'s log files. A key that can't name a directory (empty,
     /// starting with a dot, or with a path separator or a NUL) gets no files: its lines are
-    /// dropped and reported on stderr, and deleting its logs fails.
+    /// dropped and reported on stderr, and deleting its logs fails. Keys that differ only in case
+    /// share a directory on a case-insensitive file system.
     #[must_use]
     pub fn directory(&self, tenant: &str) -> PathBuf {
         self.directory.of(tenant)

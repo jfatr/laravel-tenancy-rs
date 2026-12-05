@@ -1,5 +1,6 @@
-//! Seeding the database of a tenant of another model, while that tenant is current, keeps its
-//! model: mail the seeder sends doesn't go through the configured model's tenant with that key.
+//! Seeding the database of a tenant of another model keeps its
+//! model: mail the seeder sends doesn't go through the configured model's tenant with that key,
+//! whether the tenant is current or not.
 
 mod support;
 
@@ -123,4 +124,44 @@ async fn seeding_a_current_tenant_of_another_model_keeps_its_model() -> laravel:
 
     assert_eq!(*outbox.lock().unwrap(), ["fallback seeded"]);
     Ok(())
+}
+
+#[laravel::test]
+async fn seeding_a_tenant_of_another_model_from_the_central_context_keeps_its_model()
+-> laravel::Result<()> {
+    let (_directory, app, outbox) = setup().await;
+    let World { acme, .. } = world(&app).await;
+
+    app.scope(async || {
+        laravel_tenancy::mail::set_mail(acme.id.clone(), &MailSettings::new("smtp.acme.test", 587))
+            .await?;
+        let customer = laravel::model::create!(Customer {
+            id: acme.id.clone(),
+            name: "Customer with Acme's key"
+        })
+        .await?;
+        // The copy remembers it is a Customer, though no tenant is current.
+        laravel_tenancy::database::seed_database(&customer.to_current()?).await?;
+        // A copy of the configured model with that key does go through Acme's server.
+        laravel_tenancy::database::seed_database(&acme.to_current()?).await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    assert_eq!(
+        *outbox.lock().unwrap(),
+        ["fallback seeded", "tenant smtp.acme.test seeded"]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_copy_stored_before_models_were_recorded_has_none() {
+    let copy: laravel_tenancy::CurrentTenant =
+        serde_json::from_value(serde_json::json!({ "id": "acme", "attributes": {} })).unwrap();
+    assert_eq!(copy.model(), None);
+    assert_eq!(
+        copy,
+        laravel_tenancy::CurrentTenant::new("acme".into(), serde_json::json!({}))
+    );
 }

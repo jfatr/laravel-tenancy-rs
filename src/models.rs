@@ -174,11 +174,24 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
     /// # Errors
     /// Returns serialization errors.
     fn to_current(&self) -> serde_json::Result<CurrentTenant> {
-        Ok(CurrentTenant {
-            id: self.tenant_key(),
-            attributes: serde_json::to_value(self)?,
-        })
+        Ok(
+            CurrentTenant::new(self.tenant_key(), serde_json::to_value(self)?)
+                .labelled(label::<Self>()),
+        )
     }
+}
+
+/// `T`'s type path, the label of its tenant copies, with `T`'s handle registered under it, so a
+/// copy's model can be found again ([`TenantModelHandle::by_type`]) and a path two types share is
+/// known to be ambiguous.
+fn label<T: TenantModel>() -> &'static str {
+    TenantModelHandle::of::<T>().type_id
+}
+
+/// `tenant` as the context stores it, labelled with `T`'s type path even when `T` overrides
+/// [`TenantModel::to_current`].
+pub(crate) fn stamped<T: TenantModel>(tenant: &T) -> serde_json::Result<CurrentTenant> {
+    Ok(tenant.to_current()?.labelled(label::<T>()))
 }
 
 /// Tenants that may be created ahead of time and handed out later (`HasPending`).
@@ -315,7 +328,7 @@ impl TenantModelHandle {
             find: |id| {
                 Box::pin(async move {
                     match T::find_tenant(id).await? {
-                        Some(tenant) => Ok(Some(tenant.to_current()?)),
+                        Some(tenant) => Ok(Some(stamped(&tenant)?)),
                         None => Ok(None),
                     }
                 })
@@ -323,13 +336,13 @@ impl TenantModelHandle {
             find_fresh: |id| {
                 Box::pin(async move {
                     let tenant = T::find_tenant_fresh(id).await?;
-                    Ok(tenant.map(|tenant| tenant.to_current()).transpose()?)
+                    Ok(tenant.map(|tenant| stamped(&tenant)).transpose()?)
                 })
             },
             find_committed: |id| {
                 Box::pin(async move {
                     let tenant = T::find_tenant_committed(id).await?;
-                    Ok(tenant.map(|tenant| tenant.to_current()).transpose()?)
+                    Ok(tenant.map(|tenant| stamped(&tenant)).transpose()?)
                 })
             },
             find_by: |column, value| {
@@ -338,7 +351,7 @@ impl TenantModelHandle {
                         .filter(laravel::db::col(column.as_str()).eq(value))
                         .first()
                         .await?;
-                    Ok(tenant.map(|tenant| tenant.to_current()).transpose()?)
+                    Ok(tenant.map(|tenant| stamped(&tenant)).transpose()?)
                 })
             },
             all: |_include_pending, ids, except| {
@@ -353,7 +366,7 @@ impl TenantModelHandle {
                     let tenants = query.order_by(T::META.key).get().await?;
                     Ok(tenants
                         .iter()
-                        .map(TenantModel::to_current)
+                        .map(stamped)
                         .collect::<serde_json::Result<_>>()?)
                 })
             },
@@ -398,7 +411,7 @@ impl TenantModelHandle {
                                 );
                             }
                             tenant.write_internal(values.clone()).await?;
-                            Ok(tenant.to_current()?)
+                            Ok(stamped(&tenant)?)
                         })
                         .await?;
                     // Published once the write commits, the outer transaction's commit included.
@@ -432,7 +445,7 @@ impl TenantModelHandle {
                     let tenants = query.order_by(T::META.key).get().await?;
                     Ok(tenants
                         .iter()
-                        .map(TenantModel::to_current)
+                        .map(stamped)
                         .collect::<serde_json::Result<_>>()?)
                 })
             },

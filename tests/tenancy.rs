@@ -455,7 +455,7 @@ async fn writes_through_another_model_leave_the_current_tenant_alone() -> larave
 /// A typed `run` given the very copy a model-less context stores changes nothing, so an internal
 /// write inside it stays in the context after it ends.
 #[laravel::test]
-async fn a_typed_run_over_the_same_untyped_copy_keeps_its_writes() -> laravel::Result<()> {
+async fn a_typed_run_over_the_same_labelled_copy_keeps_its_writes() -> laravel::Result<()> {
     let (_directory, app) = setup().await;
     let World { acme, .. } = world(&app).await;
     app.scope(async || {
@@ -476,6 +476,41 @@ async fn a_typed_run_over_the_same_untyped_copy_keeps_its_writes() -> laravel::R
         Ok(())
     })
     .await
+}
+
+#[laravel::test]
+async fn a_typed_run_over_the_same_unlabelled_copy_keeps_its_writes() -> laravel::Result<()> {
+    let (_directory, app) = setup().await;
+    let World { acme, .. } = world(&app).await;
+    app.scope(async || {
+        // A copy of no known model, with the very attributes of Acme's row.
+        let copy =
+            laravel_tenancy::CurrentTenant::new(acme.id.clone(), serde_json::to_value(&acme)?);
+        laravel_tenancy::initialize_current(copy).await?;
+        laravel_tenancy::run(&acme, async || {
+            let mut values = serde_json::Map::new();
+            values.insert("tenancy_note".into(), serde_json::json!(1));
+            laravel_tenancy::TenancyConfig::current_or_default()
+                .model
+                .write_internal(acme.id.clone(), values)
+                .await
+        })
+        .await??;
+        let current = laravel_tenancy::current().expect("acme stays current");
+        assert_eq!(current.attributes["data"]["tenancy_note"], 1);
+        laravel_tenancy::end().await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    // The same copy is neither initialized again nor restored.
+    assert_eq!(
+        audit(&app).await,
+        [
+            format!("initialized {}", acme.id),
+            format!("ended {}", acme.id)
+        ]
+    );
+    Ok(())
 }
 
 /// An application tenant model that shares the crate model's struct name.

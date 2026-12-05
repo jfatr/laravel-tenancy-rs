@@ -663,7 +663,8 @@ impl<A: MakesConsoleRequests> TenantCommands for A {
 
 /// A [`CurrentTenant`] with a fresh key and `attributes` (merged into a `data` object), for unit
 /// tests of bootstrappers and listeners that need no database, as a typical app's
-/// `tenantNamed('ayax')` mock.
+/// `tenantNamed('ayax')` mock. It has no model, so it is taken as a row of
+/// [`TenancyConfig::model`](crate::TenancyConfig).
 #[must_use]
 pub fn fake_tenant(attributes: Value) -> CurrentTenant {
     let id = laravel::str::uuid().to_string();
@@ -676,10 +677,8 @@ pub fn fake_tenant(attributes: Value) -> CurrentTenant {
             map
         }
     };
-    CurrentTenant {
-        attributes: serde_json::json!({ "id": id, "data": data }),
-        id,
-    }
+    let attributes = serde_json::json!({ "id": id, "data": data });
+    CurrentTenant::new(id, attributes)
 }
 
 /// Assert that `tenant` is the current tenant.

@@ -1,8 +1,8 @@
 //! `tenants:run`, in both modes.
 //!
 //! This test has no libtest harness: the binary is also the application that `tenants:run`
-//! spawns (its default executable is `current_exe()`). With `TENANCY_RUN_TENANT` set it runs as
-//! that child application; otherwise it runs the scenarios below as the parent.
+//! spawns (its default executable is `current_exe()`). With `TENANCY_RUN_TENANT` (or
+//! `TENANCY_RUN_TENANT_HEX`) set it runs as that child application; otherwise it runs the scenarios below as the parent.
 #![allow(
     missing_docs,
     clippy::unused_async,
@@ -23,7 +23,7 @@ use laravel::{
 use laravel_tenancy::{
     EndingTenancy, InitializeTenancyForJob, InitializingTenancy, TenancyConfig, TenancyEnded,
     Tenant, TenantId, TenantModel,
-    commands::{RUN_EXECUTABLE_ENV, RUN_TENANT_ENV, TenantCommand},
+    commands::{RUN_EXECUTABLE_ENV, RUN_TENANT_ENV, RUN_TENANT_HEX_ENV, TenantCommand},
     database::{DatabaseTenancyBootstrapper, DatabaseTenancyConfig},
     lifecycle::{PipelineStep, Pipelines},
     logs::TenantLogs,
@@ -915,7 +915,8 @@ fn application_with(central_url: &str) -> Application {
 }
 
 fn main() -> ExitCode {
-    if std::env::var_os(RUN_TENANT_ENV).is_some() {
+    if std::env::var_os(RUN_TENANT_ENV).is_some() || std::env::var_os(RUN_TENANT_HEX_ENV).is_some()
+    {
         let code = application().run();
         laravel_tenancy::logs::flush().expect("the tenant logs are flushed");
         return code;
@@ -1106,6 +1107,7 @@ async fn scenarios() {
     child_logs(&app, &acme, &globex).await;
     executable_checks(&app, &acme, &globex).await;
     in_memory_tenant(&app, &acme, &globex).await;
+    nul_key_tenant(&app).await;
 
     // The parent stays central throughout.
     app.scope(async || assert!(laravel_tenancy::current().is_none()))
@@ -1302,6 +1304,34 @@ async fn in_memory_tenant(app: &Application, acme: &Tenant, globex: &Tenant) {
         notes(app, globex).await.last().unwrap(),
         "y @ globex via tenant"
     );
+}
+
+/// A tenant whose key holds a NUL, which no argument or environment variable can carry, reaches
+/// its subprocess intact (as hex).
+async fn nul_key_tenant(app: &Application) {
+    let tenant = app
+        .scope(async || {
+            create!(Tenant {
+                id: "nul\0key",
+                data: Json(
+                    serde_json::json!({ "name": "nul", "tenancy_db_name": "nulkey.sqlite" })
+                )
+            })
+            .await
+        })
+        .await
+        .unwrap();
+    app.command_args([
+        "tenants:run",
+        "--tenants",
+        "nul\0key",
+        "--",
+        "notes:add",
+        "z",
+    ])
+    .await
+    .assert_successful();
+    assert_eq!(notes(app, &tenant).await, ["z @ nul via tenant"]);
 }
 
 /// An option in the command's place, and a centrally dispatched job in a tenant subprocess.

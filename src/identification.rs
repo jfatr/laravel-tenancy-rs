@@ -320,7 +320,10 @@ pub async fn resolve_with(
     let Some(ttl) = config.resolver_cache else {
         return lookup(payload, model, &config).await;
     };
+    // One key per payload, whatever the model: an entry another model's route stored (or one
+    // stored before entries knew their model) is a miss, and its lookup replaces it.
     if let Some(entry) = global(laravel::cache::get::<CachedTenant>(&cache_key(payload))).await?
+        && entry.tenant.model() == Some(model.type_id())
         && Some(&entry.generation) == generation(&entry.tenant.id).await?.as_ref()
     {
         return Ok(entry.tenant);
@@ -508,7 +511,7 @@ impl<T: TenantModel> Middleware for InitializeTenancy<T> {
             Ok(tenant) => tenant,
             Err(error) => return self.fail(error, request, next).await,
         };
-        crate::tenancy::initialize_context(tenant, Some(model.type_id())).await?;
+        crate::tenancy::initialize_context(tenant.labelled(model.type_id())).await?;
         let response = database::scoped(next.run(request)).await;
         crate::tenancy::end_context().await?;
         Ok(response)

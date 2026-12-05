@@ -1,7 +1,7 @@
 use crate::{
     Domain, TenancyConfig, Tenant, TenantModel,
     cache::TenantAwareStore,
-    commands::{RUN_TENANT_ENV, TenantCommand, TenantCommands},
+    commands::{RUN_TENANT_ENV, RUN_TENANT_HEX_ENV, TenantCommand, TenantCommands},
     lifecycle::{self, DomainChange},
 };
 use laravel::{
@@ -29,8 +29,8 @@ pub struct TenantAwareStoreSettings {
 ///   [tenant-aware commands](Self::tenant_command) `tenants:run` runs in-process, and the
 ///   `tenancy` cache driver ([`TenantAwareStore`]);
 /// - registers the `tenant` mail driver ([`mail`](crate::mail));
-/// - in a `tenants:run` subprocess (the [`RUN_TENANT_ENV`] variable is set), initializes that
-///   tenant at boot for the whole process.
+/// - in a `tenants:run` subprocess (the [`RUN_TENANT_ENV`] or [`RUN_TENANT_HEX_ENV`] variable is
+///   set), initializes that tenant at boot for the whole process.
 ///
 /// Migrations, identification middleware and job middleware stay application-owned.
 pub struct TenancyServiceProvider<T = Tenant> {
@@ -147,13 +147,22 @@ impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
     }
 
     async fn boot(&self, _app: &Container) -> laravel::Result<()> {
-        let Some(id) = std::env::var_os(RUN_TENANT_ENV) else {
-            return Ok(());
+        // A key holding a NUL comes as hex, in the variable read first.
+        let (name, id) = match std::env::var_os(RUN_TENANT_HEX_ENV) {
+            Some(hex) => (
+                RUN_TENANT_HEX_ENV,
+                hex.to_str().and_then(crate::current::key_from_hex),
+            ),
+            None => match std::env::var_os(RUN_TENANT_ENV) {
+                Some(id) => (RUN_TENANT_ENV, id.to_str().map(str::to_owned)),
+                None => return Ok(()),
+            },
         };
-        let id = id.to_str().and_then(|id| id.parse().ok()).ok_or_else(|| {
+        let id = id.ok_or_else(|| {
+            let value = std::env::var_os(name).unwrap_or_default();
             laravel::abort_with(
                 500,
-                format!("{RUN_TENANT_ENV} is not a tenant key: `{}`", id.display()),
+                format!("{name} is not a tenant key: `{}`", value.display()),
             )
         })?;
         crate::tenancy::boot_process_tenant(id).await

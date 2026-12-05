@@ -50,8 +50,9 @@ pub enum DomainChange {
     Deleted,
 }
 
-/// One step of a tenant pipeline, as v4's pipeline jobs.
+/// One step of a tenant pipeline, as v4's pipeline jobs. New steps may be added.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum PipelineStep {
     /// `Jobs\CreateDatabase`.
     CreateDatabase,

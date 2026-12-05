@@ -257,12 +257,7 @@ impl SqliteDatabaseManager {
 /// to sqlx, which percent-decodes the name, and to SQLite, which parses it again as a URI under an
 /// empty base path, so every key keeps a name of its own and can't add URI parameters.
 fn hex_name(key: &str) -> String {
-    use std::fmt::Write as _;
-    let mut name = String::with_capacity(key.len() * 2);
-    for byte in key.bytes() {
-        let _ = write!(name, "{byte:02x}");
-    }
-    name
+    crate::current::hex_key(key)
 }
 
 impl TenantDatabaseManager for SqliteDatabaseManager {

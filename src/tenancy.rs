@@ -20,7 +20,6 @@ const TENANT: &str = "tenancy.tenant";
 const BOOTSTRAPPED: &str = "tenancy.bootstrapped";
 /// Hidden context key holding the type path of the model the current tenant was initialized with,
 /// when the crate knows it, so a restore reloads the tenant from that model.
-const MODEL: &str = "tenancy.model";
 /// Logged context key, so every log line carries the tenant. The application may overwrite it,
 /// so nothing reads it to decide the tenant: [`current_id`] reads the hidden entry.
 pub(crate) const LOGGED_TENANT_ID: &str = "tenant_id";
@@ -42,8 +41,6 @@ static PROCESS_LEASE: OnceLock<Option<crate::database::ConnectionLease>> = OnceL
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Snapshot {
     tenant: CurrentTenant,
-    #[serde(default)]
-    model: Option<String>,
     bootstrapped: Vec<String>,
     state: Map<String, Value>,
 }
@@ -58,7 +55,6 @@ impl Snapshot {
     fn raw() -> Option<Self> {
         Some(Self {
             tenant: context::get_hidden(TENANT)?,
-            model: context::get_hidden(MODEL),
             bootstrapped: context::get_hidden(BOOTSTRAPPED).unwrap_or_default(),
             state: crate::state::all(),
         })
@@ -66,7 +62,6 @@ impl Snapshot {
 
     fn apply(&self) {
         set_tenant(&self.tenant);
-        set_model(self.model.as_deref());
         context::add_hidden(BOOTSTRAPPED, &self.bootstrapped);
         crate::state::replace(&self.state);
     }
@@ -87,17 +82,10 @@ fn set_tenant(tenant: &CurrentTenant) {
     }
 }
 
-/// The type path of the current tenant's model, when the context knows it (not for a tenant made
-/// current with [`initialize_current`]).
+/// The type path of the current tenant's model, when its copy knows it (see
+/// [`CurrentTenant::model`]).
 pub(crate) fn current_model() -> Option<String> {
-    context::get_hidden(MODEL)
-}
-
-fn set_model(model: Option<&str>) {
-    match model {
-        Some(model) => context::add_hidden(MODEL, model),
-        None => context::forget_hidden(MODEL),
-    }
+    stored().and_then(|tenant| tenant.model().map(str::to_owned))
 }
 
 /// Publish the tenant with key `id`, just written through the model whose type path is `model`,
@@ -166,19 +154,23 @@ fn refresh_now(tenant: &CurrentTenant, model: &str) {
     if context::Context::current().is_none() {
         return;
     }
-    if is_current(&tenant.id, Some(model)) {
-        context::add_hidden(TENANT, tenant);
+    // Each copy keeps its own label: a copy of no known model stays one.
+    let refreshed = |copy: &CurrentTenant| tenant.clone().with_model(copy.model());
+    if let Some(current) = stored()
+        && is_current(&tenant.id, Some(model))
+    {
+        context::add_hidden(TENANT, refreshed(&current));
     }
     if let Some(mut fallback) = context::get_hidden::<Snapshot>(FALLBACK)
         && matches(&fallback, &tenant.id, Some(model))
     {
-        fallback.tenant = tenant.clone();
+        fallback.tenant = refreshed(&fallback.tenant);
         context::add_hidden(FALLBACK, &fallback);
     }
     if let Some(process) = PROCESS.get() {
         let mut process = process.write().unwrap_or_else(PoisonError::into_inner);
         if matches(&process, &tenant.id, Some(model)) {
-            process.tenant = tenant.clone();
+            process.tenant = refreshed(&process.tenant);
         }
     }
 }
@@ -206,10 +198,10 @@ fn process_snapshot() -> Option<Snapshot> {
 }
 
 /// Whether `snapshot` holds the tenant with key `id` of the model whose type path is `model`. A
-/// model either side doesn't know (a tenant made current with [`initialize_current`]) matches any
+/// model either side doesn't know (a copy built with [`CurrentTenant::new`]) matches any
 /// model; a path two model types share matches none.
 fn matches(snapshot: &Snapshot, id: &str, model: Option<&str>) -> bool {
-    snapshot.tenant.id == id && models_match(snapshot.model.as_deref(), model)
+    snapshot.tenant.id == id && models_match(snapshot.tenant.model(), model)
 }
 
 /// Whether a tenant of the model whose type path is `current` is one of `model`: a model either
@@ -224,32 +216,33 @@ pub(crate) fn models_match(current: Option<&str>, model: Option<&str>) -> bool {
 /// Whether the context stores the tenant with key `id` of the model whose type path is `model`,
 /// so a row of that model may be copied into the context, by the rule of [`matches`].
 fn is_current(id: &str, model: Option<&str>) -> bool {
-    stored().is_some_and(|current| current.id == id)
-        && models_match(context::get_hidden::<String>(MODEL).as_deref(), model)
+    stored().is_some_and(|current| current.id == id && models_match(current.model(), model))
 }
 
-/// Whether making `tenant` of the model whose type path is `model` current changes nothing. Under
+/// Whether making `tenant` (as the model its copy names) current changes nothing. Under
 /// a path two model types share, the model can't be told apart, so only the very copy the
-/// context holds is unchanged. When only one side knows its model (a tenant made current with
-/// [`initialize_current`], and a typed call, or the other way round), a key alone can't tell two
+/// context holds is unchanged. When only one side knows its model (a copy built with
+/// [`CurrentTenant::new`], and a labelled one, or the other way round), a key alone can't tell two
 /// models' rows apart either, so again only the very copy is unchanged.
-fn is_unchanged(tenant: &CurrentTenant, model: Option<&str>) -> bool {
-    let current_model = context::get_hidden::<String>(MODEL);
-    if current_model.is_some() != model.is_some() {
-        return stored().as_ref() == Some(tenant);
+fn is_unchanged(tenant: &CurrentTenant) -> bool {
+    let model = tenant.model();
+    let Some(stored) = stored() else {
+        return false;
+    };
+    if stored.model().is_some() != model.is_some() {
+        return stored.same_copy(tenant);
     }
     is_current(&tenant.id, model)
         || model.is_some_and(|model| {
             TenantModelHandle::is_ambiguous(model)
-                && current_model.as_deref() == Some(model)
-                && stored().as_ref() == Some(tenant)
+                && stored.model() == Some(model)
+                && stored == *tenant
         })
 }
 
 fn clear() {
     context::forget_hidden(TENANT);
     context::forget_hidden(BOOTSTRAPPED);
-    context::forget_hidden(MODEL);
     crate::state::clear();
     context::forget(LOGGED_TENANT_ID);
 }
@@ -323,7 +316,7 @@ pub(crate) async fn boot_process_tenant(id: TenantId) -> laravel::Result<()> {
     let tenant = crate::database::on_central(model.find(id.clone()))
         .await?
         .ok_or(Error::TenantCouldNotBeIdentifiedById(id))?;
-    initialize_context(tenant, Some(model.type_id())).await?;
+    initialize_context(tenant).await?;
     let snapshot = Snapshot::current().ok_or(Error::NotInitialized)?;
     if PROCESS.set(RwLock::new(snapshot)).is_err() {
         return Err(Error::Unsupported("a process tenant is already set").into());
@@ -464,11 +457,7 @@ pub async fn initialize<T: TenantModel>(tenant: &T) -> laravel::Result<()> {
 }
 
 async fn initialize_model<T: TenantModel>(tenant: &T) -> laravel::Result<()> {
-    let tenant = CurrentTenant {
-        id: tenant.tenant_key(),
-        attributes: serde_json::to_value(tenant)?,
-    };
-    initialize_context(tenant, Some(TenantModelHandle::of::<T>().type_id())).await
+    initialize_context(crate::models::stamped(tenant)?).await
 }
 
 /// In a `tenants:run` subprocess, a public lifecycle call may not move a context off the
@@ -505,8 +494,10 @@ pub async fn initialize_by_id<T: TenantModel>(id: TenantId) -> laravel::Result<(
     initialize(&tenant).await
 }
 
-/// [`initialize`] for a tenant the context already stores. Its model isn't known, so a [`run`]
-/// or [`central`] that ends it restores the copy given here rather than reloading it.
+/// [`initialize`] for a tenant as the context stores it, as the model the copy names
+/// ([`CurrentTenant::model`]). A copy of no known model ([`CurrentTenant::new`]) is taken as a row
+/// of [`TenancyConfig::model`] by features that read the row, and a [`run`] or [`central`] that
+/// ends it restores the copy given here rather than reloading it.
 /// A typed call ([`initialize`], [`run`]) with a different copy under the same key, such as
 /// another model's row, initializes it as a tenant of its own, and the context gets the copy
 /// given here back when that call's [`run`] ends; the very same copy changes nothing.
@@ -516,23 +507,21 @@ pub async fn initialize_by_id<T: TenantModel>(id: TenantId) -> laravel::Result<(
 pub async fn initialize_current(tenant: CurrentTenant) -> laravel::Result<()> {
     process_guard(Some(&tenant.id), OTHER_TENANT)?;
     adopt();
-    initialize_context(tenant, None).await
+    initialize_context(tenant).await
 }
 
 /// [`initialize_current`] without the `tenants:run` subprocess guard, for the scoped helpers and
-/// the identification middleware, with the type path of the tenant's model when it is known.
-pub(crate) async fn initialize_context(
-    tenant: CurrentTenant,
-    model: Option<&str>,
-) -> laravel::Result<()> {
-    if is_unchanged(&tenant, model) {
+/// the identification middleware, as the model the copy names.
+pub(crate) async fn initialize_context(tenant: CurrentTenant) -> laravel::Result<()> {
+    if is_unchanged(&tenant) {
         return Ok(());
     }
+    let model = tenant.model();
     if let Some(process) = process_snapshot()
         && tenant.id == process.tenant.id
         && !matches(&process, &tenant.id, model)
         // Under a path two model types share, the process tenant's own copy still matches.
-        && !(model.is_some() && process.model.as_deref() == model && process.tenant == tenant)
+        && !(model.is_some() && process.tenant.model() == model && process.tenant == tenant)
     {
         return Err(Error::Unsupported(SAME_KEY_OTHER_MODEL).into());
     }
@@ -541,7 +530,6 @@ pub(crate) async fn initialize_context(
     let ended = Box::pin(end_context()).await;
 
     set_tenant(&tenant);
-    set_model(model);
     context::add_hidden(BOOTSTRAPPED, Vec::<String>::new());
     crate::state::clear();
     if let Err(error) = Box::pin(bootstrap(&tenant)).await {
@@ -706,9 +694,9 @@ pub async fn reinitialize() -> laravel::Result<()> {
         None => None,
     };
     match (disarm_fresh(guard).await, reloaded) {
-        (Previous::Tenant(previous), Some((tenant, reloaded))) => {
+        (Previous::Tenant(_), Some((tenant, reloaded))) => {
             reloaded?;
-            Box::pin(initialize_context(tenant, previous.model.as_deref())).await
+            Box::pin(initialize_context(tenant)).await
         }
         _ => Ok(()),
     }
@@ -792,18 +780,14 @@ impl Drop for Restore {
 
 /// The snapshot's tenant as the database's writer holds it now, read with the model it was
 /// initialized with, so writes made since the snapshot are kept. The snapshot's own copy when
-/// that model isn't known in this process (the tenant came from [`initialize_current`]), when
+/// that model isn't known in this process (a copy built with [`CurrentTenant::new`]), when
 /// the tenant was deleted meanwhile, or when the lookup fails, with the lookup's error. The lookup
 /// reads outside any open transaction (see [`TenantModel::find_tenant_committed`]), so a restore never
 /// picks up a row that may still roll back; the context's own uncommitted writes reach it when
 /// they commit ([`refresh_current`]). The snapshot's copy, too, when that read doesn't finish in
 /// time (see [`TenantModelHandle::find_committed`]).
 async fn reload(snapshot: &Snapshot) -> (CurrentTenant, laravel::Result<()>) {
-    let Some(model) = snapshot
-        .model
-        .as_deref()
-        .and_then(TenantModelHandle::by_type)
-    else {
+    let Some(model) = snapshot.tenant.model().and_then(TenantModelHandle::by_type) else {
         return (snapshot.tenant.clone(), Ok(()));
     };
     match model.find_committed(snapshot.tenant.id.clone()).await {
@@ -880,7 +864,7 @@ async fn disarm_fresh(guard: Restore) -> Previous {
 /// Put back the tenant (or the central context) `guard` saved, after a scoped helper.
 async fn restore(guard: Restore) -> laravel::Result<()> {
     if let Some(previous) = guard.tenant() {
-        if is_unchanged(&previous.tenant, previous.model.as_deref()) {
+        if is_unchanged(&previous.tenant) {
             // Still current: `refresh_current` kept the current copy up to date.
             disarm_fresh(guard).await;
             return Ok(());
@@ -911,8 +895,8 @@ async fn reinstate(guard: Restore) -> laravel::Result<()> {
         None => None,
     };
     match (disarm_fresh(guard).await, reloaded) {
-        (Previous::Tenant(previous), Some((tenant, reloaded))) => {
-            let initialized = Box::pin(initialize_context(tenant, previous.model.as_deref())).await;
+        (Previous::Tenant(_), Some((tenant, reloaded))) => {
+            let initialized = Box::pin(initialize_context(tenant)).await;
             ended.and(reloaded).and(initialized)
         }
         _ => ended,
@@ -923,9 +907,8 @@ async fn reinstate(guard: Restore) -> laravel::Result<()> {
 /// context, as `$tenant->run(fn () => ...)`.
 ///
 /// A previous tenant that the callback ended is reloaded from the database before it is
-/// initialized again, so writes made to it meanwhile are kept, when the crate knows its model
-/// ([`initialize`], [`run`], the identification middleware); one made current with
-/// [`initialize_current`] is restored as it was.
+/// initialized again, so writes made to it meanwhile are kept, when its copy names its model
+/// (every copy but one built with [`CurrentTenant::new`], which is restored as it was).
 ///
 /// ```ignore
 /// let open = laravel_tenancy::run(&tenant, async || Issue::scoped().count().await).await??;
@@ -965,8 +948,8 @@ async fn finish<T>(guard: Restore, outcome: laravel::Result<T>) -> laravel::Resu
     Ok(output)
 }
 
-/// [`run`] for a tenant the context stores, without naming its model. Features that read the
-/// tenant's row (such as [`mail`](crate::mail)) take it as a row of [`TenancyConfig::model`].
+/// [`run`] for a tenant as the context stores it, as the model the copy names
+/// ([`CurrentTenant::model`]; see [`initialize_current`] for a copy of no known model).
 ///
 /// # Errors
 /// See [`run`].
@@ -975,36 +958,16 @@ where
     F: FnOnce() -> Fut,
     Fut: Future,
 {
-    run_as(tenant, None, callback).await
+    run_as(tenant, callback).await
 }
 
-/// [`run_current`] for a row read from [`TenancyConfig::model`], for the crate's own work on such
-/// rows (`tenants:run` in-process, resource syncing): over a context that stores the same tenant
-/// of that model, refreshed or not, nothing is initialized again. Only for rows known to come
-/// from that model: it labels the context with it, which decides the tenant's mail server.
-pub(crate) async fn run_configured<F, Fut>(
-    tenant: CurrentTenant,
-    callback: F,
-) -> laravel::Result<Fut::Output>
-where
-    F: FnOnce() -> Fut,
-    Fut: Future,
-{
-    let model = TenancyConfig::current().model.type_id();
-    run_as(tenant, Some(model), callback).await
-}
-
-async fn run_as<F, Fut>(
-    tenant: CurrentTenant,
-    model: Option<&str>,
-    callback: F,
-) -> laravel::Result<Fut::Output>
+async fn run_as<F, Fut>(tenant: CurrentTenant, callback: F) -> laravel::Result<Fut::Output>
 where
     F: FnOnce() -> Fut,
     Fut: Future,
 {
     let guard = Restore::new();
-    let outcome = match Box::pin(initialize_context(tenant, model)).await {
+    let outcome = match Box::pin(initialize_context(tenant)).await {
         Ok(()) => {
             hold_fallback();
             Ok(Box::pin(scoped(callback())).await)
@@ -1150,29 +1113,28 @@ mod tests {
         crate::models::register_under(AMBIGUOUS, TypeId::of::<u16>());
 
         app.scope(async || {
-            let copy = CurrentTenant {
-                id: laravel::str::uuid7().to_string(),
-                attributes: serde_json::json!({ "name": "Acme" }),
-            };
-            initialize_context(copy.clone(), Some(AMBIGUOUS)).await?;
-            initialize_context(copy.clone(), Some(AMBIGUOUS)).await?;
+            let copy = CurrentTenant::new(
+                laravel::str::uuid7().to_string(),
+                serde_json::json!({ "name": "Acme" }),
+            )
+            .labelled(AMBIGUOUS);
+            initialize_context(copy.clone()).await?;
+            initialize_context(copy.clone()).await?;
             assert_eq!(INITIALIZED.load(Ordering::SeqCst), 1, "initialized again");
 
             // A `run` for the same copy restores nothing on exit.
             let guard = Restore::new();
-            initialize_context(copy.clone(), Some(AMBIGUOUS)).await?;
+            initialize_context(copy.clone()).await?;
             restore(guard).await?;
             assert_eq!(INITIALIZED.load(Ordering::SeqCst), 1, "restored again");
 
             // The other model's row isn't copied into the context.
-            let other = CurrentTenant {
-                attributes: serde_json::json!({ "name": "Other" }),
-                ..copy.clone()
-            };
+            let other = CurrentTenant::new(copy.id.clone(), serde_json::json!({ "name": "Other" }))
+                .labelled(AMBIGUOUS);
             refresh_current(other.id.clone(), AMBIGUOUS).await?;
             assert_eq!(current(), Some(copy.clone()));
 
-            initialize_context(other.clone(), Some(AMBIGUOUS)).await?;
+            initialize_context(other.clone()).await?;
             assert_eq!(
                 INITIALIZED.load(Ordering::SeqCst),
                 2,
