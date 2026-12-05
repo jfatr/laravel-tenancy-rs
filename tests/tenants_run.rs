@@ -25,6 +25,7 @@ use laravel_tenancy::{
     commands::{RUN_EXECUTABLE_ENV, RUN_TENANT_ENV, TenantCommand},
     database::{DatabaseTenancyBootstrapper, DatabaseTenancyConfig},
     lifecycle::{PipelineStep, Pipelines},
+    logs::TenantLogs,
 };
 use std::{
     path::PathBuf,
@@ -48,6 +49,11 @@ laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
 /// Shared by the parent and its children, which are the same binary.
 fn directory() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tenants_run")
+}
+
+/// The tenant log files of the parent and every child.
+fn tenant_logs() -> TenantLogs {
+    TenantLogs::new(directory().join("tenant-logs"))
 }
 
 mod tenant_schema {
@@ -106,6 +112,19 @@ impl AddNote {
         // `central()` still reaches the central database from the subprocess.
         let tenants = laravel_tenancy::central(async || Tenant::query().count().await).await??;
         console.line(format!("{body}, {tenants} tenants"));
+        Ok(())
+    }
+}
+
+/// Log a line before anything asks for the tenant.
+#[derive(Debug, clap::Parser)]
+#[command(name = "notes:log")]
+struct LogLine;
+
+#[command]
+impl LogLine {
+    async fn handle(self) -> laravel::Result<()> {
+        tracing::info!("logged by the child");
         Ok(())
     }
 }
@@ -384,7 +403,8 @@ fn application_with(central_url: &str) -> Application {
                 .add::<FailForGlobex>()
                 .add::<Escape>()
                 .add::<Fallback>()
-                .add::<CentralJob>();
+                .add::<CentralJob>()
+                .add::<LogLine>();
         })
         .with_events(|events, _| {
             events.listen(|event: Event<EndingTenancy>| async move {
@@ -402,13 +422,18 @@ fn application_with(central_url: &str) -> Application {
                 Ok(())
             });
         })
+        .with_logging(|logging, _| {
+            logging.layer(tenant_logs().layer());
+        })
         .with_migrations(central_migrations())
         .create()
 }
 
 fn main() -> ExitCode {
     if std::env::var_os(RUN_TENANT_ENV).is_some() {
-        return application().run();
+        let code = application().run();
+        laravel_tenancy::logs::flush().expect("the tenant logs are flushed");
+        return code;
     }
     if let Some(check) = std::env::var_os(CHECK_ENV) {
         let check = check.to_string_lossy().into_owned();
@@ -446,6 +471,7 @@ async fn notes(app: &Application, tenant: &Tenant) -> Vec<String> {
     .collect()
 }
 
+#[expect(clippy::too_many_lines, reason = "the scenarios run one after another")]
 async fn scenarios() {
     let app = application();
     app.command("migrate --no-interaction")
@@ -556,12 +582,32 @@ async fn scenarios() {
         .assert_exit_code(2);
 
     in_process_mode(&app).await;
+    child_logs(&app, &acme, &globex).await;
     executable_checks(&app, &acme, &globex).await;
     in_memory_tenant(&app, &acme, &globex).await;
 
     // The parent stays central throughout.
     app.scope(async || assert!(laravel_tenancy::current().is_none()))
         .await;
+}
+
+/// A line logged in the subprocess goes to the process tenant's log file.
+async fn child_logs(app: &Application, acme: &Tenant, globex: &Tenant) {
+    app.command_args(["tenants:run", "notes:log"])
+        .await
+        .assert_successful();
+    for tenant in [acme, globex] {
+        let directory = tenant_logs().directory(tenant.id);
+        let logged: Vec<String> = std::fs::read_dir(&directory)
+            .unwrap_or_else(|error| panic!("{}: {error}", directory.display()))
+            .flat_map(|file| {
+                let text = std::fs::read_to_string(file.unwrap().path()).unwrap();
+                text.lines().map(str::to_owned).collect::<Vec<_>>()
+            })
+            .filter(|line| line.contains("logged by the child"))
+            .collect();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+    }
 }
 
 /// No subprocess, the tenant current inside `run`, output on this console.

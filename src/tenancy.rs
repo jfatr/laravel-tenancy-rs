@@ -186,7 +186,10 @@ pub fn tenant_id() -> Option<TenantId> {
     current().map(|tenant| tenant.id)
 }
 
-/// The current tenant's key, read from the hidden entry without its attributes.
+/// The current tenant's key, as [`tenant_id`] reports it, read without the tenant's attributes
+/// and without changing the context: in a `tenants:run` subprocess, a context the accessors would
+/// make [adopt](adopt) the process tenant (or a scoped block's) already counts as that tenant's,
+/// so the tenant log layer routes its lines before any accessor ran.
 ///
 /// # Panics
 /// Panics outside the application.
@@ -196,7 +199,25 @@ pub(crate) fn current_id() -> Option<TenantId> {
     struct TenantKey {
         id: TenantId,
     }
-    context::get_hidden::<TenantKey>(TENANT).map(|tenant| tenant.id)
+    /// A [`Snapshot`]'s tenant key alone.
+    #[derive(serde::Deserialize)]
+    struct SnapshotKey {
+        tenant: TenantKey,
+    }
+    if let Some(tenant) = context::get_hidden::<TenantKey>(TENANT) {
+        return Some(tenant.id);
+    }
+    // The same conditions as `adopt`.
+    let process = PROCESS.get()?;
+    if context::get_hidden::<Value>(TENANT).is_some()
+        || context::get_hidden::<bool>(CENTRAL).is_some()
+    {
+        return None;
+    }
+    Some(
+        context::get_hidden::<SnapshotKey>(FALLBACK)
+            .map_or(process.tenant.id, |fallback| fallback.tenant.id),
+    )
 }
 
 /// The current tenant as stored in the context, without naming its model.

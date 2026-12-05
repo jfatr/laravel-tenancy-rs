@@ -350,7 +350,8 @@ fn delete_from(sinks: Vec<Arc<Sink>>, tenant: TenantId) -> io::Result<()> {
     first.map_or(Ok(()), Err)
 }
 
-/// The tenant of the current context, which must exist; `None` in the central context.
+/// The tenant of the current context, which must exist; `None` in the central context. In a
+/// `tenants:run` subprocess, a fresh context counts as the process tenant's, as the accessors do.
 fn context_tenant() -> Option<TenantId> {
     crate::tenancy::current_id()
 }
