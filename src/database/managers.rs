@@ -233,6 +233,8 @@ pub struct SqliteDatabaseManager;
 
 impl SqliteDatabaseManager {
     const ALLOWED: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.";
+    /// The files SQLite keeps beside a database, named after it.
+    const SIDECARS: [&str; 3] = ["-journal", "-wal", "-shm"];
 
     pub(crate) fn is_in_memory(name: &str) -> bool {
         name == ":memory:"
@@ -241,15 +243,32 @@ impl SqliteDatabaseManager {
     /// The file of a tenant database.
     ///
     /// # Errors
-    /// Fails for names with path separators or other forbidden characters.
+    /// Fails for names with path separators or other forbidden characters, and for names ending
+    /// in `-journal`, `-wal` or `-shm` (in any case), which are the files SQLite keeps beside
+    /// another tenant's database.
     pub fn path(database: &TenantDatabase) -> laravel::Result<std::path::PathBuf> {
-        validate_parameter(&database.name, Self::ALLOWED)?;
-        if database.name.starts_with('.') {
+        Self::validate_name(&database.name)?;
+        Ok(database.sqlite_path.join(&database.name))
+    }
+
+    fn validate_name(name: &str) -> laravel::Result<()> {
+        validate_parameter(name, Self::ALLOWED)?;
+        if name.starts_with('.') {
             return Err(
                 Error::InvalidDatabaseParameter("name cannot start with a dot".into()).into(),
             );
         }
-        Ok(database.sqlite_path.join(&database.name))
+        let lowercase = name.to_ascii_lowercase();
+        if Self::SIDECARS
+            .iter()
+            .any(|suffix| lowercase.ends_with(suffix))
+        {
+            return Err(Error::InvalidDatabaseParameter(
+                "name cannot end in `-journal`, `-wal` or `-shm`, the files SQLite keeps beside a database".into(),
+            )
+            .into());
+        }
+        Ok(())
     }
 }
 
@@ -281,7 +300,7 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
             }
             database.purge();
             let path = Self::path(database)?;
-            for suffix in ["-journal", "-wal", "-shm"] {
+            for suffix in Self::SIDECARS {
                 let mut sidecar = path.clone().into_os_string();
                 sidecar.push(suffix);
                 std::fs::remove_file(sidecar).ok();
@@ -308,11 +327,8 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
         let mut base = derive_connection(base, None, None)?;
         let url = if Self::is_in_memory(&database.name) {
             // laravel-rust opens every shared-cache in-memory SQLite source as one database for
-            // the whole process, and a private one per physical connection: the tenant's
-            // database is a private one, kept in a single connection that never expires.
-            base.max_connections = 1;
-            base.idle_timeout = None;
-            base.max_lifetime = None;
+            // the whole process: the tenant's database is a private one, which
+            // `TenantDatabase::connection_config` keeps in a single connection.
             "sqlite::memory:".to_owned()
         } else {
             format!("sqlite://{}?mode=rw", Self::path(database)?.display())
@@ -705,7 +721,19 @@ impl TenantDatabaseManager for PermissionControlledMySqlDatabaseManager {
 
 #[cfg(test)]
 mod tests {
-    use super::{ALLOWED_PARAMETER_CHARACTERS, rewrite_url, validate_parameter};
+    use super::{
+        ALLOWED_PARAMETER_CHARACTERS, SqliteDatabaseManager, rewrite_url, validate_parameter,
+    };
+
+    #[test]
+    fn sqlite_names_cannot_be_another_databases_sidecar() {
+        for bad in ["a-wal", "a-WAL", "a-Shm", "a-journal", "a.sqlite-wal"] {
+            assert!(SqliteDatabaseManager::validate_name(bad).is_err(), "{bad}");
+        }
+        for good in ["a.sqlite", "wal-a", "a-walrus", "tenant_1"] {
+            assert!(SqliteDatabaseManager::validate_name(good).is_ok(), "{good}");
+        }
+    }
 
     #[test]
     fn parameters_cannot_escape_identifiers() {

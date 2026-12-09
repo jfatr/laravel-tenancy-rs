@@ -1,9 +1,9 @@
 //! Tenant migrations.
 //!
-//! laravel-rust 0.2 exposes no programmatic migrator and no rollback, and it merges every
-//! registered migration into one set, so tenant migrations have their own runner. It records
-//! ran migrations in each tenant database's `tenant_migrations` table, runs each migration in a
-//! transaction, and supports rolling back migrations that declare a `down` step.
+//! laravel-rust's migrator only runs forward (it has no rollback) and records in a fixed
+//! `migrations` table, so tenant migrations have their own runner: it records ran migrations in
+//! each tenant database's `tenant_migrations` table, runs each migration in a transaction, and
+//! rolls back migrations that declare a `down` step.
 
 use crate::{BoxFuture, Error};
 use laravel::db::{self, AssertSqlSafe, Connection, Transaction};
