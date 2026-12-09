@@ -400,22 +400,31 @@ async fn a_dropped_central_restores_the_tenant_before_queries_run() -> laravel::
     let World { acme, .. } = world(&app).await;
     app.scope(async || {
         laravel_tenancy::initialize(&acme).await?;
-        let finished = AtomicBool::new(false);
-        let mut call = Box::pin(laravel_tenancy::central(|| async {
-            finished.store(true, SeqCst);
-        }));
-        // Drop the call (as a timeout would) while the restore is waiting, after the callback.
-        let waiting_after_callback = std::future::poll_fn(|cx| match call.as_mut().poll(cx) {
-            Poll::Ready(_) => Poll::Ready(false),
-            Poll::Pending if finished.load(SeqCst) => Poll::Ready(true),
-            Poll::Pending => Poll::Pending,
-        })
-        .await;
-        drop(call);
-        assert!(waiting_after_callback, "the restore never waited");
+        // laravel-rust's SQLite worker thread can answer a query before its reply is first
+        // polled, so a restore may finish without waiting: try until one waits.
+        let mut waited = false;
+        for _ in 0..200 {
+            let finished = AtomicBool::new(false);
+            let mut call = Box::pin(laravel_tenancy::central(|| async {
+                finished.store(true, SeqCst);
+            }));
+            // Drop the call (as a timeout would) while the restore is waiting, after the callback.
+            let waiting_after_callback = std::future::poll_fn(|cx| match call.as_mut().poll(cx) {
+                Poll::Ready(_) => Poll::Ready(false),
+                Poll::Pending if finished.load(SeqCst) => Poll::Ready(true),
+                Poll::Pending => Poll::Pending,
+            })
+            .await;
+            drop(call);
 
-        assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id));
-        assert_eq!(Issue::scoped().count().await?, 2);
+            assert_eq!(laravel_tenancy::tenant_id(), Some(acme.id.clone()));
+            assert_eq!(Issue::scoped().count().await?, 2);
+            if waiting_after_callback {
+                waited = true;
+                break;
+            }
+        }
+        assert!(waited, "the restore never waited");
         Ok(())
     })
     .await
