@@ -25,9 +25,9 @@ use tempfile::TempDir;
 laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
 
 mod tenant_schema {
-    use laravel::db::AnyTransaction;
+    use laravel::db::Transaction;
 
-    pub async fn create_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    pub async fn create_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         tx.schema()
             .create("notes", |table| {
                 table.id();
@@ -37,7 +37,7 @@ mod tenant_schema {
             .await
     }
 
-    pub async fn drop_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    pub async fn drop_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         tx.schema().drop("notes").await
     }
 }
@@ -154,8 +154,20 @@ async fn setup(seed: bool) -> (TempDir, Application) {
 /// The test seeder fails once for a `fail_seed` tenant: the retry succeeds.
 static SEED_FAILED: AtomicBool = AtomicBool::new(false);
 
+/// The tenant database files, without the WAL sidecars (`-wal`, `-shm`) laravel-rust's WAL
+/// mode leaves next to them while connections are open.
 fn tenant_files(directory: &Path) -> usize {
-    std::fs::read_dir(directory.join("tenants")).map_or(0, Iterator::count)
+    std::fs::read_dir(directory.join("tenants")).map_or(0, |entries| {
+        entries
+            .filter(|entry| {
+                entry.as_ref().map_or(true, |entry| {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    !name.ends_with("-wal") && !name.ends_with("-shm")
+                })
+            })
+            .count()
+    })
 }
 
 #[laravel::test]

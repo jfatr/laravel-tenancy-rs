@@ -9,7 +9,7 @@ use crate::{BoxFuture, CurrentTenant, Error, TenancyBootstrapper, TenancyConfig,
 use laravel::{
     config::database::ConnectionConfig,
     console::{Console, clap, command},
-    db::{AnyConnection, sqlx::AssertSqlSafe},
+    db::{AssertSqlSafe, Connection},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -182,7 +182,7 @@ impl SchemaGraph {
     ///
     /// # Errors
     /// Returns database errors and [`Error::RlsCommentConstraint`] for malformed comments.
-    pub async fn load(connection: &AnyConnection, schema: &str) -> laravel::Result<Self> {
+    pub async fn load(connection: &Connection, schema: &str) -> laravel::Result<Self> {
         let mut graph = Self::default();
         // Straight from the catalog: `schema().tables()` only lists the search path's schemas.
         let rows = connection
@@ -559,7 +559,7 @@ pub fn validate_indirect(models: &[RlsModel], shared_tables: &[String]) -> larav
 /// # Errors
 /// Returns database and graph errors.
 pub async fn generate_policies(
-    connection: &AnyConnection,
+    connection: &Connection,
 ) -> laravel::Result<BTreeMap<String, String>> {
     let config = TenancyConfig::current();
     let variable = &config.rls.session_variable;
@@ -586,7 +586,7 @@ pub async fn generate_policies(
 }
 
 async fn policy_names(
-    connection: &AnyConnection,
+    connection: &Connection,
     schema: &str,
 ) -> laravel::Result<Vec<(String, String)>> {
     let rows = connection
@@ -618,7 +618,7 @@ pub struct PolicyReport {
 /// # Errors
 /// Returns database errors.
 pub async fn create_policies(
-    connection: &AnyConnection,
+    connection: &Connection,
     force: bool,
 ) -> laravel::Result<PolicyReport> {
     let config = TenancyConfig::current();
@@ -688,7 +688,7 @@ pub async fn create_policies(
 /// Returns [`Error::Unsupported`] without configured credentials or when `shared_tables` lists
 /// the tenants table, and database errors.
 pub async fn create_rls_user(
-    connection: &AnyConnection,
+    connection: &Connection,
     policy_tables: &[String],
 ) -> laravel::Result<bool> {
     let tenancy = TenancyConfig::current();
@@ -751,7 +751,7 @@ fn drop_policy(policy: &str, schema: &str, table: &str) -> String {
     )
 }
 
-async fn exec(connection: &AnyConnection, sql: String) -> laravel::Result<()> {
+async fn exec(connection: &Connection, sql: String) -> laravel::Result<()> {
     connection.query(AssertSqlSafe(sql)).unprepared().await?;
     Ok(())
 }

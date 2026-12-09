@@ -18,7 +18,7 @@ fn main() -> std::process::ExitCode {
 mod unix {
     use laravel::{
         Application,
-        db::{AnyTransaction, Json},
+        db::{Json, Transaction},
         model::create,
         testing::prelude::*,
         time::ToSpan,
@@ -49,7 +49,7 @@ mod unix {
     }
 
     /// Records when the tenant's migration started and ended, in `markers/<tenant id>`.
-    async fn create_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    async fn create_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         let started = millis();
         laravel::task::sleep(MIGRATION_MILLIS.milliseconds()).await;
         tx.schema()
@@ -69,7 +69,7 @@ mod unix {
         Ok(())
     }
 
-    async fn drop_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    async fn drop_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         tx.schema().drop("notes").await
     }
 

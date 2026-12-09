@@ -1,4 +1,4 @@
-pub async fn migrate(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     laravel_tenancy::impersonation::migrate(tx).await?;
     tx.schema().create("comments", |table| {
         table.id();

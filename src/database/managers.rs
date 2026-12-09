@@ -4,7 +4,7 @@ use super::TenantDatabase;
 use crate::{BoxFuture, Error};
 use laravel::{
     config::database::{ConnectionConfig, Source},
-    db::sqlx::AssertSqlSafe,
+    db::AssertSqlSafe,
 };
 use std::fmt::Write as _;
 
@@ -253,13 +253,6 @@ impl SqliteDatabaseManager {
     }
 }
 
-/// The lowercase hex of `key`'s bytes, for the in-memory database name: hex digits mean the same
-/// to sqlx, which percent-decodes the name, and to SQLite, which parses it again as a URI under an
-/// empty base path, so every key keeps a name of its own and can't add URI parameters.
-fn hex_name(key: &str) -> String {
-    crate::current::hex_key(key)
-}
-
 impl TenantDatabaseManager for SqliteDatabaseManager {
     fn create_database<'a>(
         &'a self,
@@ -314,10 +307,13 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
     ) -> laravel::Result<ConnectionConfig> {
         let mut base = derive_connection(base, None, None)?;
         let url = if Self::is_in_memory(&database.name) {
-            format!(
-                "sqlite:file:_tenancy_inmemory_{}?mode=memory&cache=shared",
-                hex_name(&database.tenant.id)
-            )
+            // laravel-rust opens every shared-cache in-memory SQLite source as one database for
+            // the whole process, and a private one per physical connection: the tenant's
+            // database is a private one, kept in a single connection that never expires.
+            base.max_connections = 1;
+            base.idle_timeout = None;
+            base.max_lifetime = None;
+            "sqlite::memory:".to_owned()
         } else {
             format!("sqlite://{}?mode=rw", Self::path(database)?.display())
         };
@@ -710,38 +706,6 @@ impl TenantDatabaseManager for PermissionControlledMySqlDatabaseManager {
 #[cfg(test)]
 mod tests {
     use super::{ALLOWED_PARAMETER_CHARACTERS, rewrite_url, validate_parameter};
-
-    #[test]
-    #[cfg(feature = "database-sqlite")]
-    fn every_key_names_its_own_in_memory_database() {
-        use laravel::db::sqlx::sqlite::SqliteConnectOptions;
-        use std::str::FromStr;
-        let keys = [
-            "acme",
-            "acme#x",
-            "acme?x=1",
-            "a%41",
-            "aA",
-            "x?vfs=memdb",
-            "é",
-        ];
-        let names: Vec<String> = keys
-            .iter()
-            .map(|key| {
-                let name = super::hex_name(key);
-                assert!(name.bytes().all(|byte| byte.is_ascii_hexdigit()), "{name}");
-                // The file name sqlx keeps after decoding the URL is the name itself.
-                let url = format!("sqlite:file:_tenancy_inmemory_{name}?mode=memory&cache=shared");
-                let options = SqliteConnectOptions::from_str(&url).unwrap();
-                let filename = options.get_filename().to_string_lossy().into_owned();
-                assert!(filename.ends_with(&name), "{filename}");
-                name
-            })
-            .collect();
-        for (index, name) in names.iter().enumerate() {
-            assert!(!names[..index].contains(name), "{name}");
-        }
-    }
 
     #[test]
     fn parameters_cannot_escape_identifiers() {

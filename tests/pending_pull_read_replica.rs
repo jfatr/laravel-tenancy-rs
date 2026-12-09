@@ -54,7 +54,7 @@ async fn a_recovered_pull_returns_the_committed_tenant_with_a_read_replica() -> 
         Tenant::create_pending(serde_json::json!({})).await?;
         // The replica is a snapshot taken before the pull: it lags behind the writer.
         laravel::db::connection("sqlite")?
-            .query(laravel::db::sqlx::AssertSqlSafe(format!(
+            .query(laravel::db::AssertSqlSafe(format!(
                 "VACUUM INTO '{}'",
                 replica.display()
             )))

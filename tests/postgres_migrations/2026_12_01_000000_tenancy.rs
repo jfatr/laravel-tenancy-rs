@@ -1,4 +1,4 @@
-pub async fn migrate(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     laravel_tenancy::migrate(tx).await?;
     tx.schema().create("issues", |table| {
         table.id();

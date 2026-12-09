@@ -6,11 +6,11 @@
 //! transaction, and supports rolling back migrations that declare a `down` step.
 
 use crate::{BoxFuture, Error};
-use laravel::db::{self, AnyConnection, AnyTransaction, sqlx::AssertSqlSafe};
+use laravel::db::{self, AssertSqlSafe, Connection, Transaction};
 
 /// One step of a migration, usually `|tx| Box::pin(module::migrate(tx))`.
 pub type MigrationStep =
-    for<'a, 'c> fn(&'a mut AnyTransaction<'c>) -> BoxFuture<'a, laravel::Result<()>>;
+    for<'a, 'c> fn(&'a mut Transaction<'c>) -> BoxFuture<'a, laravel::Result<()>>;
 
 /// The table recording ran tenant migrations.
 pub const MIGRATIONS_TABLE: &str = "tenant_migrations";
@@ -103,7 +103,7 @@ impl TenantMigrations {
         &self.migrations
     }
 
-    async fn ensure_table(connection: &AnyConnection) -> laravel::Result<()> {
+    async fn ensure_table(connection: &Connection) -> laravel::Result<()> {
         if !connection.schema().has_table(MIGRATIONS_TABLE).await? {
             connection
                 .schema()
@@ -117,7 +117,7 @@ impl TenantMigrations {
         Ok(())
     }
 
-    async fn ran(connection: &AnyConnection) -> laravel::Result<Vec<(String, i64)>> {
+    async fn ran(connection: &Connection) -> laravel::Result<Vec<(String, i64)>> {
         let rows = db::query!(
             connection,
             "SELECT migration, batch FROM tenant_migrations ORDER BY batch, id"
@@ -133,7 +133,7 @@ impl TenantMigrations {
     ///
     /// # Errors
     /// Returns the first failing migration's error; earlier migrations stay applied.
-    pub async fn migrate(&self, connection: &AnyConnection) -> laravel::Result<Vec<&'static str>> {
+    pub async fn migrate(&self, connection: &Connection) -> laravel::Result<Vec<&'static str>> {
         Self::ensure_table(connection).await?;
         let ran = Self::ran(connection).await?;
         let batch = ran.iter().map(|(_, batch)| *batch).max().unwrap_or(0) + 1;
@@ -168,7 +168,7 @@ impl TenantMigrations {
     /// Returns [`Error::IrreversibleMigration`] for a migration without `down`, before reverting it.
     pub async fn rollback(
         &self,
-        connection: &AnyConnection,
+        connection: &Connection,
         batches: usize,
         steps: Option<usize>,
     ) -> laravel::Result<Vec<String>> {
@@ -222,7 +222,7 @@ impl TenantMigrations {
     ///
     /// # Errors
     /// Returns database errors.
-    pub async fn fresh(&self, connection: &AnyConnection) -> laravel::Result<Vec<&'static str>> {
+    pub async fn fresh(&self, connection: &Connection) -> laravel::Result<Vec<&'static str>> {
         drop_all_tables(connection).await?;
         self.migrate(connection).await
     }
@@ -231,10 +231,7 @@ impl TenantMigrations {
     ///
     /// # Errors
     /// Returns database errors.
-    pub async fn status(
-        &self,
-        connection: &AnyConnection,
-    ) -> laravel::Result<Vec<MigrationStatus>> {
+    pub async fn status(&self, connection: &Connection) -> laravel::Result<Vec<MigrationStatus>> {
         Self::ensure_table(connection).await?;
         let ran = Self::ran(connection).await?;
         Ok(self
@@ -255,7 +252,7 @@ impl TenantMigrations {
 ///
 /// # Errors
 /// Returns database errors.
-pub async fn drop_all_tables(connection: &AnyConnection) -> laravel::Result<()> {
+pub async fn drop_all_tables(connection: &Connection) -> laravel::Result<()> {
     let tables = connection.schema().tables().await?;
     let driver = connection.driver();
     let mysql = matches!(driver, db::Driver::MySql | db::Driver::MariaDb);
@@ -316,7 +313,7 @@ fn quote(identifier: &str, quote: char) -> String {
     format!("{quote}{doubled}{quote}")
 }
 
-/// Build [`TenantMigrations`] from `async fn(&mut AnyTransaction<'_>) -> laravel::Result<()>`
+/// Build [`TenantMigrations`] from `async fn(&mut Transaction<'_>) -> laravel::Result<()>`
 /// functions, with optional `down` steps.
 ///
 /// ```ignore

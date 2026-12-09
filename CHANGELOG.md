@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0
+
+### Breaking
+
+- Requires laravel-rust 0.3 (was 0.2). The public API follows its renames: `AnyConnection` →
+  `Connection` and `AnyTransaction<'_>` → `Transaction<'_>` (in `tenant_connection`, the
+  migration helpers, `TenantMigrations`, `rls` and `TenantDatabase::host`).
+
+### Changed
+
+- An in-memory SQLite tenant database (`:memory:`) is now a private `sqlite::memory:` database
+  kept in a single connection that never expires: laravel-rust 0.3 opens every shared-cache
+  in-memory source as one database for the whole process, which tenants would share.
+- In-memory SQLite detection follows laravel-rust 0.3's SQLite driver, which ignores `vfs`:
+  `?vfs=memdb` on a `sqlite:` URL is now a file on disk. A relative `file:` filename that SQLite
+  would open in memory as a URI is still treated as in-memory.
+- Connection fingerprints of typed PostgreSQL and MySQL options include every option and the
+  password (laravel-rust 0.3's `Debug` output redacts it), so a changed password still
+  re-registers the tenant connection.
+
 ## 0.4.0
 
 ### Added

@@ -36,7 +36,7 @@ use crate::{
     BoxFuture, CurrentTenant, Error, TenancyBootstrapper, TenancyConfig, TenantModel,
     events::tenant_event, run_current,
 };
-use laravel::{config::app::Environment, db::AnyConnection};
+use laravel::{config::app::Environment, db::Connection};
 use serde_json::{Map, Value};
 
 /// Hidden context key holding the tenant connection's name.
@@ -100,7 +100,7 @@ pub fn tenant_connection_name() -> Option<String> {
 ///
 /// # Errors
 /// Returns [`Error::NotInitialized`] when no tenant database is active.
-pub fn tenant_connection() -> laravel::Result<AnyConnection> {
+pub fn tenant_connection() -> laravel::Result<Connection> {
     let name = tenant_connection_name().ok_or(Error::NotInitialized)?;
     // Reopens the connection if the cap evicted it since the tenant was initialized, and keeps
     // it registered until the handle (which holds its pools) is taken.
@@ -335,7 +335,7 @@ pub async fn delete_database(tenant: &CurrentTenant) -> laravel::Result<()> {
 /// Runs `work` with `tenant` current ([`run_current`]), as the model its copy names.
 async fn with_tenant_connection<T, F>(tenant: &CurrentTenant, work: F) -> laravel::Result<T>
 where
-    F: AsyncFnOnce(AnyConnection) -> laravel::Result<T>,
+    F: AsyncFnOnce(Connection) -> laravel::Result<T>,
 {
     let database = TenantDatabase::of(tenant)?;
     let name = database.register()?;

@@ -1,17 +1,17 @@
-use laravel::db::{AnyTransaction, schema::Blueprint};
+use laravel::db::{Transaction, schema::Blueprint};
 
 /// Create the `tenants` and `domains` tables. Call it from a migration file included by
 /// `laravel::db::migrations!`:
 ///
 /// ```ignore
-/// pub async fn migrate(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+/// pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
 ///     laravel_tenancy::migrate(tx).await
 /// }
 /// ```
 ///
 /// # Errors
 /// Returns database errors unchanged.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     migrate_tenants(tx).await?;
     migrate_domains(tx, "tenants").await
 }
@@ -20,7 +20,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 ///
 /// # Errors
 /// Returns database errors unchanged.
-pub async fn migrate_tenants(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate_tenants(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("tenants", |table| {
             table.string("id").primary();
@@ -35,10 +35,7 @@ pub async fn migrate_tenants(tx: &mut AnyTransaction<'_>) -> laravel::Result<()>
 ///
 /// # Errors
 /// Returns database errors unchanged.
-pub async fn migrate_domains(
-    tx: &mut AnyTransaction<'_>,
-    tenants_table: &str,
-) -> laravel::Result<()> {
+pub async fn migrate_domains(tx: &mut Transaction<'_>, tenants_table: &str) -> laravel::Result<()> {
     let tenants_table = tenants_table.to_owned();
     tx.schema()
         .create("domains", move |table| {

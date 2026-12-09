@@ -24,9 +24,9 @@ use tempfile::TempDir;
 laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
 
 mod tenant_schema {
-    use laravel::db::AnyTransaction;
+    use laravel::db::Transaction;
 
-    pub async fn create_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    pub async fn create_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         tx.schema()
             .create("notes", |table| {
                 table.id();
@@ -36,11 +36,11 @@ mod tenant_schema {
             .await
     }
 
-    pub async fn drop_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    pub async fn drop_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         tx.schema().drop("notes").await
     }
 
-    pub async fn create_users(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    pub async fn create_users(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         tx.schema()
             .create("users", |table| {
                 table.id();
@@ -52,7 +52,7 @@ mod tenant_schema {
             .await
     }
 
-    pub async fn drop_users(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    pub async fn drop_users(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         tx.schema().drop("users").await
     }
 }
@@ -409,6 +409,14 @@ async fn missing_databases_and_central_databases_are_refused() -> laravel::Resul
         std::fs::copy(
             &central,
             directory.path().join("tenants").join("central-copy.sqlite"),
+        )?;
+        // laravel-rust keeps file databases in WAL mode: the tables may still be in the log.
+        std::fs::copy(
+            directory.path().join("central.sqlite-wal"),
+            directory
+                .path()
+                .join("tenants")
+                .join("central-copy.sqlite-wal"),
         )?;
         let data = serde_json::json!({
             "tenancy_create_database": false,
