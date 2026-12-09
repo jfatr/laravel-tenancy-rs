@@ -247,14 +247,26 @@ config.set(
   would destroy the database. This works for every form laravel-rust opens in memory: `:memory:`
   (also percent-encoded), an empty file name, `?mode=memory`, and typed options flagged as
   in-memory. laravel-rust opens a shared-cache (`cache=shared`) in-memory source as one database
-  for the whole process, so the built-in `:memory:` tenant database is a private `sqlite::memory:`
-  database in a single connection that never expires (`max_connections = 1`, no idle timeout or
-  maximum lifetime). A relative `file:` filename (`file::memory:`, `file:t?vfs=memdb`) is a URI
+  for the whole process, which tenants would share, so a tenant connection whose manager returns
+  one (the built-in manager or your own) is refused with `InvalidDatabaseParameter`, as is a
+  read or write endpoint that is an in-memory SQLite database, or any read or write endpoint of an
+  in-memory tenant database (laravel-rust opens each endpoint in a pool of its own, and an
+  in-memory replica is a database of its own); the built-in
+  `:memory:` tenant database is a private `sqlite::memory:` database. A private in-memory
+  database lives in its physical connection, so every in-memory tenant connection keeps a single
+  connection that never expires (`max_connections = 1`, no idle timeout or maximum lifetime),
+  whatever pool settings the manager returned. A source laravel-rust opens in memory by its
+  `:memory:` file name alone (`sqlite://%3Amemory%3A`, typed options without `in_memory`) also
+  gets the `in_memory` flag, which laravel-rust's pool needs to keep that connection when a
+  transaction is dropped uncommitted. A relative `file:` filename (`file::memory:`,
+  `file:t?vfs=memdb`) is a URI
   only under an empty base path (laravel-rust puts the database manager's base path in front of
   every relative filename, which makes it a file on disk), and that base path can't be read, so
   such a name is always treated as in-memory. Known limitation: under a non-empty base path it
   is a file on disk that is still kept like an in-memory database, and so stays out of the
-  connection cap below.
+  connection cap below. Under an empty base path such a URI database can't carry the
+  `in_memory` flag (it would turn the file names of other base paths into memory), so a
+  transaction dropped uncommitted closes its connection and the database with it.
 - Tenant connections stay registered (each with its own pool) until their configuration
   changes, so by default every tenant served keeps one. To bound them, set
   `DatabaseTenancyConfig::max_open_connections(Some(n))` (or `TENANCY_MAX_OPEN_CONNECTIONS`;
@@ -271,8 +283,9 @@ config.set(
   connections (including the relative `file:` names above) are never evicted and don't count
   against the cap. Outside those scopes, hold
   `database::lease_connection(name)` while using a tenant connection directly.
-- Tenant migrations have their own runner (laravel-rust has no programmatic migrator or
-  rollback): `tenant_migrations` table, one transaction per migration, reversible steps.
+- Tenant migrations have their own runner (laravel-rust's migrator only runs forward and records
+  in a fixed `migrations` table): `tenant_migrations` table, one transaction per migration,
+  reversible steps.
 
 ## Queues
 

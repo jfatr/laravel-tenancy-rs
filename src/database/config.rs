@@ -84,7 +84,13 @@ pub(super) fn source_text(config: &ConnectionConfig) -> String {
         ),
         #[cfg(feature = "database-mysql")]
         Source::MySql(options) | Source::MariaDb(options) => format!(
-            "mysql {:?} {} {:?} {:?} {:?} {:?} {} {:?} {:?} {:?} {:?} {}",
+            "{} {:?} {} {:?} {:?} {:?} {:?} {} {:?} {:?} {:?} {:?} {}",
+            // The same options open MySQL or MariaDB, which compile SQL differently.
+            if matches!(config.source, Source::MariaDb(_)) {
+                "mariadb"
+            } else {
+                "mysql"
+            },
             options.host,
             options.port,
             options.socket,
@@ -114,25 +120,16 @@ pub(super) fn source_text(config: &ConnectionConfig) -> String {
 pub(crate) fn in_memory_sqlite(source: &Source) -> bool {
     #[cfg(feature = "database-sqlite")]
     {
-        // Decide as the driver opens the source: only SQLite sources, parsed the way the
-        // framework parses them.
-        let options = match source {
-            Source::Url(url) => url.strip_prefix("sqlite:").and_then(parse_sqlite_url),
-            Source::Sqlite(options) => Some((options.filename.clone(), options.in_memory)),
-            _ => None,
-        };
-        options.is_some_and(|(filename, in_memory)| {
-            // laravel-rust opens the source in memory when its flag is set or its file name is
-            // `:memory:`, as for `sqlite://%3Amemory%3A`.
-            if in_memory || filename == std::path::Path::new(":memory:") {
+        sqlite_source(source).is_some_and(|sqlite| {
+            if sqlite.driver_in_memory() {
                 return true;
             }
-            // Otherwise SQLite opens the name the database manager passes, as a URI when it
-            // starts with `file:`. The manager joins every relative name other than `:memory:`
-            // to its base path, which keeps a `file:` name a URI only under an empty base path;
-            // that path can't be known here, so such a name is read as the URI it would be, and
-            // an absolute name is never a `file:` URI.
-            filename.to_str().is_some_and(sqlite_uri_in_memory)
+            // Otherwise SQLite opens the name the database manager passes, as a URI when it starts
+            // with `file:`. The manager joins every relative name other than `:memory:` to its base
+            // path, which keeps a `file:` name a URI only under an empty base path; that path can't
+            // be known here, so such a name is read as the URI it would be, and an absolute name is
+            // never a `file:` URI.
+            sqlite.filename.to_str().is_some_and(sqlite_uri_in_memory)
         })
     }
     #[cfg(not(feature = "database-sqlite"))]
@@ -142,15 +139,62 @@ pub(crate) fn in_memory_sqlite(source: &Source) -> bool {
     }
 }
 
-/// A `sqlite:` URL's file name and in-memory flag as laravel-rust parses them (`None` when it
-/// rejects the URL): the part before `?`, without a leading `//`, is the percent-decoded file
-/// name, in memory when empty or `:memory:`; the form-urlencoded query applies in order, `mode=memory`
-/// switching to memory and `mode=ro` back off it.
+/// A SQLite source as laravel-rust's driver reads it.
+struct SqliteSource {
+    filename: PathBuf,
+    /// The options' `in_memory` flag, which laravel-rust's pool keys its protection of the
+    /// database's only connection on.
+    in_memory: bool,
+    shared_cache: bool,
+}
+
+impl SqliteSource {
+    /// Whether the driver opens it in memory: its flag is set or its file name is `:memory:`,
+    /// as for `sqlite://%3Amemory%3A`.
+    fn driver_in_memory(&self) -> bool {
+        self.in_memory || self.filename == std::path::Path::new(":memory:")
+    }
+}
+
+/// The source's SQLite options, parsed the way the framework parses them (`None` for other
+/// drivers and for URLs it rejects).
+fn sqlite_source(source: &Source) -> Option<SqliteSource> {
+    #[cfg(feature = "database-sqlite")]
+    {
+        match source {
+            Source::Url(url) => url.strip_prefix("sqlite:").and_then(parse_sqlite_url).map(
+                |(filename, in_memory, shared_cache)| SqliteSource {
+                    filename,
+                    in_memory,
+                    shared_cache,
+                },
+            ),
+            Source::Sqlite(options) => Some(SqliteSource {
+                filename: options.filename.clone(),
+                in_memory: options.in_memory,
+                shared_cache: options.shared_cache,
+            }),
+            _ => None,
+        }
+    }
+    #[cfg(not(feature = "database-sqlite"))]
+    {
+        let _ = source;
+        None
+    }
+}
+
+/// A `sqlite:` URL's file name, in-memory flag and shared-cache flag as laravel-rust parses them
+/// (`None` when it rejects the URL): the part before `?`, without a leading `//`, is the
+/// percent-decoded file name, in memory when empty or `:memory:`; the form-urlencoded query
+/// applies in order, `mode=memory` switching to memory and `mode=ro` back off it, and the last
+/// `cache` deciding the cache.
 #[cfg(feature = "database-sqlite")]
-fn parse_sqlite_url(rest: &str) -> Option<(PathBuf, bool)> {
+fn parse_sqlite_url(rest: &str) -> Option<(PathBuf, bool, bool)> {
     use laravel::config::database::{SqliteJournalMode, SqliteSynchronous};
     let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
     let path = path.strip_prefix("//").unwrap_or(path);
+    let mut shared_cache = false;
     let (mut filename, mut in_memory) = if path.is_empty() || path == ":memory:" {
         (PathBuf::from(":memory:"), true)
     } else {
@@ -172,7 +216,17 @@ fn parse_sqlite_url(rest: &str) -> Option<(PathBuf, bool)> {
                 }
                 mode => ["rw", "rwc"].contains(&mode),
             },
-            "cache" => ["shared", "private"].contains(&value.as_str()),
+            "cache" => match value.as_str() {
+                "shared" => {
+                    shared_cache = true;
+                    true
+                }
+                "private" => {
+                    shared_cache = false;
+                    true
+                }
+                _ => false,
+            },
             "journal_mode" => value.parse::<SqliteJournalMode>().is_ok(),
             "synchronous" => value.parse::<SqliteSynchronous>().is_ok(),
             "busy_timeout" => value.parse::<u64>().is_ok(),
@@ -185,7 +239,74 @@ fn parse_sqlite_url(rest: &str) -> Option<(PathBuf, bool)> {
             return None;
         }
     }
-    Some((filename, in_memory))
+    Some((filename, in_memory, shared_cache))
+}
+
+/// Prepare an in-memory SQLite tenant source the way laravel-rust needs it.
+///
+/// Fails for a read or write endpoint that is an in-memory SQLite database, and for an in-memory
+/// source with a shared cache, which the driver opens as
+/// `file::memory:?cache=shared` whatever its name: one database for the whole process. Sets the
+/// `in_memory` flag on a source the driver opens in memory by its `:memory:` file name alone,
+/// because laravel-rust's pool only protects a flagged database's connection (a dropped
+/// transaction is rolled back instead of the connection closed). Gives every in-memory source a
+/// single connection that never expires, the database's only copy.
+fn prepare_in_memory_sqlite(config: &mut ConnectionConfig, tenant: &str) -> laravel::Result<()> {
+    // laravel-rust opens a read or write endpoint's URL instead of the source: an in-memory
+    // endpoint would be a database of its own (or the process-wide one), out of reach of the
+    // checks below, which judge the source.
+    let source_in_memory = in_memory_sqlite(&config.source);
+    for (role, endpoint) in [("read", &config.read), ("write", &config.write)] {
+        // Any endpoint, even one without hosts (which opens the source), gets a pool of its own.
+        if source_in_memory && endpoint.is_some() {
+            return Err(Error::InvalidDatabaseParameter(format!(
+                "tenant `{tenant}`: an in-memory SQLite database can't have a {role} endpoint: \
+                 laravel-rust would open it in a pool of its own, a separate database"
+            ))
+            .into());
+        }
+        for host in endpoint.iter().flat_map(|endpoint| &endpoint.hosts) {
+            if let Host::Url(url) = host
+                && in_memory_sqlite(&Source::Url(url.clone()))
+            {
+                return Err(Error::InvalidDatabaseParameter(format!(
+                    "tenant `{tenant}`: the {role} endpoint is an in-memory SQLite database, \
+                     which can't be a replica: give the in-memory database as the source"
+                ))
+                .into());
+            }
+        }
+    }
+    if let Some(sqlite) = sqlite_source(&config.source)
+        && sqlite.driver_in_memory()
+    {
+        if sqlite.shared_cache {
+            return Err(Error::InvalidDatabaseParameter(format!(
+                "tenant `{tenant}`: an in-memory SQLite source with a shared cache is one \
+                 database for the whole process in laravel-rust 0.3, so tenants would share it: \
+                 use `sqlite::memory:`"
+            ))
+            .into());
+        }
+        if !sqlite.in_memory {
+            match &mut config.source {
+                Source::Url(url) => {
+                    // laravel-rust applies the query in order: a last `mode=memory` sets the flag.
+                    url.push(if url.contains('?') { '&' } else { '?' });
+                    url.push_str("mode=memory");
+                }
+                #[cfg(feature = "database-sqlite")]
+                Source::Sqlite(options) => options.in_memory = true,
+                _ => {}
+            }
+        }
+    }
+    if in_memory_sqlite(&config.source) {
+        config.max_connections = 1;
+        config.idle_timeout = None;
+        config.max_lifetime = None;
+    }
+    Ok(())
 }
 
 /// Whether SQLite opens `filename` in memory, as laravel-rust's bundled SQLite (built with
@@ -490,10 +611,20 @@ impl TenantDatabase {
     /// The configuration of the tenant's connection.
     ///
     /// # Errors
-    /// Fails when the manager can't derive it, for example for an invalid database name.
+    /// Fails when the manager can't derive it, for example for an invalid database name, and
+    /// for an in-memory SQLite source with a shared cache: laravel-rust opens every such source
+    /// as one database for the whole process, which tenants would share.
+    ///
+    /// An in-memory SQLite database lives in its connections (a private one in each physical
+    /// connection), so whatever the manager returned, its pool keeps a single connection that
+    /// never expires, and its source carries the `in_memory` flag laravel-rust's pool protects
+    /// that connection by.
     pub fn connection_config(&self) -> laravel::Result<ConnectionConfig> {
-        self.manager
-            .make_connection_config(self.template_config.clone(), self)
+        let mut config = self
+            .manager
+            .make_connection_config(self.template_config.clone(), self)?;
+        prepare_in_memory_sqlite(&mut config, &self.tenant.id)?;
+        Ok(config)
     }
 
     /// A connection to the template's server, outside any open transaction, for statements such

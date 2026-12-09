@@ -13,7 +13,7 @@ use laravel_tenancy::{
     BoxFuture, TenancyConfig, Tenant, TenantModel,
     database::{
         DatabaseTenancyBootstrapper, DatabaseTenancyConfig, SqliteDatabaseManager, TenantDatabase,
-        TenantDatabaseManager,
+        TenantDatabaseManager, connection_fingerprint,
     },
     lifecycle::{PipelineStep, Pipelines},
 };
@@ -118,10 +118,16 @@ async fn replacing_the_template_keeps_an_encoded_memory_url_database() -> larave
         .await??;
 
         let database = TenantDatabase::of(&acme.to_current()?)?;
+        let before = connection_fingerprint(&database.connection_config()?);
         let manager = laravel::db::manager();
         let mut template = manager.configuration(&database.template)?;
-        template.max_connections = 3;
+        // A setting the in-memory tenant connection keeps (its pool size is always 1), so its
+        // configuration changes and only its unchanged source keeps the database.
+        template.acquire_timeout = std::time::Duration::from_secs(7).into();
         manager.add_connection(database.template.clone(), template);
+        let after =
+            connection_fingerprint(&TenantDatabase::of(&acme.to_current()?)?.connection_config()?);
+        assert_ne!(before, after);
 
         let notes = laravel_tenancy::run(&acme, async || {
             laravel_tenancy::database::tenant_connection()?

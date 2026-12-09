@@ -7,18 +7,28 @@
 - Requires laravel-rust 0.3 (was 0.2). The public API follows its renames: `AnyConnection` →
   `Connection` and `AnyTransaction<'_>` → `Transaction<'_>` (in `tenant_connection`, the
   migration helpers, `TenantMigrations`, `rls` and `TenantDatabase::host`).
+- `SqliteDatabaseManager` refuses tenant database names ending in `-journal`, `-wal` or `-shm`
+  (in any case): laravel-rust 0.3 opens SQLite files in WAL mode, and those are the files SQLite
+  keeps beside another tenant's database, which it would overwrite or delete.
 
 ### Changed
 
 - An in-memory SQLite tenant database (`:memory:`) is now a private `sqlite::memory:` database
   kept in a single connection that never expires: laravel-rust 0.3 opens every shared-cache
   in-memory source as one database for the whole process, which tenants would share.
+- A tenant connection whose manager (built-in or custom) returns an in-memory SQLite source with
+  a shared cache is refused with `InvalidDatabaseParameter`, as is a read or write endpoint that
+  is an in-memory SQLite database or belongs to an in-memory tenant database, and every in-memory SQLite tenant
+  connection keeps a single connection that never expires, whatever pool settings the manager
+  returned (`TenantDatabase::connection_config`). A source laravel-rust opens in memory by its `:memory:` file
+  name alone gets the `in_memory` flag, which its pool needs to keep the database's connection
+  when a transaction is dropped uncommitted.
 - In-memory SQLite detection follows laravel-rust 0.3's SQLite driver, which ignores `vfs`:
   `?vfs=memdb` on a `sqlite:` URL is now a file on disk. A relative `file:` filename that SQLite
   would open in memory as a URI is still treated as in-memory.
 - Connection fingerprints of typed PostgreSQL and MySQL options include every option and the
   password (laravel-rust 0.3's `Debug` output redacts it), so a changed password still
-  re-registers the tenant connection.
+  re-registers the tenant connection, and tell typed MySQL from typed MariaDB options.
 
 ## 0.4.0
 
