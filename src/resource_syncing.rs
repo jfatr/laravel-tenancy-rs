@@ -21,7 +21,7 @@ pub const PIVOT_TABLE: &str = "tenant_resources";
 ///
 /// # Errors
 /// Returns database errors.
-pub async fn migrate(tx: &mut db::AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut db::Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create(PIVOT_TABLE, |table| {
             table.id();

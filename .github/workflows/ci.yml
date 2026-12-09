@@ -29,10 +29,10 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
-  # Cargo.lock pins laravel-rust 0.2.0, the oldest release the `0.2` requirement accepts,
+  # Cargo.lock pins laravel-rust 0.3.0, the oldest release the `0.3` requirement accepts,
   # so these jobs (all `--locked`) test the minimal supported laravel-rust.
   check:
-    name: clippy + test (${{ matrix.driver }}, laravel-rust locked 0.2.0)
+    name: clippy + test (${{ matrix.driver }}, laravel-rust locked 0.3.0)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -62,8 +62,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.driver }}
-      - name: Check that laravel-rust is locked to 0.2.0
-        run: cargo tree --locked -i laravel-rust ${{ matrix.lint }} --depth 0 | grep 'laravel-rust v0.2.0'
+      - name: Check that laravel-rust is locked to 0.3.0
+        run: cargo tree --locked -i laravel-rust ${{ matrix.lint }} --depth 0 | grep 'laravel-rust v0.3.0'
       - run: cargo clippy --locked --all-targets ${{ matrix.lint }} -- -D warnings
       - run: cargo test --locked ${{ matrix.test }}
 
@@ -117,11 +117,11 @@ jobs:
           cargo test --locked --no-default-features --features database-postgres
           --test postgres -- --ignored --test-threads=1
 
-  # The newest semver-compatible dependencies (laravel-rust 0.2.x and everything else), so a
+  # The newest semver-compatible dependencies (laravel-rust 0.3.x and everything else), so a
   # new laravel-rust patch release that breaks the crate shows up here rather than in users'
   # builds.
   latest-deps:
-    name: test (${{ matrix.driver }}, latest laravel-rust 0.2.x)
+    name: test (${{ matrix.driver }}, latest laravel-rust 0.3.x)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false

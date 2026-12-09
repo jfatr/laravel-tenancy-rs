@@ -47,7 +47,7 @@ async fn central_reloads_the_tenant_from_the_writer_with_a_read_replica() -> lar
         .await?;
         // The replica is a snapshot taken before the write: it lags behind the writer.
         laravel::db::connection("sqlite")?
-            .query(laravel::db::sqlx::AssertSqlSafe(format!(
+            .query(laravel::db::AssertSqlSafe(format!(
                 "VACUUM INTO '{}'",
                 replica.display()
             )))

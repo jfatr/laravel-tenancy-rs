@@ -1,6 +1,6 @@
 [package]
 name = "laravel-tenancy-rs"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Multi-tenancy for Laravel for Rust, inspired by stancl/tenancy"
@@ -28,7 +28,7 @@ testing = []
 mail-smtp = ["dep:lettre", "dep:futures-io", "tokio/net", "tokio/time"]
 
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.2", default-features = false }
+laravel = { package = "laravel-rust", version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

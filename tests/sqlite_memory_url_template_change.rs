@@ -20,7 +20,7 @@ use laravel_tenancy::{
 
 laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
 
-/// SQLite's own manager, but the in-memory database is named with sqlx's `//:memory:` form.
+/// SQLite's own manager, but the in-memory database is named with the `//:memory:` URL form.
 struct MemoryUrlManager;
 
 impl TenantDatabaseManager for MemoryUrlManager {

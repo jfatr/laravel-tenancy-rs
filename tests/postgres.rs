@@ -28,7 +28,7 @@ use tempfile::TempDir;
 laravel::db::migrations!(fn postgres_migrations = "tests/postgres_migrations");
 
 mod tenant_schema {
-    pub async fn create_notes(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+    pub async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
         tx.schema()
             .create("notes", |table| {
                 table.id();

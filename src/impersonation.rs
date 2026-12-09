@@ -42,7 +42,7 @@ pub struct ImpersonationToken {
 ///
 /// # Errors
 /// Returns database errors.
-pub async fn migrate(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("tenant_user_impersonation_tokens", |table| {
             table.string("token").length(128).primary();

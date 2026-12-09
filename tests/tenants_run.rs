@@ -62,9 +62,9 @@ fn tenant_logs() -> TenantLogs {
 }
 
 mod tenant_schema {
-    use laravel::db::AnyTransaction;
+    use laravel::db::Transaction;
 
-    pub async fn create_notes(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+    pub async fn create_notes(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         tx.schema()
             .create("notes", |table| {
                 table.id();

@@ -106,7 +106,7 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
 
     /// Find a tenant by key as the central connection has committed it: on the writer (so a read
     /// replica's lag doesn't hide recent writes) and outside any transaction open in this task
-    /// ([`outside_transaction`](laravel::db::AnyConnection::outside_transaction)), so a row that
+    /// ([`outside_transaction`](laravel::db::Connection::outside_transaction)), so a row that
     /// may still roll back is never read. The tenancy context reloads the tenant it restores with
     /// it ([`central`](crate::central), [`run`](crate::run),
     /// [`reinitialize`](crate::reinitialize)).

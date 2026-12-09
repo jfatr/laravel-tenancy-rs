@@ -1,4 +1,5 @@
-//! Replacing the template connection keeps an in-memory SQLite tenant database's data.
+//! Replacing the template connection keeps an in-memory SQLite tenant database's data, and
+//! every in-memory tenant database is its own.
 #![allow(missing_docs)]
 
 use laravel::{Application, db::Json, model::create, testing::prelude::*};
@@ -10,19 +11,17 @@ use laravel_tenancy::{
 
 laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
 
-#[laravel::test]
-async fn replacing_the_template_keeps_an_in_memory_tenant_database() -> laravel::Result<()> {
-    let directory = tempfile::tempdir().unwrap();
-    let tenants = directory.path().join("tenants");
-    let app = Application::configure()
-        .for_testing(directory.path())
+fn application(directory: &std::path::Path) -> Application {
+    let tenants = directory.join("tenants");
+    Application::configure()
+        .for_testing(directory)
         .with_env("APP_URL", "http://support.test")
         .with_env("DB_CONNECTION", "sqlite")
         .with_env(
             "DATABASE_URL",
             format!(
                 "sqlite://{}?mode=rwc",
-                directory.path().join("central.sqlite").display()
+                directory.join("central.sqlite").display()
             ),
         )
         .with_providers(|providers| {
@@ -44,7 +43,13 @@ async fn replacing_the_template_keeps_an_in_memory_tenant_database() -> laravel:
             );
         })
         .with_migrations(central_migrations())
-        .create();
+        .create()
+}
+
+#[laravel::test]
+async fn replacing_the_template_keeps_an_in_memory_tenant_database() -> laravel::Result<()> {
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(directory.path());
     app.command("migrate --no-interaction")
         .await
         .assert_successful();
@@ -86,4 +91,54 @@ async fn replacing_the_template_keeps_an_in_memory_tenant_database() -> laravel:
         Ok::<_, laravel::Error>(())
     })
     .await
+}
+
+#[laravel::test]
+async fn in_memory_tenant_databases_are_separate() -> laravel::Result<()> {
+    let directory = tempfile::tempdir().unwrap();
+    let app = application(directory.path());
+    app.command("migrate --no-interaction")
+        .await
+        .assert_successful();
+
+    app.scope(async || {
+        let mut tenants = Vec::new();
+        for name in ["Acme", "Globex"] {
+            let tenant = create!(Tenant {
+                data: Json(serde_json::json!({ "name": name, "tenancy_db_name": ":memory:" }))
+            })
+            .await?;
+            laravel_tenancy::run(&tenant, async || {
+                // Fails if another tenant's database already has the table.
+                laravel_tenancy::database::tenant_connection()?
+                    .query("CREATE TABLE notes (body TEXT NOT NULL)")
+                    .unprepared()
+                    .await
+            })
+            .await??;
+            tenants.push(tenant);
+        }
+        laravel_tenancy::run(&tenants[0], async || {
+            laravel_tenancy::database::tenant_connection()?
+                .query("INSERT INTO notes (body) VALUES ('acme')")
+                .unprepared()
+                .await
+        })
+        .await??;
+        let counts = [
+            laravel_tenancy::run(&tenants[0], async || count_notes().await).await??,
+            laravel_tenancy::run(&tenants[1], async || count_notes().await).await??,
+        ];
+        assert_eq!(counts, [1, 0]);
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+async fn count_notes() -> laravel::Result<usize> {
+    laravel_tenancy::database::tenant_connection()?
+        .query("SELECT body FROM notes")
+        .select()
+        .await
+        .map(|rows| rows.len())
 }

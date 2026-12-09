@@ -1,6 +1,6 @@
 # laravel-tenancy
 
-Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.2),
+Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.3),
 a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased `dev-master`).
 
 - **Single-database tenancy**: `tenant_id` columns, scoped queries, PostgreSQL row-level security.
@@ -15,14 +15,21 @@ a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.2", features = ["database-postgres"] }
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.4", default-features = false, features = ["database-postgres"] }
+laravel = { package = "laravel-rust", version = "0.3", features = ["database-postgres"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.5", default-features = false, features = ["database-postgres"] }
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
 uses (`database-sqlite`, `database-postgres`, `database-mysql`), and `mail-smtp` to send tenants'
 mail over SMTP. `laravel-rust` is a caret
-dependency (`0.2`), so the crate combines with any 0.2.x application.
+dependency (`0.3`), so the crate combines with any 0.3.x application.
+
+## Upgrading from 0.4
+
+0.5.0 requires laravel-rust 0.3: follow its upgrade guide (`AnyTransaction` → `Transaction`,
+`AnyConnection` → `Connection`, `db::sqlx::AssertSqlSafe` → `db::AssertSqlSafe`, …). Tenant
+migrations take `&mut laravel::db::Transaction<'_>`, and the crate's functions that took or
+returned `AnyConnection`/`AnyTransaction` now use `Connection`/`Transaction`.
 
 ## Upgrading from 0.3
 
@@ -43,7 +50,7 @@ use laravel::time::Timestamp;
 use laravel_tenancy::{BelongsToTenant, InitializeTenancy, TenancyConfig, Tenant, TenantId};
 
 // A central migration (included by `laravel::db::migrations!`).
-pub async fn migrate(tx: &mut laravel::db::AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
     laravel_tenancy::migrate(tx).await?; // tenants + domains
     tx.schema().create("issues", |table| {
         table.id();
@@ -237,9 +244,12 @@ config.set(
 - Tenant connections are re-registered when their configuration changes (template, database,
   credentials). In-memory SQLite tenant databases are the exception: while their source stays
   the same they keep their connection, and so their previous pool settings, because replacing it
-  would destroy the database. This works for the forms v4 supports and a few more: `:memory:` (also percent-encoded), `?mode=memory` (the built-in
-  `file:_tenancy_inmemory_<hex of the key>?mode=memory&cache=shared`), options sqlx flags as in-memory,
-  and `vfs=memdb`. A relative `file:` filename (`file::memory:`, `file:t?vfs=memdb`) is a URI
+  would destroy the database. This works for every form laravel-rust opens in memory: `:memory:`
+  (also percent-encoded), an empty file name, `?mode=memory`, and typed options flagged as
+  in-memory. laravel-rust opens a shared-cache (`cache=shared`) in-memory source as one database
+  for the whole process, so the built-in `:memory:` tenant database is a private `sqlite::memory:`
+  database in a single connection that never expires (`max_connections = 1`, no idle timeout or
+  maximum lifetime). A relative `file:` filename (`file::memory:`, `file:t?vfs=memdb`) is a URI
   only under an empty base path (laravel-rust puts the database manager's base path in front of
   every relative filename, which makes it a file on disk), and that base path can't be read, so
   such a name is always treated as in-memory. Known limitation: under a non-empty base path it
@@ -534,7 +544,7 @@ The `testing` feature adds `laravel_tenancy::testing`. Enable it in your tests o
 
 ```toml
 [dev-dependencies]
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.4", features = ["testing"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.5", features = ["testing"] }
 ```
 
 `refresh_database` rolls back each test's writes on the central database. A tenant database is a
