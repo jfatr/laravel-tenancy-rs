@@ -21,18 +21,17 @@ pub fn clone_routes_as_tenant(route: &mut Router, parameter: &str, routes: impl 
 /// (`acme`) is placed under the first central domain.
 #[must_use]
 pub fn tenant_url(domain: &str, path: &str) -> String {
-    let config = crate::TenancyConfig::current();
-    let url = &laravel::config().app.url;
+    let app = laravel::config();
+    let url = &app.app.url;
     let scheme = url.split_once("://").map_or("https", |(scheme, _)| scheme);
-    let host = if domain.contains('.') {
-        domain.to_owned()
-    } else {
-        match config.resolved_central_domains().first() {
-            Some(central) => format!("{domain}.{central}"),
-            None => domain.to_owned(),
+    let path = path.trim_start_matches('/');
+    if !domain.contains('.') {
+        let config = crate::TenancyConfig::for_app(&app);
+        if let Some(central) = config.resolved_central_domains(url).first() {
+            return format!("{scheme}://{domain}.{central}/{path}");
         }
-    };
-    format!("{scheme}://{host}/{}", path.trim_start_matches('/'))
+    }
+    format!("{scheme}://{domain}/{path}")
 }
 
 /// Redirect to `path` on a tenant's domain (`CrossDomainRedirect`).

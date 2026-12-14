@@ -675,3 +675,38 @@ async fn impersonation_tokens_are_created_and_purged() -> laravel::Result<()> {
         .assert_successful();
     Ok(())
 }
+
+#[tokio::test]
+async fn tenant_urls_follow_the_active_application_and_fallback_host() {
+    use laravel_tenancy::routes::tenant_url;
+    let fallback = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("APP_URL", "https://Central.Test:8443/base")
+        .create();
+    let configured = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_env("APP_URL", "http://unused.test")
+        .with_config(|sections, _| {
+            sections.set(TenancyConfig::default().central_domains(["first.test", "second.test"]));
+        })
+        .create();
+    for _ in 0..2 {
+        fallback
+            .scope(async || {
+                assert_eq!(
+                    tenant_url("acme", "/home"),
+                    "https://acme.central.test/home"
+                );
+                assert_eq!(
+                    tenant_url("custom.test", "home"),
+                    "https://custom.test/home"
+                );
+            })
+            .await;
+        configured
+            .scope(async || {
+                assert_eq!(tenant_url("acme", "home"), "http://acme.first.test/home");
+            })
+            .await;
+    }
+}
