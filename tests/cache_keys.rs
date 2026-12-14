@@ -72,3 +72,64 @@ async fn application_keys_with_any_name_are_prefixed_per_tenant_without_a_cache_
     })
     .await
 }
+
+#[tokio::test]
+async fn short_lifetimes_and_batches_reach_only_the_active_namespace() -> laravel::Result<()> {
+    use laravel::cache::Store;
+    use laravel_tenancy::{
+        CurrentTenant, TenancyBootstrapper,
+        cache::{RedisTenancyBootstrapper, TenantAwareStore, global, redis_key},
+    };
+    use std::time::Duration;
+
+    let app = Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .create();
+    app.scope(async || {
+        let bootstrapper = CacheTenancyBootstrapper::default();
+        let store = TenantAwareStore::new("memory");
+        let ttl = Duration::from_millis(500);
+        let keys = ["b", "missing", "a", "b"].map(str::to_owned);
+        let acme = CurrentTenant::new("acme".into(), serde_json::json!({}));
+        let other = CurrentTenant::new("other".into(), serde_json::json!({}));
+        bootstrapper.bootstrap(&acme).await?;
+        laravel_tenancy::state::set("unrelated", vec![42; 256]);
+        RedisTenancyBootstrapper {
+            prefix: "redis:%tenant%:".into(),
+        }
+        .bootstrap(&acme)
+        .await?;
+        assert_eq!(redis_key("x"), "redis:acme:x");
+        assert_eq!(store.increment_or_add("counter", 3, ttl).await?, 3);
+        assert_eq!(store.increment_or_add("counter", 4, ttl).await?, 7);
+        store.put("one", "1".into(), ttl).await?;
+        assert_eq!(store.get("one").await?.as_deref(), Some("1"));
+        assert!(store.add("two", "2".into(), ttl).await?);
+        assert!(store.touch("two", ttl).await?);
+        assert_eq!(store.get("two").await?.as_deref(), Some("2"));
+        store
+            .put_many(
+                vec![("a".into(), "3".into()), ("b".into(), r#""hello""#.into())],
+                ttl,
+            )
+            .await?;
+        assert_eq!(store.increment("a", 1).await?, Some(4));
+        let expected = vec![
+            Some(r#""hello""#.into()),
+            None,
+            Some("4".into()),
+            Some(r#""hello""#.into()),
+        ];
+        assert_eq!(store.many(&keys).await?, expected);
+        assert_eq!(global(store.many(&keys)).await?, vec![None; 4]);
+        global(store.put_many(vec![("a".into(), "8".into())], ttl)).await?;
+        assert_eq!(global(store.get("a")).await?.as_deref(), Some("8"));
+        assert_eq!(store.get("a").await?.as_deref(), Some("4"));
+        bootstrapper.bootstrap(&other).await?;
+        assert_eq!(store.many(&keys).await?, vec![None; 4]);
+        bootstrapper.bootstrap(&acme).await?;
+        assert_eq!(store.many(&keys).await?, expected);
+        Ok(())
+    })
+    .await
+}
