@@ -187,6 +187,9 @@ InitializeTenancy::by_origin_header()
 - `TenancyConfig::tenant_column` matches path/request data against another column (a slug).
 - `TenancyConfig::resolver_cache = Some(duration)` caches identifications; model events of
   tenants and domains invalidate them (`invalidate_tenant`, `invalidate_domain`).
+  On a cache miss the resolver reads the domain and tenant from the central writer so
+  a lagging replica cannot refill an invalidated entry with stale data. With the cache
+  disabled, lookups keep the configured read connection.
   During a database transaction the resolver reads the database directly and leaves the
   shared cache untouched. Domain lookups and invalidation use the same lowercase key.
 - `PreventAccessFromUnwantedDomains::{TenantRoutes, CentralRoutes}`,

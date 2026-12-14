@@ -264,7 +264,7 @@ pub struct TenantModelHandle {
     find: fn(TenantId) -> Found,
     find_fresh: fn(TenantId) -> Found,
     find_committed: fn(TenantId) -> Found,
-    find_by: fn(String, String) -> Found,
+    find_by: fn(String, String, bool) -> Found,
     /// Every tenant, or only the listed ones, with or without pending tenants, less the excluded
     /// keys, in key order.
     all: fn(bool, Option<Vec<TenantId>>, Vec<TenantId>) -> FoundAll,
@@ -344,12 +344,14 @@ impl TenantModelHandle {
                     Ok(tenant.map(|tenant| stamped(&tenant)).transpose()?)
                 })
             },
-            find_by: |column, value| {
+            find_by: |column, value, writer| {
                 Box::pin(async move {
-                    let tenant = T::central_query()
-                        .filter(laravel::db::col(column.as_str()).eq(value))
-                        .first()
-                        .await?;
+                    let mut query =
+                        T::central_query().filter(laravel::db::col(column.as_str()).eq(value));
+                    if writer {
+                        query = query.use_write_connection();
+                    }
+                    let tenant = query.first().await?;
                     Ok(tenant.map(|tenant| stamped(&tenant)).transpose()?)
                 })
             },
@@ -497,7 +499,16 @@ impl TenantModelHandle {
         column: &str,
         value: &str,
     ) -> laravel::Result<Option<CurrentTenant>> {
-        (self.find_by)(column.to_owned(), value.to_owned()).await
+        self.find_by_on(column, value, false).await
+    }
+
+    pub(crate) async fn find_by_on(
+        &self,
+        column: &str,
+        value: &str,
+        writer: bool,
+    ) -> laravel::Result<Option<CurrentTenant>> {
+        (self.find_by)(column.to_owned(), value.to_owned(), writer).await
     }
 
     /// Every tenant, in key order, with or without pending tenants.
@@ -752,10 +763,18 @@ impl Domain {
     /// # Errors
     /// Returns database errors unchanged.
     pub async fn find_by_domain(domain: &str) -> laravel::Result<Option<Self>> {
-        Self::central_query()
-            .filter(Self::domain.eq(domain.to_ascii_lowercase()))
-            .first()
-            .await
+        Self::find_by_domain_on(domain, false).await
+    }
+
+    pub(crate) async fn find_by_domain_on(
+        domain: &str,
+        writer: bool,
+    ) -> laravel::Result<Option<Self>> {
+        let mut query = Self::central_query().filter(Self::domain.eq(domain.to_ascii_lowercase()));
+        if writer {
+            query = query.use_write_connection();
+        }
+        query.first().await
     }
 }
 

@@ -1,14 +1,12 @@
-//! The tenant `central` restores is reloaded from the central connection's writer, so a write
-//! made inside `central` survives the restore even when reads go to a lagging replica.
+//! Central restoration and resolver cache fills with a lagging read replica.
 #![allow(missing_docs)]
 
 use laravel::{Application, db::Json, model::create, testing::prelude::*};
-use laravel_tenancy::{TenancyConfig, Tenant, TenantModel};
+use laravel_tenancy::{Domain, Payload, TenancyConfig, Tenant, TenantModel, resolve};
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
 
-#[laravel::test]
-async fn central_reloads_the_tenant_from_the_writer_with_a_read_replica() -> laravel::Result<()> {
+async fn setup(cached: bool, columns: bool) -> (tempfile::TempDir, Application) {
     let directory = tempfile::tempdir().unwrap();
     let replica = directory.path().join("replica.sqlite");
     let app = Application::configure()
@@ -31,8 +29,15 @@ async fn central_reloads_the_tenant_from_the_writer_with_a_read_replica() -> lar
         .with_providers(|providers| {
             providers.add(laravel_tenancy::service_provider());
         })
-        .with_config(|config, _| {
-            config.set(TenancyConfig::default().central_domains(["support.test"]));
+        .with_env("CACHE_STORE", "memory")
+        .with_config(move |config, _| {
+            let mut tenancy = TenancyConfig::default().central_domains(["support.test"]);
+            tenancy.resolver_cache = cached.then(|| std::time::Duration::from_secs(60));
+            if columns {
+                tenancy.tenant_column = Some("id".into());
+                tenancy.single_domain_column = Some("id".into());
+            }
+            config.set(tenancy);
         })
         .with_migrations(migrations())
         .create();
@@ -40,19 +45,31 @@ async fn central_reloads_the_tenant_from_the_writer_with_a_read_replica() -> lar
         .await
         .assert_successful();
 
+    (directory, app)
+}
+
+async fn snapshot(directory: &tempfile::TempDir) -> laravel::Result<()> {
+    let replica = directory.path().join("replica.sqlite");
+    // The replica is a snapshot taken before the write: it lags behind the writer.
+    laravel::db::connection("sqlite")?
+        .query(laravel::db::AssertSqlSafe(format!(
+            "VACUUM INTO '{}'",
+            replica.display()
+        )))
+        .unprepared()
+        .await?;
+    Ok(())
+}
+
+#[laravel::test]
+async fn central_reloads_the_tenant_from_the_writer_with_a_read_replica() -> laravel::Result<()> {
+    let (directory, app) = setup(false, false).await;
     app.scope(async || {
         let acme = create!(Tenant {
             data: Json(serde_json::json!({ "name": "Acme" }))
         })
         .await?;
-        // The replica is a snapshot taken before the write: it lags behind the writer.
-        laravel::db::connection("sqlite")?
-            .query(laravel::db::AssertSqlSafe(format!(
-                "VACUUM INTO '{}'",
-                replica.display()
-            )))
-            .unprepared()
-            .await?;
+        snapshot(&directory).await?;
         laravel_tenancy::initialize(&acme).await?;
 
         laravel_tenancy::central(async || {
@@ -69,6 +86,93 @@ async fn central_reloads_the_tenant_from_the_writer_with_a_read_replica() -> lar
             Some(&serde_json::json!("written")),
             "the restored tenant was read from the lagging replica"
         );
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+async fn check_refresh(cached: bool, columns: bool) -> laravel::Result<()> {
+    let (directory, app) = setup(cached, columns).await;
+    app.scope(async || {
+        let mut acme = create!(Tenant {
+            data: Json(serde_json::json!({ "name": "Acme" }))
+        })
+        .await?;
+        snapshot(&directory).await?;
+        let key = Payload::Key(acme.id.clone());
+        let domain = Payload::Domain(acme.id.clone());
+        resolve(&key).await?;
+        if columns {
+            resolve(&domain).await?;
+        }
+        let mut values = serde_json::Map::new();
+        values.insert("tenancy_marker".into(), serde_json::json!("written"));
+        acme.write_internal(values).await?;
+        laravel_tenancy::invalidate_tenant(&acme.id).await?;
+        assert!(
+            Tenant::find_tenant(acme.id.clone())
+                .await?
+                .unwrap()
+                .internal("marker")
+                .is_none()
+        );
+        if !cached {
+            assert!(resolve(&key).await?.internal("marker").is_none());
+            return Ok(());
+        }
+        for _ in 0..2 {
+            assert_eq!(
+                resolve(&key).await?.internal("marker"),
+                Some(&serde_json::json!("written"))
+            );
+            if columns {
+                assert_eq!(
+                    resolve(&domain).await?.internal("marker"),
+                    Some(&serde_json::json!("written"))
+                );
+            }
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn uncached_key_keeps_the_configured_read_connection() -> laravel::Result<()> {
+    check_refresh(false, false).await
+}
+
+#[laravel::test]
+async fn cached_key_refresh_reads_the_writer() -> laravel::Result<()> {
+    check_refresh(true, false).await
+}
+
+#[laravel::test]
+async fn cached_custom_columns_refresh_from_the_writer() -> laravel::Result<()> {
+    check_refresh(true, true).await
+}
+
+#[laravel::test]
+async fn cached_domain_does_not_reappear_after_deletion() -> laravel::Result<()> {
+    let (directory, app) = setup(true, false).await;
+    app.scope(async || {
+        let acme = create!(Tenant {
+            data: Json(serde_json::json!({ "name": "Acme" }))
+        })
+        .await?;
+        let domain = laravel::db::connection("sqlite")?
+            .transaction(async |_| Domain::create_for(acme.id.clone(), "acme.com").await)
+            .await?;
+        snapshot(&directory).await?;
+        let payload = Payload::Domain("acme.com".into());
+        assert_eq!(resolve(&payload).await?.id, acme.id);
+        domain.delete().await?;
+        assert!(Domain::find_by_domain("acme.com").await?.is_some());
+        let error = resolve(&payload).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<laravel_tenancy::Error>(),
+            Some(laravel_tenancy::Error::TenantCouldNotBeIdentified(_))
+        ));
         Ok::<_, laravel::Error>(())
     })
     .await

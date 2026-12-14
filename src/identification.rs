@@ -327,12 +327,12 @@ async fn resolve_configured(
     config: &TenancyConfig,
 ) -> laravel::Result<CurrentTenant> {
     let Some(ttl) = config.resolver_cache else {
-        return lookup(payload, model, config).await;
+        return lookup(payload, model, config, false).await;
     };
     // A cached result could hide this transaction's writes. Conversely, a lookup
     // inside it may see rows that will never commit, even on a cache miss.
     if crate::models::in_transaction().await? {
-        return lookup(payload, model, config).await;
+        return lookup(payload, model, config, false).await;
     }
     let key = match payload {
         // The domains table normalizes names. A custom column can be case-sensitive,
@@ -341,7 +341,7 @@ async fn resolve_configured(
             if config.single_domain_column.is_some()
                 && domain.bytes().any(|byte| byte.is_ascii_uppercase()) =>
         {
-            return lookup(payload, model, config).await;
+            return lookup(payload, model, config, false).await;
         }
         Payload::Domain(domain) => domain_cache_key(domain),
         Payload::Key(key) => format!("_tenancy_resolver:key:{key}"),
@@ -353,12 +353,14 @@ async fn resolve_configured(
     {
         return Ok(entry.tenant);
     }
+    // Read both the domain and tenant from the writer. A lagging replica could otherwise
+    // return stale rows twice under a new generation after invalidation.
     // Look up, make sure the tenant has a generation token, look up again and read the token
     // again: the entry is cached only when no invalidation ran in between, so it can't hold data
     // older than the token it is stored with. A missing token never validates an entry.
-    let first_id = lookup(payload, model, config).await?.id;
+    let first_id = lookup(payload, model, config, true).await?.id;
     let before = ensure_generation(&first_id, ttl).await?;
-    let tenant = lookup(payload, model, config).await?;
+    let tenant = lookup(payload, model, config, true).await?;
     let after = generation(&tenant.id).await?;
     if let Some(token) = before
         && first_id == tenant.id
@@ -408,19 +410,27 @@ async fn lookup(
     payload: &Payload,
     model: TenantModelHandle,
     config: &TenancyConfig,
+    writer: bool,
 ) -> laravel::Result<CurrentTenant> {
+    let by_id = async |id| {
+        if writer {
+            model.find_fresh(id).await
+        } else {
+            model.find(id).await
+        }
+    };
     let found = match payload {
         Payload::Domain(domain) => match &config.single_domain_column {
-            Some(column) => model.find_by(column, domain).await?,
-            None => match Domain::find_by_domain(domain).await? {
-                Some(domain) => model.find(domain.tenant_id).await?,
+            Some(column) => model.find_by_on(column, domain, writer).await?,
+            None => match Domain::find_by_domain_on(domain, writer).await? {
+                Some(domain) => by_id(domain.tenant_id).await?,
                 None => None,
             },
         },
         Payload::Key(key) => match &config.tenant_column {
-            Some(column) => model.find_by(column, key).await?,
+            Some(column) => model.find_by_on(column, key, writer).await?,
             None => match key.trim().parse::<TenantId>() {
-                Ok(id) => model.find(id).await?,
+                Ok(id) => by_id(id).await?,
                 Err(_) => None,
             },
         },
