@@ -108,7 +108,11 @@ async fn cached_value() -> laravel::Result<String> {
         .unwrap_or_else(|| "none".into()))
 }
 
-fn application(directory: &TempDir, cache: bool) -> Application {
+fn application(
+    directory: &TempDir,
+    ttl: Option<std::time::Duration>,
+    store: &'static str,
+) -> Application {
     let root = directory.path().join("storage").join("app");
     Application::configure()
         .for_testing(directory.path())
@@ -131,9 +135,7 @@ fn application(directory: &TempDir, cache: bool) -> Application {
                 .bootstrapper(Recorder("second"))
                 .bootstrapper(CacheTenancyBootstrapper::default())
                 .bootstrapper(FilesystemTenancyBootstrapper::default());
-            if cache {
-                tenancy.resolver_cache = Some(std::time::Duration::from_secs(60));
-            }
+            tenancy.resolver_cache = ttl;
             config.set(tenancy);
             config.cache.add_store(
                 "tenant",
@@ -141,7 +143,7 @@ fn application(directory: &TempDir, cache: bool) -> Application {
                     store: "memory".into(),
                 }),
             );
-            config.cache.default = "tenant".into();
+            config.cache.default = store.into();
             if let Some(laravel::config::filesystems::DiskConfig::Local(local)) =
                 config.filesystems.disks.get_mut("local")
             {
@@ -236,8 +238,19 @@ fn routes(route: &mut laravel::routing::Router) {
 }
 
 async fn setup(cache: bool) -> (TempDir, Application, Tenant, Tenant) {
+    setup_with_ttl(
+        cache.then_some(std::time::Duration::from_secs(60)),
+        "tenant",
+    )
+    .await
+}
+
+async fn setup_with_ttl(
+    ttl: Option<std::time::Duration>,
+    store: &'static str,
+) -> (TempDir, Application, Tenant, Tenant) {
     let directory = tempfile::tempdir().unwrap();
-    let app = application(&directory, cache);
+    let app = application(&directory, ttl, store);
     app.command("migrate --no-interaction")
         .await
         .assert_successful();
@@ -709,4 +722,124 @@ async fn tenant_urls_follow_the_active_application_and_fallback_host() {
             })
             .await;
     }
+}
+
+#[laravel::test]
+async fn resolver_does_not_publish_a_rolled_back_domain() -> laravel::Result<()> {
+    use laravel_tenancy::{Payload, resolve};
+    let (_directory, app, acme, _) = setup(true).await;
+    app.scope(async || {
+        let domain = Payload::Domain("temporary.test".into());
+        let result = laravel::db::default_connection()?
+            .transaction(async |_| {
+                Domain::create_for(acme.id.clone(), "temporary.test").await?;
+                assert_eq!(resolve(&domain).await?.id, acme.id);
+                Err::<(), _>(laravel::Error::msg("rollback"))
+            })
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), "rollback");
+        assert!(Domain::find_by_domain("temporary.test").await?.is_none());
+        let error = resolve(&domain).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::TenantCouldNotBeIdentified(_))
+        ));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn resolver_sees_a_transactional_delete_even_when_the_domain_is_cached() -> laravel::Result<()>
+{
+    use laravel_tenancy::{Payload, resolve};
+    let (_directory, app, acme, _) = setup(true).await;
+    app.scope(async || {
+        let domain = Payload::Domain("acme.com".into());
+        assert_eq!(resolve(&domain).await?.id, acme.id);
+        let result = laravel::db::default_connection()?
+            .transaction(async |_| {
+                Domain::find_by_domain("acme.com")
+                    .await?
+                    .unwrap()
+                    .delete()
+                    .await?;
+                let error = resolve(&domain).await.unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<Error>(),
+                    Some(Error::TenantCouldNotBeIdentified(_))
+                ));
+                Err::<(), _>(laravel::Error::msg("rollback"))
+            })
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), "rollback");
+        assert_eq!(resolve(&domain).await?.id, acme.id);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn resolver_invalidates_mixed_case_domain_payloads() -> laravel::Result<()> {
+    use laravel_tenancy::{Payload, invalidate_domain, resolve};
+    let (_directory, app, acme, _) = setup(true).await;
+    app.scope(async || {
+        let domain = Payload::Domain("Acme.COM".into());
+        assert_eq!(resolve(&domain).await?.id, acme.id);
+        Domain::query()
+            .filter(Domain::domain.eq("acme.com"))
+            .delete()
+            .await?;
+        invalidate_domain("acme.com").await?;
+        let error = resolve(&domain).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::TenantCouldNotBeIdentified(_))
+        ));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn resolver_honours_a_subsecond_cache_lifetime() -> laravel::Result<()> {
+    use laravel_tenancy::{Payload, resolve};
+    let (_directory, app, acme, _) =
+        setup_with_ttl(Some(std::time::Duration::from_millis(900)), "memory").await;
+    app.scope(async || {
+        let domain = Payload::Domain("acme.com".into());
+        assert_eq!(resolve(&domain).await?.id, acme.id);
+        // Query deletes emit no invalidation events. The cached result should still be available.
+        Domain::query()
+            .filter(Domain::domain.eq("acme.com"))
+            .delete()
+            .await?;
+        assert_eq!(resolve(&domain).await?.id, acme.id);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn resolver_reloads_a_reassigned_domain_after_commit() -> laravel::Result<()> {
+    use laravel_tenancy::{Payload, resolve};
+    let (_directory, app, acme, globex) = setup(true).await;
+    app.scope(async || {
+        let domain = Payload::Domain("acme.com".into());
+        assert_eq!(resolve(&domain).await?.id, acme.id);
+        laravel::db::default_connection()?
+            .transaction(async |_| {
+                let mut row = Domain::find_by_domain("acme.com").await?.unwrap();
+                update!(row {
+                    tenant_id: globex.id.clone()
+                })
+                .await?;
+                assert_eq!(resolve(&domain).await?.id, globex.id);
+                Ok(())
+            })
+            .await?;
+        assert_eq!(resolve(&domain).await?.id, globex.id);
+        Ok(())
+    })
+    .await
 }

@@ -187,6 +187,8 @@ InitializeTenancy::by_origin_header()
 - `TenancyConfig::tenant_column` matches path/request data against another column (a slug).
 - `TenancyConfig::resolver_cache = Some(duration)` caches identifications; model events of
   tenants and domains invalidate them (`invalidate_tenant`, `invalidate_domain`).
+  During a database transaction the resolver reads the database directly and leaves the
+  shared cache untouched. Domain lookups and invalidation use the same lowercase key.
 - `PreventAccessFromUnwantedDomains::{TenantRoutes, CentralRoutes}`,
   `maintenance::CheckTenantForMaintenanceMode` and `ScopeSessions` are route middleware.
 - `routes::clone_routes_as_tenant(route, "tenant", |r| …)` registers routes centrally and under

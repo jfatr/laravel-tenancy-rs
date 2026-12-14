@@ -17,7 +17,7 @@ const COMMITTED_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs
 /// Whether a transaction is open in this task, on any connection: an `after_commit` callback that
 /// runs right away means none is (the no-op stays registered until the transaction ends
 /// otherwise).
-async fn in_transaction() -> laravel::Result<bool> {
+pub(crate) async fn in_transaction() -> laravel::Result<bool> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let ran = Arc::new(AtomicBool::new(false));

@@ -4,10 +4,7 @@ use crate::{
     CurrentTenant, Domain, Error, TenancyConfig, TenantId, TenantModel, TenantModelHandle,
     cache::global, database,
 };
-use laravel::{
-    http::{Middleware, Next, Request, Response},
-    time::ToSpan,
-};
+use laravel::http::{Middleware, Next, Request, Response};
 use std::{fmt, marker::PhantomData, sync::Arc};
 
 /// How [`InitializeTenancy`] finds the tenant.
@@ -295,11 +292,10 @@ fn subdomain_of<'a>(host: &'a str, central: &[String]) -> Option<&'a str> {
     })
 }
 
-fn cache_key(payload: &Payload) -> String {
-    match payload {
-        Payload::Domain(domain) => format!("_tenancy_resolver:domain:{domain}"),
-        Payload::Key(key) => format!("_tenancy_resolver:key:{key}"),
-    }
+fn domain_cache_key(domain: &str) -> String {
+    let mut key = format!("_tenancy_resolver:domain:{domain}");
+    key.make_ascii_lowercase();
+    key
 }
 
 /// Resolve a payload to a tenant of the configured model, through the resolver cache when it
@@ -333,9 +329,24 @@ async fn resolve_configured(
     let Some(ttl) = config.resolver_cache else {
         return lookup(payload, model, config).await;
     };
-    // One key per payload, whatever the model: an entry another model's route stored (or one
-    // stored before entries knew their model) is a miss, and its lookup replaces it.
-    let key = cache_key(payload);
+    // A cached result could hide this transaction's writes. Conversely, a lookup
+    // inside it may see rows that will never commit, even on a cache miss.
+    if crate::models::in_transaction().await? {
+        return lookup(payload, model, config).await;
+    }
+    let key = match payload {
+        // The domains table normalizes names. A custom column can be case-sensitive,
+        // so a mixed-case manual payload cannot safely share the normalized key.
+        Payload::Domain(domain)
+            if config.single_domain_column.is_some()
+                && domain.bytes().any(|byte| byte.is_ascii_uppercase()) =>
+        {
+            return lookup(payload, model, config).await;
+        }
+        Payload::Domain(domain) => domain_cache_key(domain),
+        Payload::Key(key) => format!("_tenancy_resolver:key:{key}"),
+    };
+    // A different model using the same payload must miss this entry.
     if let Some(entry) = global(laravel::cache::get::<CachedTenant>(&key)).await?
         && entry.tenant.model() == Some(model.type_id())
         && Some(&entry.generation) == generation(&entry.tenant.id).await?.as_ref()
@@ -357,14 +368,10 @@ async fn resolve_configured(
             tenant,
             generation: token,
         };
-        global(laravel::cache::put(&key, &entry, seconds(ttl).seconds())).await?;
+        global(laravel::cache::put(&key, &entry, ttl)).await?;
         return Ok(entry.tenant);
     }
     Ok(tenant)
-}
-
-fn seconds(ttl: std::time::Duration) -> i64 {
-    i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)
 }
 
 /// A cached identification and the tenant's generation token when it was cached.
@@ -392,13 +399,8 @@ async fn ensure_generation(
         return Ok(Some(token));
     }
     let token = laravel::str::uuid7().to_string();
-    let doubled = seconds(ttl).saturating_mul(2);
-    global(laravel::cache::add(
-        &generation_key(tenant),
-        token,
-        doubled.seconds(),
-    ))
-    .await?;
+    let doubled = ttl.saturating_mul(2);
+    global(laravel::cache::add(&generation_key(tenant), token, doubled)).await?;
     generation(tenant).await
 }
 
@@ -440,10 +442,7 @@ pub async fn invalidate_domain(domain: &str) -> laravel::Result<()> {
         .resolver_cache
         .is_some()
     {
-        global(laravel::cache::forget(&cache_key(&Payload::Domain(
-            domain.to_ascii_lowercase(),
-        ))))
-        .await?;
+        global(laravel::cache::forget(&domain_cache_key(domain))).await?;
     }
     Ok(())
 }
@@ -459,11 +458,11 @@ pub async fn invalidate_tenant(id: &str) -> laravel::Result<()> {
     let Some(ttl) = TenancyConfig::for_app(&laravel::config()).resolver_cache else {
         return Ok(());
     };
-    let doubled = seconds(ttl).saturating_mul(2);
+    let doubled = ttl.saturating_mul(2);
     global(laravel::cache::put(
         &generation_key(id),
         laravel::str::uuid7().to_string(),
-        doubled.seconds(),
+        doubled,
     ))
     .await
 }
