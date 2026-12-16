@@ -19,6 +19,7 @@
 use crate::{BoxFuture, CurrentTenant, TenancyBootstrapper};
 use laravel::cache::{Repository, Store};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::time::Duration;
 
 const PREFIX: &str = "tenancy.cache_prefix";
@@ -80,7 +81,13 @@ fn is_global() -> bool {
 /// The current tenant's cache prefix, while [`CacheTenancyBootstrapper`] is active.
 #[must_use]
 pub fn prefix() -> Option<String> {
-    laravel::context::Context::current().and_then(|_| crate::state::get(PREFIX))
+    #[derive(serde::Deserialize)]
+    struct CacheState {
+        #[serde(rename = "tenancy.cache_prefix")]
+        prefix: String,
+    }
+    laravel::context::Context::current()?;
+    crate::state::read::<CacheState>().map(|state| state.prefix)
 }
 
 /// A cache store that prefixes keys with the current tenant and delegates to another store.
@@ -104,13 +111,14 @@ impl TenantAwareStore {
 
     /// Inside [`global`], keys are never prefixed; everywhere else they get the current
     /// tenant's prefix, whatever their name.
-    fn key(key: &str) -> String {
-        if is_global() {
-            return key.to_owned();
-        }
-        match prefix() {
-            Some(prefix) => format!("{prefix}{key}"),
-            None => key.to_owned(),
+    fn active_prefix() -> Option<String> {
+        if is_global() { None } else { prefix() }
+    }
+
+    fn key(key: &str) -> Cow<'_, str> {
+        match Self::active_prefix() {
+            Some(prefix) => Cow::Owned(format!("{prefix}{key}")),
+            None => Cow::Borrowed(key),
         }
     }
 
@@ -125,11 +133,6 @@ impl TenantAwareStore {
     }
 }
 
-fn span(ttl: Duration) -> laravel::time::Span {
-    use laravel::time::ToSpan;
-    i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX).seconds()
-}
-
 impl Store for TenantAwareStore {
     async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
         let value: Option<Value> = self.repository()?.get(&Self::key(key)).await?;
@@ -138,18 +141,62 @@ impl Store for TenantAwareStore {
 
     async fn put(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<()> {
         self.repository()?
-            .put(&Self::key(key), Self::decode(&value), span(ttl))
+            .put(&Self::key(key), Self::decode(&value), ttl)
             .await
     }
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
         self.repository()?
-            .add(&Self::key(key), Self::decode(&value), span(ttl))
+            .add(&Self::key(key), Self::decode(&value), ttl)
             .await
     }
 
     async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
         self.repository()?.increment(&Self::key(key), by).await
+    }
+
+    async fn increment_or_add(&self, key: &str, by: i64, ttl: Duration) -> laravel::Result<i64> {
+        self.repository()?
+            .increment_or_add(&Self::key(key), by, ttl)
+            .await
+    }
+
+    async fn touch(&self, key: &str, ttl: Duration) -> laravel::Result<bool> {
+        self.repository()?.touch(&Self::key(key), ttl).await
+    }
+
+    async fn many(&self, keys: &[String]) -> laravel::Result<Vec<Option<String>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let repository = self.repository()?;
+        let values: Vec<Option<Value>> = match Self::active_prefix() {
+            Some(prefix) => {
+                repository
+                    .many(keys.iter().map(|key| format!("{prefix}{key}")))
+                    .await?
+            }
+            None => repository.many(keys).await?,
+        };
+        Ok(values
+            .iter()
+            .map(|value| value.as_ref().map(Self::encode))
+            .collect())
+    }
+
+    async fn put_many(&self, values: Vec<(String, String)>, ttl: Duration) -> laravel::Result<()> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let prefix = Self::active_prefix();
+        let scoped = values.into_iter().map(|(key, value)| {
+            let key = match &prefix {
+                Some(prefix) => format!("{prefix}{key}"),
+                None => key,
+            };
+            (key, Self::decode(&value))
+        });
+        self.repository()?.put_many(scoped, ttl).await
     }
 
     async fn forget(&self, key: &str) -> laravel::Result<bool> {
@@ -207,10 +254,13 @@ impl TenancyBootstrapper for RedisTenancyBootstrapper {
 /// `key` with the current tenant's Redis prefix, while [`RedisTenancyBootstrapper`] is active.
 #[must_use]
 pub fn redis_key(key: &str) -> String {
-    match laravel::context::Context::current()
-        .and_then(|_| crate::state::get::<String>(REDIS_PREFIX))
-    {
-        Some(prefix) => format!("{prefix}{key}"),
+    #[derive(serde::Deserialize)]
+    struct RedisState {
+        #[serde(rename = "tenancy.redis_prefix")]
+        prefix: String,
+    }
+    match laravel::context::Context::current().and_then(|_| crate::state::read::<RedisState>()) {
+        Some(state) => format!("{}{key}", state.prefix),
         None => key.to_owned(),
     }
 }

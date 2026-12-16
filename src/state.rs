@@ -12,8 +12,13 @@ use serde_json::{Map, Value};
 const STATE: &str = "tenancy.state";
 
 pub(crate) fn all() -> Map<String, Value> {
+    read().unwrap_or_default()
+}
+
+/// Deserialize just the fields a bootstrapper needs from the same snapshot used by `all`.
+pub(crate) fn read<T: DeserializeOwned>() -> Option<T> {
     crate::tenancy::adopt();
-    context::get_hidden(STATE).unwrap_or_default()
+    context::get_hidden(STATE)
 }
 
 pub(crate) fn replace(state: &Map<String, Value>) {
