@@ -5,6 +5,8 @@
 //! each tenant database's `tenant_migrations` table, runs each migration in a transaction, and
 //! rolls back migrations that declare a `down` step.
 
+use std::collections::HashMap;
+
 use crate::{BoxFuture, Error};
 use laravel::db::{self, AssertSqlSafe, Connection, Transaction};
 
@@ -90,11 +92,16 @@ impl TenantMigrations {
     }
 
     fn push(mut self, migration: TenantMigration) -> Self {
-        self.migrations
-            .retain(|existing| existing.name != migration.name);
-        self.migrations.push(migration);
-        self.migrations.sort_by_key(|migration| migration.name);
+        match self.index(migration.name) {
+            Ok(index) => self.migrations[index] = migration,
+            Err(index) => self.migrations.insert(index, migration),
+        }
         self
+    }
+
+    fn index(&self, name: &str) -> Result<usize, usize> {
+        self.migrations
+            .binary_search_by(|migration| migration.name.cmp(name))
     }
 
     /// The migrations, in name order.
@@ -129,17 +136,22 @@ impl TenantMigrations {
             .collect()
     }
 
+    // Migration names are unique in tenant_migrations. Only rollback needs batch/id order.
+    async fn batches(connection: &Connection) -> laravel::Result<HashMap<String, i64>> {
+        Ok(Self::ran(connection).await?.into_iter().collect())
+    }
+
     /// Run pending migrations on `connection` in a new batch and return their names.
     ///
     /// # Errors
     /// Returns the first failing migration's error; earlier migrations stay applied.
     pub async fn migrate(&self, connection: &Connection) -> laravel::Result<Vec<&'static str>> {
         Self::ensure_table(connection).await?;
-        let ran = Self::ran(connection).await?;
-        let batch = ran.iter().map(|(_, batch)| *batch).max().unwrap_or(0) + 1;
+        let ran = Self::batches(connection).await?;
+        let batch = ran.values().copied().max().unwrap_or(0) + 1;
         let mut applied = Vec::new();
         for migration in &self.migrations {
-            if ran.iter().any(|(name, _)| name == migration.name) {
+            if ran.contains_key(migration.name) {
                 continue;
             }
             let name = migration.name;
@@ -173,30 +185,27 @@ impl TenantMigrations {
         steps: Option<usize>,
     ) -> laravel::Result<Vec<String>> {
         Self::ensure_table(connection).await?;
-        let mut ran = Self::ran(connection).await?;
-        ran.reverse();
-        let selected: Vec<(String, i64)> = if let Some(steps) = steps {
-            ran.into_iter().take(steps).collect()
-        } else {
-            {
-                let mut batches_seen = Vec::new();
-                ran.into_iter()
-                    .take_while(|(_, batch)| {
-                        if !batches_seen.contains(batch) {
-                            batches_seen.push(*batch);
-                        }
-                        batches_seen.len() <= batches
-                    })
-                    .collect()
-            }
-        };
+        // Equal batches are contiguous in the query's ORDER BY batch, id.
+        let mut previous = None;
+        let mut remaining = batches;
         let mut reverted = Vec::new();
-        for (name, _) in selected {
-            let migration = self
-                .migrations
-                .iter()
-                .find(|migration| migration.name == name)
-                .ok_or_else(|| Error::IrreversibleMigration(name.clone()))?;
+        for (name, batch) in Self::ran(connection)
+            .await?
+            .into_iter()
+            .rev()
+            .take(steps.unwrap_or(usize::MAX))
+        {
+            if steps.is_none() && previous != Some(batch) {
+                if remaining == 0 {
+                    break;
+                }
+                remaining -= 1;
+                previous = Some(batch);
+            }
+            let index = self
+                .index(&name)
+                .map_err(|_| Error::IrreversibleMigration(name.clone()))?;
+            let migration = &self.migrations[index];
             let down = migration
                 .down
                 .ok_or_else(|| Error::IrreversibleMigration(name.clone()))?;
@@ -233,16 +242,13 @@ impl TenantMigrations {
     /// Returns database errors.
     pub async fn status(&self, connection: &Connection) -> laravel::Result<Vec<MigrationStatus>> {
         Self::ensure_table(connection).await?;
-        let ran = Self::ran(connection).await?;
+        let ran = Self::batches(connection).await?;
         Ok(self
             .migrations
             .iter()
             .map(|migration| MigrationStatus {
                 name: migration.name.to_owned(),
-                batch: ran
-                    .iter()
-                    .find(|(name, _)| name == migration.name)
-                    .map(|(_, batch)| *batch),
+                batch: ran.get(migration.name).copied(),
             })
             .collect())
     }

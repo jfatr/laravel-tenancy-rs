@@ -533,3 +533,43 @@ async fn pending_tenants_are_created_ahead_and_pulled() -> laravel::Result<()> {
         .assert_error_output_contains("1 pending tenant(s) deleted.");
     Ok(())
 }
+
+#[laravel::test]
+async fn migration_history_preserves_batch_order_when_names_are_interleaved() -> laravel::Result<()>
+{
+    let (_directory, app) = setup().await;
+    app.scope(async || {
+        let connection = laravel::db::connection("sqlite")?;
+        let initial = laravel_tenancy::tenant_migrations! {
+            "b" => tenant_schema::create_notes, down = tenant_schema::drop_notes;
+        };
+        assert_eq!(initial.migrate(&connection).await?, ["b"]);
+        let migrations = initial
+            .add("a", |tx| Box::pin(tenant_schema::create_notes(tx)))
+            .add_reversible(
+                "c",
+                |_| Box::pin(async { Ok(()) }),
+                |_| Box::pin(async { Ok(()) }),
+            )
+            .add_reversible(
+                "a",
+                |_| Box::pin(async { Ok(()) }),
+                |_| Box::pin(async { Ok(()) }),
+            );
+        assert_eq!(migrations.migrate(&connection).await?, ["a", "c"]);
+        assert_eq!(migrations.migrate(&connection).await?, Vec::<&str>::new());
+        let status = migrations.status(&connection).await?;
+        assert_eq!(
+            status.iter().map(|row| row.batch).collect::<Vec<_>>(),
+            [Some(2), Some(1), Some(2)]
+        );
+        assert_eq!(
+            migrations.rollback(&connection, 0, None).await?,
+            Vec::<String>::new()
+        );
+        assert_eq!(migrations.rollback(&connection, 1, None).await?, ["c", "a"]);
+        assert_eq!(migrations.rollback(&connection, 0, Some(1)).await?, ["b"]);
+        Ok(())
+    })
+    .await
+}
