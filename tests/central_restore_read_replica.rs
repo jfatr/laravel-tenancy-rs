@@ -177,3 +177,31 @@ async fn cached_domain_does_not_reappear_after_deletion() -> laravel::Result<()>
     })
     .await
 }
+
+#[laravel::test]
+async fn mixed_case_custom_domain_column_skips_the_resolver_cache() -> laravel::Result<()> {
+    let (directory, app) = setup(true, true).await;
+    app.scope(async || {
+        let acme = create!(Tenant {
+            data: Json(serde_json::json!({ "name": "Acme" }))
+        })
+        .await?;
+        snapshot(&directory).await?;
+        // Fills the cache under the normalized (lowercase) domain key.
+        assert_eq!(
+            resolve(&Payload::Domain(acme.id.clone())).await?.id,
+            acme.id
+        );
+        // The custom column compares case-sensitively, so no tenant has the uppercase value:
+        // the cached lowercase entry must not answer for it.
+        let error = resolve(&Payload::Domain(acme.id.to_uppercase()))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<laravel_tenancy::Error>(),
+            Some(laravel_tenancy::Error::TenantCouldNotBeIdentified(_))
+        ));
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}

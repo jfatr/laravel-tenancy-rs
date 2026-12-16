@@ -804,8 +804,13 @@ async fn resolver_invalidates_mixed_case_domain_payloads() -> laravel::Result<()
 #[laravel::test]
 async fn resolver_honours_a_subsecond_cache_lifetime() -> laravel::Result<()> {
     use laravel_tenancy::{Payload, resolve};
+    use std::time::Duration;
+    // The `tenant` store, so the lifetime goes through `TenantAwareStore` as in an application.
     let (_directory, app, acme, _) =
-        setup_with_ttl(Some(std::time::Duration::from_millis(900)), "memory").await;
+        setup_with_ttl(Some(Duration::from_millis(900)), "tenant").await;
+    // Stop the clock: the entry cannot expire before the assertions, and moving the clock checks
+    // its exact lifetime.
+    app.freeze_time();
     app.scope(async || {
         let domain = Payload::Domain("acme.com".into());
         assert_eq!(resolve(&domain).await?.id, acme.id);
@@ -815,6 +820,14 @@ async fn resolver_honours_a_subsecond_cache_lifetime() -> laravel::Result<()> {
             .delete()
             .await?;
         assert_eq!(resolve(&domain).await?.id, acme.id);
+        app.travel(Duration::from_millis(899));
+        assert_eq!(resolve(&domain).await?.id, acme.id);
+        app.travel(Duration::from_millis(1));
+        let error = resolve(&domain).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::TenantCouldNotBeIdentified(_))
+        ));
         Ok(())
     })
     .await
