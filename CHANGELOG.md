@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.1
+
+### Fixed
+
+- The `tenancy` cache store keeps lifetimes under a second: it passes the `Duration` to the
+  wrapped store instead of truncating it to whole seconds, which turned a 500 ms write into an
+  immediate removal.
+- The resolver cache is neither read nor written inside a database transaction, so a cached entry
+  no longer hides a delete or reassignment made in it and a rolled-back domain is never cached.
+  On a cache miss the resolver reads the domain and tenant from the central writer, so a lagging
+  replica cannot refill an invalidated entry.
+- Domain-table lookups and `invalidate_domain` share the same lowercase key; a mixed-case payload
+  on a custom domain column skips the cache, since that column may compare case-sensitively.
+- Resolver lifetimes under a second are honoured, and generation tokens keep fractional seconds.
+
+### Changed
+
+- `TenantAwareStore` delegates `many` and `put_many` as one batch with one prefix lookup, and
+  `touch` and `increment_or_add` to the wrapped store.
+- Identification, tenant URLs and central connection selection borrow the active configuration
+  instead of cloning it; the cache and Redis prefixes are read without decoding unrelated
+  bootstrapper state.
+- Tenant migrations match registrations to history through an index, and rollback walks the
+  ordered history by batch without building a second list.
+
 ## 0.5.0
 
 ### Breaking
