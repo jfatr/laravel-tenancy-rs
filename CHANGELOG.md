@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.2
+
+### Changed
+
+- Supports laravel-rust 0.4 as well as 0.3: the dependency is `>=0.3, <0.5`. No API change.
+  On SQLite, laravel-rust 0.4 begins transactions with `BEGIN IMMEDIATE`, so two connections to
+  the same database file can't both hold a transaction open; the tests that open a transaction
+  on a second connection now give it a database file of its own.
+
 ## 0.5.1
 
 ### Fixed

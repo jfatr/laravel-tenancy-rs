@@ -386,6 +386,8 @@ impl TenantModelHandle {
                                 // holds it. A write first takes the lock, waiting through the busy
                                 // timeout, before anything is read. It matches no row (an empty
                                 // `IN` is `0 = 1`), so no trigger fires and no key is assigned.
+                                // laravel-rust 0.4 already takes the lock with `BEGIN IMMEDIATE`
+                                // (then this write is a no-op); 0.3 begins deferred.
                                 let key = T::META.key.name();
                                 laravel::db::connection(&name)?
                                     .table(T::META.table)

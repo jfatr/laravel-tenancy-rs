@@ -1,6 +1,6 @@
 # laravel-tenancy
 
-Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.3),
+Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.3 or 0.4),
 a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased `dev-master`).
 
 - **Single-database tenancy**: `tenant_id` columns, scoped queries, PostgreSQL row-level security.
@@ -15,14 +15,14 @@ a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.3", features = ["database-postgres"] }
+laravel = { package = "laravel-rust", version = "0.4", features = ["database-postgres"] }
 laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.5", default-features = false, features = ["database-postgres"] }
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
 uses (`database-sqlite`, `database-postgres`, `database-mysql`), and `mail-smtp` to send tenants'
-mail over SMTP. `laravel-rust` is a caret
-dependency (`0.3`), so the crate combines with any 0.3.x application.
+mail over SMTP. The crate depends on `laravel-rust` `>=0.3, <0.5`, so it combines with any 0.3.x
+or 0.4.x application.
 
 ## Upgrading from 0.4
 

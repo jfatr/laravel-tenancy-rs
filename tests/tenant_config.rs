@@ -2,7 +2,10 @@
 //! over the application's sections.
 #![allow(missing_docs)]
 
-use laravel::{Application, db::Json, event::Event, model::create, testing::MakesConsoleRequests};
+use laravel::{
+    Application, config::database::ConnectionConfig, db::Json, event::Event, model::create,
+    testing::MakesConsoleRequests,
+};
 use laravel_tenancy::{
     Error, TenancyConfig, TenancyEnded, Tenant, TenantId, TenantModel,
     tenant_config::{self, TenantSection},
@@ -174,6 +177,17 @@ async fn setup() -> (TempDir, Application, Tenant, Tenant) {
         .await
         .unwrap();
     (directory, app, acme, globex)
+}
+
+/// Another connection, on a database file of its own: two connections to one SQLite file can't
+/// both hold a transaction open, since laravel-rust starts them with `BEGIN IMMEDIATE`.
+fn other_connection(directory: &TempDir) -> laravel::Result<laravel::db::Connection> {
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("other.sqlite").display()
+    );
+    laravel::db::manager().add_connection("other".to_owned(), ConnectionConfig::new(url));
+    laravel::db::connection("other")
 }
 
 #[laravel::test]
@@ -528,14 +542,12 @@ async fn a_rolled_back_write_is_not_seen_by_the_context() -> laravel::Result<()>
 #[laravel::test]
 async fn a_write_rolled_back_by_the_central_transaction_is_not_seen_through_another_connection()
 -> laravel::Result<()> {
-    let (_directory, app, acme, _) = setup().await;
+    let (directory, app, acme, _) = setup().await;
     app.scope(async || {
         laravel_tenancy::initialize(&acme).await?;
-        let name = laravel_tenancy::database::central_connection_name();
-        let manager = laravel::db::manager();
-        manager.add_connection("other".to_owned(), manager.configuration(&name)?);
-        let central = laravel::db::connection(&name)?;
-        let other = laravel::db::connection("other")?;
+        let central =
+            laravel::db::connection(&laravel_tenancy::database::central_connection_name())?;
+        let other = other_connection(&directory)?;
 
         let saved = central
             .transaction(async |_| {
@@ -591,13 +603,10 @@ async fn the_last_committed_write_wins_over_an_earlier_one_in_the_parent_transac
 #[laravel::test]
 async fn writes_inside_central_survive_the_restore_within_another_connections_transaction()
 -> laravel::Result<()> {
-    let (_directory, app, acme, _) = setup().await;
+    let (directory, app, acme, _) = setup().await;
     app.scope(async || {
         laravel_tenancy::initialize(&acme).await?;
-        let name = laravel_tenancy::database::central_connection_name();
-        let manager = laravel::db::manager();
-        manager.add_connection("other".to_owned(), manager.configuration(&name)?);
-        let other = laravel::db::connection("other")?;
+        let other = other_connection(&directory)?;
 
         let inside = other
             .transaction(async |_| {
@@ -627,14 +636,12 @@ async fn writes_inside_central_survive_the_restore_within_another_connections_tr
 #[laravel::test]
 async fn reinitialize_inside_a_rolled_back_central_transaction_keeps_the_committed_settings()
 -> laravel::Result<()> {
-    let (_directory, app, acme, _) = setup().await;
+    let (directory, app, acme, _) = setup().await;
     app.scope(async || {
         laravel_tenancy::initialize(&acme).await?;
-        let name = laravel_tenancy::database::central_connection_name();
-        let manager = laravel::db::manager();
-        manager.add_connection("other".to_owned(), manager.configuration(&name)?);
-        let central = laravel::db::connection(&name)?;
-        let other = laravel::db::connection("other")?;
+        let central =
+            laravel::db::connection(&laravel_tenancy::database::central_connection_name())?;
+        let other = other_connection(&directory)?;
 
         let saved = central
             .transaction(async |_| {
