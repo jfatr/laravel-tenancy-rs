@@ -51,9 +51,11 @@ static PROBES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 laravel::db::migrations!(fn central_migrations = "tests/central_migrations");
 
-/// Shared by the parent and its children, which are the same binary.
+const DIRECTORY_ENV: &str = "TENANTS_RUN_TEST_DIRECTORY";
+
+/// Shared by a single scenario runner and its children, which are the same binary.
 fn directory() -> PathBuf {
-    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("tenants_run")
+    PathBuf::from(std::env::var_os(DIRECTORY_ENV).expect("scenario directory"))
 }
 
 /// The tenant log files of the parent and every child.
@@ -930,9 +932,20 @@ fn main() -> ExitCode {
             .block_on(child_check(&check));
         return ExitCode::SUCCESS;
     }
-    let directory = directory();
-    let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).unwrap();
+    // Give each run its own database and logs. Launch the runner with a child-local
+    // environment so its tenant commands and checks inherit the same directory.
+    if std::env::var_os(DIRECTORY_ENV).is_none() {
+        let root = tempfile::tempdir().expect("create scenario directory");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(DIRECTORY_ENV, root.path())
+            .status()
+            .expect("start scenario runner");
+        return if status.success() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
