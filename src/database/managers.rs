@@ -149,6 +149,11 @@ fn rewrite_url(
 /// and drop the template's read/write replica endpoints, which would keep pointing at the
 /// template's database and role. Every manager and the RLS bootstrapper derive through here.
 ///
+/// With `credentials`, the template's [`password_provider`](ConnectionConfig::password_provider)
+/// is dropped too: it would replace the given password with one for the template's login (such
+/// as an Amazon RDS IAM token). Without them the derived connection logs in as the template does
+/// and keeps it.
+///
 /// # Errors
 /// Fails for URLs that can't be parsed or can't hold credentials.
 pub fn derive_connection(
@@ -159,6 +164,9 @@ pub fn derive_connection(
     base.read = None;
     base.write = None;
     base.sticky = false;
+    if credentials.is_some() {
+        base.password_provider = None;
+    }
     base.source = match base.source {
         Source::Url(url) => Source::Url(rewrite_url(&url, database, credentials)?),
         #[cfg(feature = "database-postgres")]

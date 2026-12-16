@@ -2220,7 +2220,7 @@ dependencies = [
 
 [[package]]
 name = "laravel-tenancy-rs"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "futures-io",
  "laravel-rust",

@@ -179,8 +179,9 @@ async fn setup() -> (TempDir, Application, Tenant, Tenant) {
     (directory, app, acme, globex)
 }
 
-/// Another connection, on a database file of its own: two connections to one SQLite file can't
-/// both hold a transaction open, since laravel-rust starts them with `BEGIN IMMEDIATE`.
+/// Another connection, on a database file of its own: since laravel-rust 0.4 a transaction on a
+/// writable SQLite connection takes the write lock at `BEGIN`, so a second writable connection to
+/// the central file would block the central writes these tests make.
 fn other_connection(directory: &TempDir) -> laravel::Result<laravel::db::Connection> {
     let url = format!(
         "sqlite://{}?mode=rwc",

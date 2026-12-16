@@ -1,13 +1,33 @@
 # Changelog
 
-## 0.5.2
+## 0.6.0
+
+### Breaking
+
+- Requires laravel-rust 0.4 (was 0.3). Follow its upgrade guide; the crate's own API is
+  unchanged. Applications still on laravel-rust 0.3 stay on 0.5.x.
+
+### Fixed
+
+- A tenant connection derived with its own credentials (the permission-controlled PostgreSQL and
+  MySQL managers, the row-level security role) no longer keeps the template connection's
+  `password_provider`, which laravel-rust 0.4 would use instead of the tenant's password
+  (`derive_connection`). Derived without credentials, it keeps the template's login and provider.
+  Adding or removing a provider changes the connection fingerprint, so the tenant connection is
+  registered again.
 
 ### Changed
 
-- Supports laravel-rust 0.4 as well as 0.3: the dependency is `>=0.3, <0.5`. No API change.
-  On SQLite, laravel-rust 0.4 begins transactions with `BEGIN IMMEDIATE`, so two connections to
-  the same database file can't both hold a transaction open; the tests that open a transaction
-  on a second connection now give it a database file of its own.
+- `write_internal` no longer takes SQLite's write lock with a no-op `UPDATE` before reading:
+  laravel-rust 0.4 begins the transaction with `BEGIN IMMEDIATE`, which takes it.
+- On SQLite, laravel-rust 0.4 begins transactions on writable connections with `BEGIN IMMEDIATE`,
+  so such a transaction holds the database's write lock from its start, even one that only
+  reads. A write through another connection name to the same SQLite file (a `central(..)` or
+  tenant-config write while a transaction is open on a second writable connection registered
+  with the central database's file) now waits for it and fails with `database is locked` after
+  the busy timeout, where 0.3 let it through until that transaction wrote. Open such a second
+  connection read-only (`?mode=ro` or `SqliteOptions::read_only(true)`, whose transactions 0.4
+  still begins deferred), give it a database of its own, or write outside its transaction.
 
 ## 0.5.1
 

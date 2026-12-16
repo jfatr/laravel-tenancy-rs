@@ -21,7 +21,9 @@ fn fnv<'a>(parts: impl IntoIterator<Item = &'a str>) -> u64 {
 
 /// A fingerprint of everything that decides where and how a connection connects: the source
 /// (URL text, or the typed options with their credentials; `ConnectionConfig`'s own `Debug`
-/// redacts them), the init SQL, the pool settings and the replica endpoints.
+/// redacts them), the init SQL, the pool settings, the replica endpoints and whether a
+/// [`password_provider`](ConnectionConfig::password_provider) is set. A provider is an opaque
+/// closure, so replacing one provider by another leaves the fingerprint unchanged.
 #[must_use]
 pub fn connection_fingerprint(config: &ConnectionConfig) -> u64 {
     let source = source_text(config);
@@ -31,13 +33,14 @@ pub fn connection_fingerprint(config: &ConnectionConfig) -> u64 {
         .map(laravel::db::SqlStr::as_str)
         .collect();
     let pool = format!(
-        "{} {} {:?} {:?} {:?} {}",
+        "{} {} {:?} {:?} {:?} {} password_provider={}",
         config.max_connections,
         config.time_precision,
         config.acquire_timeout,
         config.idle_timeout,
         config.max_lifetime,
         config.sticky,
+        config.password_provider.is_some(),
     );
     // Hosts' Debug redacts URLs: hash their real text.
     let hosts: Vec<String> = [("read", &config.read), ("write", &config.write)]
@@ -283,7 +286,7 @@ fn prepare_in_memory_sqlite(config: &mut ConnectionConfig, tenant: &str) -> lara
         if sqlite.shared_cache {
             return Err(Error::InvalidDatabaseParameter(format!(
                 "tenant `{tenant}`: an in-memory SQLite source with a shared cache is one \
-                 database for the whole process in laravel-rust 0.3, so tenants would share it: \
+                 database for the whole process since laravel-rust 0.3, so tenants would share it: \
                  use `sqlite::memory:`"
             ))
             .into());

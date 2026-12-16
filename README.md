@@ -1,6 +1,6 @@
 # laravel-tenancy
 
-Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.3 or 0.4),
+Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.4),
 a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased `dev-master`).
 
 - **Single-database tenancy**: `tenant_id` columns, scoped queries, PostgreSQL row-level security.
@@ -16,13 +16,21 @@ a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.4", features = ["database-postgres"] }
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.5", default-features = false, features = ["database-postgres"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.6", default-features = false, features = ["database-postgres"] }
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
 uses (`database-sqlite`, `database-postgres`, `database-mysql`), and `mail-smtp` to send tenants'
-mail over SMTP. The crate depends on `laravel-rust` `>=0.3, <0.5`, so it combines with any 0.3.x
-or 0.4.x application.
+mail over SMTP. `laravel-rust` is a caret
+dependency (`0.4`), so the crate combines with any 0.4.x application.
+
+## Upgrading from 0.5
+
+0.6.0 requires laravel-rust 0.4: follow its upgrade guide. The crate's API is unchanged.
+A tenant connection derived with its own credentials no longer inherits the template's
+`password_provider`. On SQLite, a transaction on a writable connection now holds the write lock
+from its start, so a second writable connection to the central database file blocks central
+writes while its transaction is open; see [CHANGELOG.md](CHANGELOG.md).
 
 ## Upgrading from 0.4
 
@@ -562,7 +570,7 @@ The `testing` feature adds `laravel_tenancy::testing`. Enable it in your tests o
 
 ```toml
 [dev-dependencies]
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.5", features = ["testing"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.6", features = ["testing"] }
 ```
 
 `refresh_database` rolls back each test's writes on the central database. A tenant database is a
