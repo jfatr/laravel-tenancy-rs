@@ -111,11 +111,15 @@ pub fn tenant_connection() -> laravel::Result<Connection> {
 /// The central connection's name.
 #[must_use]
 pub fn central_connection_name() -> String {
-    TenancyConfig::current().database.central_connection_name()
+    TenancyConfig::for_app(&laravel::config())
+        .database
+        .central_connection_name()
 }
 
 pub(crate) fn uses_database_tenancy() -> bool {
-    let bootstrappers = TenancyConfig::current().bootstrappers;
+    let app = laravel::config();
+    let config = TenancyConfig::for_app(&app);
+    let bootstrappers = &config.bootstrappers;
     bootstrappers.contains(DatabaseTenancyBootstrapper::NAME)
         || bootstrappers.contains(crate::rls::PostgresRlsBootstrapper::NAME)
 }
@@ -133,7 +137,7 @@ pub(crate) fn in_memory(name: &str) -> bool {
 /// # Errors
 /// Fails when the tenant's database can't be resolved.
 pub(crate) fn tenant_database_in_memory(tenant: &CurrentTenant) -> laravel::Result<bool> {
-    if !TenancyConfig::current()
+    if !TenancyConfig::for_app(&laravel::config())
         .bootstrappers
         .contains(DatabaseTenancyBootstrapper::NAME)
     {

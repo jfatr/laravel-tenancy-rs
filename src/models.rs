@@ -1,4 +1,4 @@
-use crate::{BoxFuture, CurrentTenant, Error, TenancyConfig, TenantId};
+use crate::{BoxFuture, CurrentTenant, Error, TenantId};
 use laravel::{
     db::{Builder, Json},
     model::{Changes, Column, Draft, Hooks, Model, model, update},
@@ -17,7 +17,7 @@ const COMMITTED_READ_LIMIT: std::time::Duration = std::time::Duration::from_secs
 /// Whether a transaction is open in this task, on any connection: an `after_commit` callback that
 /// runs right away means none is (the no-op stays registered until the transaction ends
 /// otherwise).
-async fn in_transaction() -> laravel::Result<bool> {
+pub(crate) async fn in_transaction() -> laravel::Result<bool> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     let ran = Arc::new(AtomicBool::new(false));
@@ -55,8 +55,7 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
 
     /// [`query`](Self::query) on the central connection.
     fn central_query() -> Builder<Self> {
-        <Self as TenantModel>::query()
-            .connection(TenancyConfig::current().database.central_connection_name())
+        <Self as TenantModel>::query().connection(crate::database::central_connection_name())
     }
 
     /// The tenant's key, the value stored in `tenant_id` columns.
@@ -136,7 +135,7 @@ pub trait TenantModel: Model<Key = TenantId> + DeserializeOwned + serde::Seriali
         id: TenantId,
     ) -> impl Future<Output = laravel::Result<Option<Self>>> + Send {
         async move {
-            laravel::db::connection(&TenancyConfig::current().database.central_connection_name())?
+            laravel::db::connection(&crate::database::central_connection_name())?
                 .outside_transaction()
                 .table(Self::META.table)
                 .filter(Self::META.key.eq(id))
@@ -251,7 +250,7 @@ fn register(type_key: TypeId, handle: TenantModelHandle) {
 }
 
 /// A type-erased handle to the application's tenant model, so jobs, commands, pipelines and
-/// bootstrappers work without naming it. Register it with [`TenancyConfig::model`].
+/// bootstrappers work without naming it. Register it with [`crate::TenancyConfig::model`].
 #[derive(Clone, Copy)]
 pub struct TenantModelHandle {
     /// The model's table.
@@ -265,7 +264,7 @@ pub struct TenantModelHandle {
     find: fn(TenantId) -> Found,
     find_fresh: fn(TenantId) -> Found,
     find_committed: fn(TenantId) -> Found,
-    find_by: fn(String, String) -> Found,
+    find_by: fn(String, String, bool) -> Found,
     /// Every tenant, or only the listed ones, with or without pending tenants, less the excluded
     /// keys, in key order.
     all: fn(bool, Option<Vec<TenantId>>, Vec<TenantId>) -> FoundAll,
@@ -345,12 +344,14 @@ impl TenantModelHandle {
                     Ok(tenant.map(|tenant| stamped(&tenant)).transpose()?)
                 })
             },
-            find_by: |column, value| {
+            find_by: |column, value, writer| {
                 Box::pin(async move {
-                    let tenant = T::central_query()
-                        .filter(laravel::db::col(column.as_str()).eq(value))
-                        .first()
-                        .await?;
+                    let mut query =
+                        T::central_query().filter(laravel::db::col(column.as_str()).eq(value));
+                    if writer {
+                        query = query.use_write_connection();
+                    }
+                    let tenant = query.first().await?;
                     Ok(tenant.map(|tenant| stamped(&tenant)).transpose()?)
                 })
             },
@@ -479,8 +480,7 @@ impl TenantModelHandle {
         &self,
         id: TenantId,
     ) -> laravel::Result<Option<CurrentTenant>> {
-        let central =
-            laravel::db::connection(&TenancyConfig::current().database.central_connection_name())?;
+        let central = laravel::db::connection(&crate::database::central_connection_name())?;
         let limit = COMMITTED_READ_LIMIT.min(*central.configuration().acquire_timeout / 2);
         match laravel::task::timeout(limit, (self.find_committed)(id.clone())).await {
             Ok(Ok(Some(tenant))) => Ok(Some(tenant)),
@@ -499,7 +499,16 @@ impl TenantModelHandle {
         column: &str,
         value: &str,
     ) -> laravel::Result<Option<CurrentTenant>> {
-        (self.find_by)(column.to_owned(), value.to_owned()).await
+        self.find_by_on(column, value, false).await
+    }
+
+    pub(crate) async fn find_by_on(
+        &self,
+        column: &str,
+        value: &str,
+        writer: bool,
+    ) -> laravel::Result<Option<CurrentTenant>> {
+        (self.find_by)(column.to_owned(), value.to_owned(), writer).await
     }
 
     /// Every tenant, in key order, with or without pending tenants.
@@ -710,7 +719,7 @@ async fn ensure_not_occupied(domain: &str, except: Option<i64>) -> laravel::Resu
 impl Domain {
     /// A query of domains on the central connection.
     pub fn central_query() -> Builder<Self> {
-        Self::query().connection(TenancyConfig::current().database.central_connection_name())
+        Self::query().connection(crate::database::central_connection_name())
     }
 
     /// The domains of a tenant (`HasDomains::domains()`).
@@ -754,10 +763,18 @@ impl Domain {
     /// # Errors
     /// Returns database errors unchanged.
     pub async fn find_by_domain(domain: &str) -> laravel::Result<Option<Self>> {
-        Self::central_query()
-            .filter(Self::domain.eq(domain.to_ascii_lowercase()))
-            .first()
-            .await
+        Self::find_by_domain_on(domain, false).await
+    }
+
+    pub(crate) async fn find_by_domain_on(
+        domain: &str,
+        writer: bool,
+    ) -> laravel::Result<Option<Self>> {
+        let mut query = Self::central_query().filter(Self::domain.eq(domain.to_ascii_lowercase()));
+        if writer {
+            query = query.use_write_connection();
+        }
+        query.first().await
     }
 }
 

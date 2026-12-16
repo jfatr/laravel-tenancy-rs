@@ -82,10 +82,23 @@ fn set_tenant(tenant: &CurrentTenant) {
     }
 }
 
+/// The same required fields as `CurrentTenant`, without materializing its attribute tree.
+#[derive(serde::Deserialize)]
+struct Identity {
+    id: TenantId,
+    #[serde(rename = "attributes")]
+    _attributes: serde::de::IgnoredAny,
+    model: Option<String>,
+}
+
+fn stored_identity() -> Option<Identity> {
+    context::get_hidden(TENANT)
+}
+
 /// The type path of the current tenant's model, when its copy knows it (see
 /// [`CurrentTenant::model`]).
 pub(crate) fn current_model() -> Option<String> {
-    stored().and_then(|tenant| tenant.model().map(str::to_owned))
+    stored_identity().and_then(|tenant| tenant.model)
 }
 
 /// Publish the tenant with key `id`, just written through the model whose type path is `model`,
@@ -216,7 +229,8 @@ pub(crate) fn models_match(current: Option<&str>, model: Option<&str>) -> bool {
 /// Whether the context stores the tenant with key `id` of the model whose type path is `model`,
 /// so a row of that model may be copied into the context, by the rule of [`matches`].
 fn is_current(id: &str, model: Option<&str>) -> bool {
-    stored().is_some_and(|current| current.id == id && models_match(current.model(), model))
+    stored_identity()
+        .is_some_and(|current| current.id == id && models_match(current.model.as_deref(), model))
 }
 
 /// Whether making `tenant` (as the model its copy names) current changes nothing. Under
@@ -232,7 +246,7 @@ fn is_unchanged(tenant: &CurrentTenant) -> bool {
     if stored.model().is_some() != model.is_some() {
         return stored.same_copy(tenant);
     }
-    is_current(&tenant.id, model)
+    (stored.id == tenant.id && models_match(stored.model(), model))
         || model.is_some_and(|model| {
             TenantModelHandle::is_ambiguous(model)
                 && stored.model() == Some(model)
@@ -269,7 +283,7 @@ fn left_process_tenant() -> bool {
 /// block's tenant instead, whose connection the block's queries use.
 pub(crate) fn adopt() {
     if PROCESS.get().is_some()
-        && context::get_hidden::<Value>(TENANT).is_none()
+        && context::get_hidden::<serde::de::IgnoredAny>(TENANT).is_none()
         && context::get_hidden::<bool>(CENTRAL).is_none()
         && let Some(snapshot) = context::get_hidden::<Snapshot>(FALLBACK).or_else(process_snapshot)
     {
@@ -286,7 +300,7 @@ fn stored() -> Option<CurrentTenant> {
 /// The tenant a queued job was dispatched for, from its payload's context alone: in a
 /// `tenants:run` subprocess a job dispatched centrally must not adopt the process tenant.
 pub(crate) fn job_tenant_id() -> Option<TenantId> {
-    stored().map(|tenant| tenant.id)
+    stored_identity().map(|tenant| tenant.id)
 }
 
 /// Whether this process is a `tenants:run` subprocess, which belongs to one tenant.
@@ -334,7 +348,7 @@ pub(crate) async fn boot_process_tenant(id: TenantId) -> laravel::Result<()> {
 /// Panics outside the application, like every `laravel::context` helper.
 #[must_use]
 pub fn initialized() -> bool {
-    current().is_some()
+    tenant_id().is_some()
 }
 
 /// The current tenant's key, or `None` in the central context.
@@ -343,7 +357,8 @@ pub fn initialized() -> bool {
 /// Panics outside the application.
 #[must_use]
 pub fn tenant_id() -> Option<TenantId> {
-    current().map(|tenant| tenant.id)
+    adopt();
+    stored_identity().map(|tenant| tenant.id)
 }
 
 /// The current tenant's key, as [`tenant_id`] reports it, read without the tenant's attributes
@@ -369,7 +384,7 @@ pub(crate) fn current_id() -> Option<TenantId> {
     }
     // The same conditions as `adopt`.
     if PROCESS.get().is_none()
-        || context::get_hidden::<Value>(TENANT).is_some()
+        || context::get_hidden::<serde::de::IgnoredAny>(TENANT).is_some()
         || context::get_hidden::<bool>(CENTRAL).is_some()
     {
         return None;
@@ -560,8 +575,9 @@ async fn bootstrap(tenant: &CurrentTenant) -> laravel::Result<()> {
         .dispatch(),
     )
     .await?;
-    let bootstrappers = TenancyConfig::current().bootstrappers;
-    for bootstrapper in &bootstrappers.0 {
+    let app = laravel::config();
+    let config = TenancyConfig::for_app(&app);
+    for bootstrapper in &config.bootstrappers.0 {
         bootstrapper.bootstrap(tenant).await?;
         let mut ran = bootstrapped();
         if !ran.iter().any(|name| name == bootstrapper.name()) {
@@ -594,7 +610,9 @@ async fn revert_bootstrappers(tenant: &CurrentTenant) -> laravel::Result<()> {
         .await,
     );
     let ran = bootstrapped();
-    for bootstrapper in TenancyConfig::current().bootstrappers.0.iter().rev() {
+    let app = laravel::config();
+    let config = TenancyConfig::for_app(&app);
+    for bootstrapper in config.bootstrappers.0.iter().rev() {
         if ran.iter().any(|name| name == bootstrapper.name()) {
             keep(&mut first, bootstrapper.revert().await);
         }
@@ -1081,6 +1099,31 @@ mod tests {
 
     /// A type path two model types share.
     const AMBIGUOUS: &str = "tests::AmbiguousModel";
+
+    #[tokio::test]
+    async fn identity_reads_match_the_hidden_tenant_even_when_the_log_key_changes() {
+        let app = Application::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .create();
+        app.scope(async || {
+            for value in [
+                serde_json::json!({"id":"acme","attributes":{"nested":[1,2,3]},"model":"app::Tenant"}),
+                serde_json::json!({"id":"legacy","attributes":null}),
+                serde_json::json!({"id":"incomplete"}),
+                serde_json::json!({"id":"bad","attributes":{},"model":1}),
+                Value::Null,
+            ] {
+                context::add_hidden(TENANT, value);
+                context::add(LOGGED_TENANT_ID, "another");
+                let tenant = current();
+                let id = tenant.as_ref().map(|t| t.id.clone());
+                assert_eq!(tenant_id(), id);
+                assert_eq!(job_tenant_id(), id);
+                assert_eq!(initialized(), tenant.is_some());
+                assert_eq!(current_model().as_deref(), tenant.as_ref().and_then(CurrentTenant::model));
+            }
+        }).await;
+    }
 
     #[laravel::test]
     async fn the_same_copy_under_a_shared_type_path_is_unchanged() -> laravel::Result<()> {

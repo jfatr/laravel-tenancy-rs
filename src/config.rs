@@ -2,7 +2,8 @@ use crate::{
     Bootstrappers, TenancyBootstrapper, Tenant, TenantModel, TenantModelHandle,
     database::DatabaseTenancyConfig,
 };
-use laravel::config::Env;
+use laravel::config::{Config, Env};
+use std::borrow::Cow;
 
 /// Typed configuration, the equivalent of stancl/tenancy's `config/tenancy.php`.
 ///
@@ -195,23 +196,28 @@ impl TenancyConfig {
         laravel::config().get::<Self>().cloned().unwrap_or_default()
     }
 
+    /// Borrow the active application's section without copying bootstrappers and settings.
+    pub(crate) fn for_app(app: &Config) -> Cow<'_, Self> {
+        app.get::<Self>()
+            .map_or_else(|| Cow::Owned(Self::default()), Cow::Borrowed)
+    }
+
     /// The configured central domains, or the host of `APP_URL` when none are configured.
-    pub(crate) fn resolved_central_domains(&self) -> Vec<String> {
+    pub(crate) fn resolved_central_domains(&self, app_url: &str) -> Cow<'_, [String]> {
         if !self.central_domains.is_empty() {
-            return self.central_domains.clone();
+            return Cow::Borrowed(&self.central_domains);
         }
-        let url = &laravel::config().app.url;
-        let host = url
+        let host = app_url
             .split_once("://")
-            .map_or(url.as_str(), |(_, rest)| rest)
+            .map_or(app_url, |(_, rest)| rest)
             .split(['/', ':'])
             .next()
             .unwrap_or_default()
             .to_ascii_lowercase();
         if host.is_empty() {
-            Vec::new()
+            Cow::Borrowed(&[])
         } else {
-            vec![host]
+            Cow::Owned(vec![host])
         }
     }
 }
