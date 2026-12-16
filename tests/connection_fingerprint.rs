@@ -33,7 +33,7 @@ fn fingerprint_changes_when_the_read_url_changes() {
     assert_ne!(connection_fingerprint(&old), connection_fingerprint(&moved));
 }
 
-/// laravel-rust 0.3's `Debug` of the typed options redacts the password and leaves out the
+/// laravel-rust's (since 0.3) `Debug` of the typed options redacts the password and leaves out the
 /// TLS files and other fields: each of them must still change the fingerprint.
 #[cfg(feature = "database-postgres")]
 #[test]
