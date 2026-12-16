@@ -377,7 +377,7 @@ impl TestTenants {
         let mut tenant = TestTenant {
             model,
             domains: Vec::new(),
-            central_domains: TenancyConfig::current_or_default().resolved_central_domains(),
+            central_domains: central_domains(),
         };
         for domain in domains {
             tenant.add_domain(domain.as_ref()).await?;
@@ -415,7 +415,7 @@ impl TestTenants {
         Ok(TestTenant {
             model: tenant.clone(),
             domains,
-            central_domains: TenancyConfig::current_or_default().resolved_central_domains(),
+            central_domains: central_domains(),
         })
     }
 
@@ -703,4 +703,11 @@ pub fn assert_central() {
     if let Some(current) = crate::tenant_id() {
         panic!("expected the central context, but tenant {current} is current");
     }
+}
+
+fn central_domains() -> Vec<String> {
+    let app = laravel::config();
+    TenancyConfig::for_app(&app)
+        .resolved_central_domains(&app.app.url)
+        .into_owned()
 }

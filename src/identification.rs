@@ -4,10 +4,7 @@ use crate::{
     CurrentTenant, Domain, Error, TenancyConfig, TenantId, TenantModel, TenantModelHandle,
     cache::global, database,
 };
-use laravel::{
-    http::{Middleware, Next, Request, Response},
-    time::ToSpan,
-};
+use laravel::http::{Middleware, Next, Request, Response};
 use std::{fmt, marker::PhantomData, sync::Arc};
 
 /// How [`InitializeTenancy`] finds the tenant.
@@ -221,34 +218,37 @@ fn payload_with(
     request: &Request,
     path_parameter: Option<&str>,
 ) -> laravel::Result<Option<Payload>> {
-    let config = TenancyConfig::current();
-    let central = config.resolved_central_domains();
-    let host = request.host().to_ascii_lowercase();
-    let from_host = |host: &str| -> Option<Payload> {
-        if central.iter().any(|domain| domain == host) {
+    let app = laravel::config();
+    let config = TenancyConfig::for_app(&app);
+    let central = || config.resolved_central_domains(&app.app.url);
+    let from_host = |host: String| -> Option<Payload> {
+        let domains = central();
+        if domains.contains(&host) {
             return None;
         }
-        Some(match subdomain_of(host, &central) {
-            Some(subdomain) => Payload::Domain(subdomain.to_owned()),
-            None => Payload::Domain(host.to_owned()),
-        })
+        let domain = subdomain_of(&host, &domains)
+            .map(str::to_owned)
+            .unwrap_or(host);
+        Some(Payload::Domain(domain))
     };
     Ok(match mode {
         Identification::Domain => {
-            if central.contains(&host) {
+            let host = request.host().to_ascii_lowercase();
+            if central().contains(&host) {
                 return Err(Error::CentralDomain(host).into());
             }
             Some(Payload::Domain(host))
         }
         Identification::Subdomain => {
-            subdomain_of(&host, &central).map(|subdomain| Payload::Domain(subdomain.to_owned()))
+            let host = request.host().to_ascii_lowercase();
+            subdomain_of(&host, &central()).map(|subdomain| Payload::Domain(subdomain.to_owned()))
         }
-        Identification::DomainOrSubdomain => from_host(&host),
+        Identification::DomainOrSubdomain => from_host(request.host().to_ascii_lowercase()),
         Identification::OriginHeader => request
             .header("origin")
             .and_then(|origin| url::Url::parse(origin).ok())
             .and_then(|origin| origin.host_str().map(str::to_ascii_lowercase))
-            .and_then(|origin| from_host(&origin)),
+            .and_then(from_host),
         Identification::Path => request
             .route(path_parameter.unwrap_or(&config.path_parameter))
             .map(|key| Payload::Key(key.to_owned())),
@@ -292,11 +292,10 @@ fn subdomain_of<'a>(host: &'a str, central: &[String]) -> Option<&'a str> {
     })
 }
 
-fn cache_key(payload: &Payload) -> String {
-    match payload {
-        Payload::Domain(domain) => format!("_tenancy_resolver:domain:{domain}"),
-        Payload::Key(key) => format!("_tenancy_resolver:key:{key}"),
-    }
+fn domain_cache_key(domain: &str) -> String {
+    let mut key = format!("_tenancy_resolver:domain:{domain}");
+    key.make_ascii_lowercase();
+    key
 }
 
 /// Resolve a payload to a tenant of the configured model, through the resolver cache when it
@@ -305,7 +304,9 @@ fn cache_key(payload: &Payload) -> String {
 /// # Errors
 /// Returns [`Error::TenantCouldNotBeIdentified`] and database or cache errors.
 pub async fn resolve(payload: &Payload) -> laravel::Result<CurrentTenant> {
-    resolve_with(payload, TenancyConfig::current().model).await
+    let app = laravel::config();
+    let config = TenancyConfig::for_app(&app);
+    resolve_configured(payload, config.model, &config).await
 }
 
 /// [`resolve`] with another tenant model.
@@ -316,45 +317,63 @@ pub async fn resolve_with(
     payload: &Payload,
     model: TenantModelHandle,
 ) -> laravel::Result<CurrentTenant> {
-    let config = TenancyConfig::current();
+    let app = laravel::config();
+    resolve_configured(payload, model, &TenancyConfig::for_app(&app)).await
+}
+
+async fn resolve_configured(
+    payload: &Payload,
+    model: TenantModelHandle,
+    config: &TenancyConfig,
+) -> laravel::Result<CurrentTenant> {
     let Some(ttl) = config.resolver_cache else {
-        return lookup(payload, model, &config).await;
+        return lookup(payload, model, config, false).await;
     };
-    // One key per payload, whatever the model: an entry another model's route stored (or one
-    // stored before entries knew their model) is a miss, and its lookup replaces it.
-    if let Some(entry) = global(laravel::cache::get::<CachedTenant>(&cache_key(payload))).await?
+    // A cached result could hide this transaction's writes. Conversely, a lookup
+    // inside it may see rows that will never commit, even on a cache miss.
+    if crate::models::in_transaction().await? {
+        return lookup(payload, model, config, false).await;
+    }
+    let key = match payload {
+        // The domains table normalizes names. A custom column can be case-sensitive,
+        // so a mixed-case manual payload cannot safely share the normalized key.
+        Payload::Domain(domain)
+            if config.single_domain_column.is_some()
+                && domain.bytes().any(|byte| byte.is_ascii_uppercase()) =>
+        {
+            return lookup(payload, model, config, false).await;
+        }
+        Payload::Domain(domain) => domain_cache_key(domain),
+        Payload::Key(key) => format!("_tenancy_resolver:key:{key}"),
+    };
+    // A different model using the same payload must miss this entry.
+    if let Some(entry) = global(laravel::cache::get::<CachedTenant>(&key)).await?
         && entry.tenant.model() == Some(model.type_id())
         && Some(&entry.generation) == generation(&entry.tenant.id).await?.as_ref()
     {
         return Ok(entry.tenant);
     }
+    // Read both the domain and tenant from the writer. A lagging replica could otherwise
+    // return stale rows twice under a new generation after invalidation.
     // Look up, make sure the tenant has a generation token, look up again and read the token
     // again: the entry is cached only when no invalidation ran in between, so it can't hold data
     // older than the token it is stored with. A missing token never validates an entry.
-    let first = lookup(payload, model, &config).await?;
-    let before = ensure_generation(&first.id, ttl).await?;
-    let tenant = lookup(payload, model, &config).await?;
+    let first_id = lookup(payload, model, config, true).await?.id;
+    let before = ensure_generation(&first_id, ttl).await?;
+    let tenant = lookup(payload, model, config, true).await?;
     let after = generation(&tenant.id).await?;
     if let Some(token) = before
-        && first.id == tenant.id
+        && first_id == tenant.id
         && after.as_ref() == Some(&token)
     {
         let entry = CachedTenant {
-            tenant: tenant.clone(),
+            tenant,
             generation: token,
         };
-        global(laravel::cache::put(
-            &cache_key(payload),
-            &entry,
-            seconds(ttl).seconds(),
-        ))
-        .await?;
+        global(laravel::cache::put(&key, &entry, ttl)).await?;
+        return Ok(entry.tenant);
     }
     Ok(tenant)
-}
-
-fn seconds(ttl: std::time::Duration) -> i64 {
-    i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX)
 }
 
 /// A cached identification and the tenant's generation token when it was cached.
@@ -382,13 +401,8 @@ async fn ensure_generation(
         return Ok(Some(token));
     }
     let token = laravel::str::uuid7().to_string();
-    let doubled = seconds(ttl).saturating_mul(2);
-    global(laravel::cache::add(
-        &generation_key(tenant),
-        token,
-        doubled.seconds(),
-    ))
-    .await?;
+    let doubled = ttl.saturating_mul(2);
+    global(laravel::cache::add(&generation_key(tenant), token, doubled)).await?;
     generation(tenant).await
 }
 
@@ -396,19 +410,27 @@ async fn lookup(
     payload: &Payload,
     model: TenantModelHandle,
     config: &TenancyConfig,
+    writer: bool,
 ) -> laravel::Result<CurrentTenant> {
+    let by_id = async |id| {
+        if writer {
+            model.find_fresh(id).await
+        } else {
+            model.find(id).await
+        }
+    };
     let found = match payload {
         Payload::Domain(domain) => match &config.single_domain_column {
-            Some(column) => model.find_by(column, domain).await?,
-            None => match Domain::find_by_domain(domain).await? {
-                Some(domain) => model.find(domain.tenant_id).await?,
+            Some(column) => model.find_by_on(column, domain, writer).await?,
+            None => match Domain::find_by_domain_on(domain, writer).await? {
+                Some(domain) => by_id(domain.tenant_id).await?,
                 None => None,
             },
         },
         Payload::Key(key) => match &config.tenant_column {
-            Some(column) => model.find_by(column, key).await?,
+            Some(column) => model.find_by_on(column, key, writer).await?,
             None => match key.trim().parse::<TenantId>() {
-                Ok(id) => model.find(id).await?,
+                Ok(id) => by_id(id).await?,
                 Err(_) => None,
             },
         },
@@ -426,11 +448,11 @@ async fn lookup(
 /// # Errors
 /// Returns cache errors.
 pub async fn invalidate_domain(domain: &str) -> laravel::Result<()> {
-    if TenancyConfig::current().resolver_cache.is_some() {
-        global(laravel::cache::forget(&cache_key(&Payload::Domain(
-            domain.to_ascii_lowercase(),
-        ))))
-        .await?;
+    if TenancyConfig::for_app(&laravel::config())
+        .resolver_cache
+        .is_some()
+    {
+        global(laravel::cache::forget(&domain_cache_key(domain))).await?;
     }
     Ok(())
 }
@@ -443,14 +465,14 @@ pub async fn invalidate_domain(domain: &str) -> laravel::Result<()> {
 /// # Errors
 /// Returns cache errors.
 pub async fn invalidate_tenant(id: &str) -> laravel::Result<()> {
-    let Some(ttl) = TenancyConfig::current().resolver_cache else {
+    let Some(ttl) = TenancyConfig::for_app(&laravel::config()).resolver_cache else {
         return Ok(());
     };
-    let doubled = seconds(ttl).saturating_mul(2);
+    let doubled = ttl.saturating_mul(2);
     global(laravel::cache::put(
         &generation_key(id),
         laravel::str::uuid7().to_string(),
-        doubled.seconds(),
+        doubled,
     ))
     .await
 }
@@ -530,7 +552,9 @@ pub enum PreventAccessFromUnwantedDomains {
 
 impl Middleware for PreventAccessFromUnwantedDomains {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        let central = TenancyConfig::current().resolved_central_domains();
+        let app = laravel::config();
+        let config = TenancyConfig::for_app(&app);
+        let central = config.resolved_central_domains(&app.app.url);
         let host = request.host().to_ascii_lowercase();
         let is_central = central.contains(&host);
         let unwanted = match self {
