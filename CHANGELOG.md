@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.7.0
+
+### Breaking
+
+- Requires laravel-rust 0.5 (was 0.4). Follow its upgrade guide; the crate's own API is
+  unchanged. Applications still on laravel-rust 0.4 stay on 0.6.x.
+- `run`, `run_current`, `run_for_multiple` and `central` put the application's language
+  (`laravel::lang`, new in laravel-rust 0.5) back when they end, on success, error, panic or
+  cancellation, and each tenant of `run_for_multiple` starts with the caller's. Otherwise a
+  `lang::set_locale` for one tenant would stay for the next tenant and for the caller.
+  `initialize`, `end` and the identification middleware don't change the language.
+
+### Fixed
+
+- `clear_pending` (`tenants:pending-clear`) deletes each tenant's row in a transaction, which
+  laravel-rust 0.5 never retries. Outside one, a delete whose reply is lost is run again and finds
+  no row, so the tenant would have been skipped, and its database left behind, without an error.
+
+### Changed
+
+- laravel-rust 0.5 retries a query once on a new connection when its connection is lost. The new
+  connection is the same tenant's: it runs the tenant connection's initialization statements (the
+  schema's `search_path`, the row-level security variable) again. New PostgreSQL and MySQL tests
+  cover it.
+- The README explains that tenants share the lock of a unique job whose `unique_id` doesn't name
+  the tenant: laravel-rust 0.5 reports a skipped dispatch with `None`.
+
 ## 0.6.0
 
 ### Breaking

@@ -122,9 +122,12 @@ pub async fn clear_pending<T: HasPending>(older_than: Option<Timestamp>) -> lara
     for tenant in tenants {
         let current = tenant.to_current()?;
         // Only a tenant that is still pending is deleted: one pulled meanwhile is kept.
-        let deleted = T::only_pending()
-            .filter(T::META.key.eq(current.id.clone()))
-            .delete()
+        // In a transaction, which laravel-rust never retries: outside one, a delete whose reply
+        // was lost runs again and finds no row, and the tenant's database would be left behind
+        // without an error.
+        let id = current.id.clone();
+        let deleted = laravel::db::connection(&crate::database::central_connection_name())?
+            .transaction(async |_| T::only_pending().filter(T::META.key.eq(id)).delete().await)
             .await?;
         if deleted == 1 {
             count += 1;
