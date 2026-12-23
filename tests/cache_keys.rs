@@ -2,7 +2,12 @@
 #![allow(missing_docs)]
 
 use laravel::{
-    Application, config::cache::StoreConfig, db::Json, model::create, testing::prelude::*,
+    Application,
+    config::cache::StoreConfig,
+    db::Json,
+    model::create,
+    rate_limit::{self, Limit},
+    testing::prelude::*,
     time::ToSpan,
 };
 use laravel_tenancy::{
@@ -11,9 +16,8 @@ use laravel_tenancy::{
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
 
-#[laravel::test]
-async fn application_keys_with_any_name_are_prefixed_per_tenant_without_a_cache_prefix()
--> laravel::Result<()> {
+/// An application with the `tenant` cache store over `memory`, and `default_store` as the default.
+async fn tenant_app(default_store: &'static str) -> (tempfile::TempDir, Application) {
     let directory = tempfile::tempdir().unwrap();
     let app = Application::configure()
         .for_testing(directory.path())
@@ -29,7 +33,7 @@ async fn application_keys_with_any_name_are_prefixed_per_tenant_without_a_cache_
         .with_providers(|providers| {
             providers.add(laravel_tenancy::service_provider());
         })
-        .with_config(|config, _| {
+        .with_config(move |config, _| {
             config.set(
                 TenancyConfig::default()
                     .central_domains(["support.test"])
@@ -41,7 +45,7 @@ async fn application_keys_with_any_name_are_prefixed_per_tenant_without_a_cache_
                     store: "memory".into(),
                 }),
             );
-            config.cache.default = "tenant".into();
+            config.cache.default = default_store.into();
             config.cache.prefix = String::new();
         })
         .with_migrations(migrations())
@@ -49,16 +53,22 @@ async fn application_keys_with_any_name_are_prefixed_per_tenant_without_a_cache_
     app.command("migrate --no-interaction")
         .await
         .assert_successful();
+    (directory, app)
+}
 
+async fn tenant(name: &str) -> laravel::Result<Tenant> {
+    create!(Tenant {
+        data: Json(serde_json::json!({ "name": name }))
+    })
+    .await
+}
+
+#[laravel::test]
+async fn application_keys_with_any_name_are_prefixed_per_tenant_without_a_cache_prefix()
+-> laravel::Result<()> {
+    let (_directory, app) = tenant_app("tenant").await;
     app.scope(async || {
-        let acme = create!(Tenant {
-            data: Json(serde_json::json!({ "name": "Acme" }))
-        })
-        .await?;
-        let globex = create!(Tenant {
-            data: Json(serde_json::json!({ "name": "Globex" }))
-        })
-        .await?;
+        let (acme, globex) = (tenant("Acme").await?, tenant("Globex").await?);
         laravel_tenancy::run(&acme, async || {
             laravel::cache::put("_tenancy_reports", "acme report", 5.minutes()).await
         })
@@ -69,6 +79,57 @@ async fn application_keys_with_any_name_are_prefixed_per_tenant_without_a_cache_
         .await??;
         assert_eq!(seen, None);
         Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// laravel-rust gives no public way to take the wrapped store's locks for a given owner, or to
+/// compare and swap in it.
+#[laravel::test]
+async fn the_tenancy_store_refuses_locks_and_rate_limits() -> laravel::Result<()> {
+    let (_directory, app) = tenant_app("tenant").await;
+    app.scope(async || {
+        let acme = tenant("Acme").await?;
+        laravel_tenancy::run(&acme, async || {
+            let lock = laravel::cache::lock("reports", 1.minute())?;
+            let error = lock.acquire().await.unwrap_err();
+            assert!(error.to_string().contains("no locks"), "{error}");
+            let error = rate_limit::attempt("messages", Limit::per_minute(1))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("can't rate limit"), "{error}");
+            Ok::<_, laravel::Error>(())
+        })
+        .await?
+    })
+    .await
+}
+
+/// The README's setup for an application that needs locks or rate limits: the `tenant` store by
+/// name for tenant data, and the tenant's key in the names of its locks and limits.
+#[laravel::test]
+async fn beside_a_plain_default_store_tenants_have_their_own_values_locks_and_limits()
+-> laravel::Result<()> {
+    let (_directory, app) = tenant_app("memory").await;
+    app.scope(async || {
+        let (acme, globex) = (tenant("Acme").await?, tenant("Globex").await?);
+        for tenant in [&acme, &globex] {
+            laravel_tenancy::run(tenant, async || {
+                let scoped = laravel::cache::store("tenant")?;
+                assert_eq!(scoped.get::<String>("report").await?, None);
+                scoped.put("report", &tenant.id, 5.minutes()).await?;
+
+                let name = format!("{}:reports", tenant.id);
+                assert!(laravel::cache::lock(&name, 1.minute())?.acquire().await?);
+                assert!(!laravel::cache::lock(&name, 1.minute())?.acquire().await?);
+                let once = Limit::per_minute(1);
+                assert!(rate_limit::attempt(&name, once).await?.is_ok());
+                assert!(rate_limit::attempt(&name, once).await?.is_err());
+                Ok::<_, laravel::Error>(())
+            })
+            .await??;
+        }
+        Ok(())
     })
     .await
 }

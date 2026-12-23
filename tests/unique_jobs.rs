@@ -9,13 +9,17 @@
 
 use laravel::{
     Application,
+    config::cache::StoreConfig,
     container::Inject,
     db::Json,
     model::create,
     queue::{IntoMiddleware, Queueable, job},
     testing::prelude::*,
 };
-use laravel_tenancy::{InitializeTenancyForJob, TenancyConfig, Tenant};
+use laravel_tenancy::{
+    InitializeTenancyForJob, TenancyConfig, Tenant, TenantAwareStoreSettings,
+    cache::CacheTenancyBootstrapper,
+};
 use std::sync::Mutex;
 
 laravel::db::migrations!(fn migrations = "tests/migrations");
@@ -62,7 +66,9 @@ impl SharedReport {
     }
 }
 
-async fn setup() -> (tempfile::TempDir, Application) {
+/// An application with the `tenant` cache store beside `memory`, as the README recommends, and
+/// `default_store` as the default one.
+async fn setup(default_store: &'static str) -> (tempfile::TempDir, Application) {
     let directory = tempfile::tempdir().unwrap();
     let app = Application::configure()
         .for_testing(directory.path())
@@ -78,10 +84,20 @@ async fn setup() -> (tempfile::TempDir, Application) {
         .with_providers(|providers| {
             providers.add(laravel_tenancy::service_provider());
         })
-        .with_config(|config, _| {
-            config.set(TenancyConfig::default().central_domains(["support.test"]));
+        .with_config(move |config, _| {
+            config.set(
+                TenancyConfig::default()
+                    .central_domains(["support.test"])
+                    .bootstrapper(CacheTenancyBootstrapper::default()),
+            );
             config.queue.default = "database".into();
-            config.cache.default = "memory".into();
+            config.cache.add_store(
+                "tenant",
+                StoreConfig::custom("tenancy").settings(TenantAwareStoreSettings {
+                    store: "memory".into(),
+                }),
+            );
+            config.cache.default = default_store.into();
         })
         .with_services(|services| {
             services.instance(Ran::default());
@@ -129,7 +145,7 @@ async fn work(app: &Application) -> Vec<(&'static str, Option<String>)> {
 
 #[laravel::test]
 async fn a_skipped_dispatch_leaves_every_job_and_context_its_tenant() -> laravel::Result<()> {
-    let (_directory, app) = setup().await;
+    let (_directory, app) = setup("memory").await;
     let (acme, globex) = app
         .scope(async || Ok::<_, laravel::Error>((tenant("acme").await?, tenant("globex").await?)))
         .await?;
@@ -172,7 +188,7 @@ async fn a_skipped_dispatch_leaves_every_job_and_context_its_tenant() -> laravel
 /// tenant's. The `None` is the only sign of it; the queued job stays the first tenant's.
 #[laravel::test]
 async fn without_the_tenant_in_unique_id_tenants_share_the_lock() -> laravel::Result<()> {
-    let (_directory, app) = setup().await;
+    let (_directory, app) = setup("memory").await;
     app.scope(async || {
         let (acme, globex) = (tenant("acme").await?, tenant("globex").await?);
         let first = laravel_tenancy::run(&acme, async || SharedReport.dispatch().await).await??;
@@ -184,5 +200,23 @@ async fn without_the_tenant_in_unique_id_tenants_share_the_lock() -> laravel::Re
     })
     .await?;
     assert_eq!(work(&app).await, [("report", Some("acme".to_owned()))]);
+    Ok(())
+}
+
+/// The `tenancy` store can't lock, so as the default store it fails the dispatch of a unique job
+/// instead of queueing it without its lock.
+#[laravel::test]
+async fn the_tenancy_store_as_the_default_fails_the_dispatch() -> laravel::Result<()> {
+    let (_directory, app) = setup("tenant").await;
+    app.scope(async || {
+        let acme = tenant("acme").await?;
+        let error = laravel_tenancy::run(&acme, async || TenantDigest.dispatch().await)
+            .await?
+            .unwrap_err();
+        assert!(error.to_string().contains("no locks"), "{error}");
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    assert_eq!(work(&app).await, []);
     Ok(())
 }
