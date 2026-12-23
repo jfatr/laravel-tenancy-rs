@@ -528,6 +528,15 @@ pub async fn initialize_current(tenant: CurrentTenant) -> laravel::Result<()> {
 /// [`initialize_current`] without the `tenants:run` subprocess guard, for the scoped helpers and
 /// the identification middleware, as the model the copy names.
 pub(crate) async fn initialize_context(tenant: CurrentTenant) -> laravel::Result<()> {
+    initialize_in(tenant, None).await
+}
+
+/// [`initialize_context`] for a scoped block, whose `language` starts once the previous tenant
+/// ended and before this one's bootstrappers run.
+async fn initialize_in(
+    tenant: CurrentTenant,
+    language: Option<&mut Language>,
+) -> laravel::Result<()> {
     if is_unchanged(&tenant) {
         return Ok(());
     }
@@ -543,6 +552,9 @@ pub(crate) async fn initialize_context(tenant: CurrentTenant) -> laravel::Result
     // Ending the current tenant may fail (a listener); the new tenant is initialized anyway, so
     // callers such as `run`'s restore never stay central, and the error is returned at the end.
     let ended = Box::pin(end_context()).await;
+    if let Some(language) = language {
+        language.start();
+    }
 
     set_tenant(&tenant);
     context::add_hidden(BOOTSTRAPPED, Vec::<String>::new());
@@ -796,6 +808,62 @@ impl Drop for Restore {
     }
 }
 
+/// The application's language (`laravel::lang`) around a scoped block. It lives beside the context's
+/// values, where [`Restore`] doesn't reach, and `lang::set_locale` changes it for the whole context:
+/// without this, a language chosen for one tenant would stay for the next one and for the caller.
+///
+/// Dropping it, on every exit of the block (a panic or a cancelled future included), puts back the
+/// language the block found.
+struct Language {
+    /// The language when the block began.
+    found: String,
+    /// The language the block's own tenant (or the central context) started with: `found` without
+    /// what the previous tenant's bootstrappers had changed, once they reverted it.
+    started: Option<String>,
+}
+
+impl Language {
+    fn hold() -> Self {
+        Self {
+            found: laravel::lang::locale(),
+            started: None,
+        }
+    }
+
+    /// Begin a tenant of the block: the first one records the language, the next ones return to it.
+    fn start(&mut self) {
+        if self.started.is_some() {
+            self.reset();
+        } else {
+            self.started = Some(laravel::lang::locale());
+        }
+    }
+
+    /// Return to the language the block's tenants start with, so the bootstrappers of the tenant
+    /// initialized next don't take the last one's language for the central context's.
+    fn reset(&self) {
+        if let Some(started) = &self.started {
+            speak(started);
+        }
+    }
+}
+
+impl Drop for Language {
+    fn drop(&mut self) {
+        if context::Context::current().is_some() {
+            speak(&self.found);
+        }
+    }
+}
+
+/// Set the application's language, unless it already is `locale`: a context that never chose one
+/// keeps following `APP_LOCALE`.
+fn speak(locale: &str) {
+    if laravel::lang::locale() != locale {
+        laravel::lang::set_locale(locale);
+    }
+}
+
 /// The snapshot's tenant as the database's writer holds it now, read with the model it was
 /// initialized with, so writes made since the snapshot are kept. The snapshot's own copy when
 /// that model isn't known in this process (a copy built with [`CurrentTenant::new`]), when
@@ -880,14 +948,14 @@ async fn disarm_fresh(guard: Restore) -> Previous {
 }
 
 /// Put back the tenant (or the central context) `guard` saved, after a scoped helper.
-async fn restore(guard: Restore) -> laravel::Result<()> {
+async fn restore(guard: Restore, language: &Language) -> laravel::Result<()> {
     if let Some(previous) = guard.tenant() {
         if is_unchanged(&previous.tenant) {
             // Still current: `refresh_current` kept the current copy up to date.
             disarm_fresh(guard).await;
             return Ok(());
         }
-        return reinstate(guard).await;
+        return reinstate(guard, language).await;
     }
     match disarm_fresh(guard).await {
         Previous::Tenant(_) => Ok(()),
@@ -906,8 +974,9 @@ async fn restore(guard: Restore) -> laravel::Result<()> {
 /// End the current tenant, then reload the tenant `guard` saved and initialize it, even when
 /// ending or reloading fails. The reload comes after the end, so a write by an ending listener is
 /// kept, and before the guard is disarmed, so a cancelled reload still puts the tenant back.
-async fn reinstate(guard: Restore) -> laravel::Result<()> {
+async fn reinstate(guard: Restore, language: &Language) -> laravel::Result<()> {
     let ended = Box::pin(end_context()).await;
+    language.reset();
     let reloaded = match guard.tenant() {
         Some(previous) => Some(reload_between(previous).await),
         None => None,
@@ -932,6 +1001,11 @@ async fn reinstate(guard: Restore) -> laravel::Result<()> {
 /// let open = laravel_tenancy::run(&tenant, async || Issue::scoped().count().await).await??;
 /// ```
 ///
+/// The application's language (`laravel::lang`) is put back too: `lang::set_locale` inside the
+/// callback, or in a bootstrapper or listener of `tenant`, lasts until `run` returns, and the
+/// callback starts with the language of the code that called `run`. [`central`] and
+/// [`run_for_multiple`] do the same, the latter for each tenant.
+///
 /// Don't run two callbacks concurrently in one context (for example with `join!`): they share
 /// the context's current tenant.
 ///
@@ -946,21 +1020,17 @@ where
     F: FnOnce() -> Fut,
     Fut: Future,
 {
-    let guard = Restore::new();
-    let outcome = match Box::pin(initialize_model(tenant)).await {
-        Ok(()) => {
-            hold_fallback();
-            Ok(Box::pin(scoped(callback())).await)
-        }
-        Err(error) => Err(error),
-    };
-    finish(guard, outcome).await
+    run_as(crate::models::stamped(tenant)?, callback).await
 }
 
 /// Restore the previous context whatever the outcome, then return the outcome (or the restore
 /// error when the outcome succeeded).
-async fn finish<T>(guard: Restore, outcome: laravel::Result<T>) -> laravel::Result<T> {
-    let restored = restore(guard).await;
+async fn finish<T>(
+    guard: Restore,
+    language: Language,
+    outcome: laravel::Result<T>,
+) -> laravel::Result<T> {
+    let restored = restore(guard, &language).await;
     let output = outcome?;
     restored?;
     Ok(output)
@@ -984,15 +1054,16 @@ where
     F: FnOnce() -> Fut,
     Fut: Future,
 {
+    let mut language = Language::hold();
     let guard = Restore::new();
-    let outcome = match Box::pin(initialize_context(tenant)).await {
+    let outcome = match Box::pin(initialize_in(tenant, Some(&mut language))).await {
         Ok(()) => {
             hold_fallback();
             Ok(Box::pin(scoped(callback())).await)
         }
         Err(error) => Err(error),
     };
-    finish(guard, outcome).await
+    finish(guard, language, outcome).await
 }
 
 /// Run `callback` once per tenant, each time with that tenant current, then restore the previous
@@ -1010,10 +1081,15 @@ where
     F: FnMut(T) -> Fut,
     Fut: Future<Output = laravel::Result<()>>,
 {
+    let mut language = Language::hold();
     let guard = Restore::new();
     let mut outcome = Ok(());
     for tenant in tenants {
-        if let Err(error) = Box::pin(initialize_model(&tenant)).await {
+        let initialized = match crate::models::stamped(&tenant) {
+            Ok(current) => Box::pin(initialize_in(current, Some(&mut language))).await,
+            Err(error) => Err(error.into()),
+        };
+        if let Err(error) = initialized {
             outcome = Err(error);
             break;
         }
@@ -1023,7 +1099,7 @@ where
             break;
         }
     }
-    finish(guard, outcome).await
+    finish(guard, language, outcome).await
 }
 
 /// Run `callback` in the central context, then restore the current tenant, as
@@ -1042,8 +1118,11 @@ where
     F: FnOnce() -> Fut,
     Fut: Future,
 {
+    let mut language = Language::hold();
     let guard = Restore::new();
-    let outcome = match Box::pin(end_context()).await {
+    let ended = Box::pin(end_context()).await;
+    language.start();
+    let outcome = match ended {
         Ok(()) => {
             leave_process_tenant();
             // A central context has no block tenant to fall back to, and jobs dispatched here
@@ -1053,7 +1132,7 @@ where
         }
         Err(error) => Err(error),
     };
-    finish(guard, outcome).await
+    finish(guard, language, outcome).await
 }
 
 /// [`run`] for a context that already carries a tenant's raw values, such as a queued job: forget
@@ -1168,7 +1247,7 @@ mod tests {
             // A `run` for the same copy restores nothing on exit.
             let guard = Restore::new();
             initialize_context(copy.clone()).await?;
-            restore(guard).await?;
+            restore(guard, &Language::hold()).await?;
             assert_eq!(INITIALIZED.load(Ordering::SeqCst), 1, "restored again");
 
             // The other model's row isn't copied into the context.

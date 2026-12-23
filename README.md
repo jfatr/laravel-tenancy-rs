@@ -1,6 +1,6 @@
 # laravel-tenancy
 
-Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.4),
+Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.5),
 a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased `dev-master`).
 
 - **Single-database tenancy**: `tenant_id` columns, scoped queries, PostgreSQL row-level security.
@@ -15,14 +15,21 @@ a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.4", features = ["database-postgres"] }
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.6", default-features = false, features = ["database-postgres"] }
+laravel = { package = "laravel-rust", version = "0.5", features = ["database-postgres"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.7", default-features = false, features = ["database-postgres"] }
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
 uses (`database-sqlite`, `database-postgres`, `database-mysql`), and `mail-smtp` to send tenants'
 mail over SMTP. `laravel-rust` is a caret
-dependency (`0.4`), so the crate combines with any 0.4.x application.
+dependency (`0.5`), so the crate combines with any 0.5.x application.
+
+## Upgrading from 0.6
+
+0.7.0 requires laravel-rust 0.5: follow its upgrade guide. The crate's API is unchanged.
+`run(..)`, `run_for_multiple(..)` and `central(..)` now put the application's language back when
+they end (see [Language](#language)): code that relied on a `lang::set_locale` inside such a block
+lasting after it has to set the language outside. See [CHANGELOG.md](CHANGELOG.md).
 
 ## Upgrading from 0.5
 
@@ -178,6 +185,20 @@ Write a bootstrapper by implementing `TenancyBootstrapper` and add it with
 
 Queues need no bootstrapper (see below).
 
+### Language
+
+`lang::set_locale` changes the language of the whole request, command or job, not of the tenant.
+`run(..)`, `run_for_multiple(..)` and `central(..)` put back the language they found, also after an
+error, a panic or a cancelled future, and each block (each tenant of `run_for_multiple`) starts with
+its caller's language, less what the bootstrappers of the caller's tenant revert. `initialize(..)`, `end()` and the identification middleware leave the language
+alone, so a response rendered after the tenant's routes keeps the one the request chose.
+
+To give each tenant a language, write a bootstrapper that saves `lang::locale()` with `state::set`,
+calls `lang::set_locale` with the tenant's, and sets the saved one again in `revert`. A job
+dispatched for a tenant then runs in its language, which laravel-rust copies into the job. In a
+`tenants:run` subprocess the bootstrappers run at boot and only their `state` reaches the command's
+context, so there the command sets the language itself.
+
 ## Identification
 
 ```rust,ignore
@@ -281,7 +302,11 @@ config.set(
   `in_memory` flag (it would turn the file names of other base paths into memory), so a
   transaction dropped uncommitted closes its connection and the database with it.
 - Tenant connections stay registered (each with its own pool) until their configuration
-  changes, so by default every tenant served keeps one. To bound them, set
+  changes, so by default every tenant served keeps one. laravel-rust runs a query once more when
+  its connection is lost, on a new connection of the same pool: the same tenant's database,
+  `search_path`, or row-level security role and session variable. Session settings you change with a
+  query of your own don't survive that; set them with `ConnectionConfig::initialize`. A write
+  outside a transaction may be applied twice. To bound them, set
   `DatabaseTenancyConfig::max_open_connections(Some(n))` (or `TENANCY_MAX_OPEN_CONNECTIONS`;
   off by default, which keeps the previous behaviour). Beyond `n`, registering a tenant
   connection closes the least recently used one that no scope is using and dispatches
@@ -306,6 +331,21 @@ Laravel copies the dispatcher's context into each job, so a job dispatched in a 
 runs with that tenant and `scoped()` queries just work. Add `InitializeTenancyForJob::<T>::using()`
 to a job's middleware to reload the tenant, run its bootstrappers (the database connection) and
 dispatch the events. Dispatch inside `central(..)` for a central job.
+
+laravel-rust's lock for a unique job (`#[job(unique)]`) knows the job and its `unique_id`, not the
+tenant: while one tenant's job is queued, another tenant's is skipped, and `dispatch` returns `None`.
+Unless the job is unique across tenants, put the tenant in the ID. It is read in the context of the
+dispatch:
+
+```rust,ignore
+#[job(unique)]
+impl SendDigest {
+    fn unique_id(&self) -> String {
+        laravel_tenancy::tenant_id().unwrap_or_default()
+    }
+    // …
+}
+```
 
 The middleware scopes the handler only. laravel-rust restores a job's model fields before any job
 middleware, on the worker's default connection, and runs `failed` hooks and a chain's `catch`
@@ -570,7 +610,7 @@ The `testing` feature adds `laravel_tenancy::testing`. Enable it in your tests o
 
 ```toml
 [dev-dependencies]
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.6", features = ["testing"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.7", features = ["testing"] }
 ```
 
 `refresh_database` rolls back each test's writes on the central database. A tenant database is a
@@ -649,6 +689,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 # PostgreSQL managers and RLS against a server:
 TENANCY_TEST_POSTGRES_URL=postgres://… cargo test --no-default-features --features database-postgres --test postgres -- --ignored --test-threads=1
+# Internal writes and a database per tenant on MySQL:
+TENANCY_TEST_MYSQL_URL=mysql://… cargo test --features database-mysql --test mysql -- --ignored --test-threads=1
 ```
 
 ## License

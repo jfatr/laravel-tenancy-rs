@@ -1,17 +1,19 @@
-//! Internal writes against a real MySQL server. Ignored by default:
+//! Internal writes and a database per tenant against a real MySQL server. Ignored by default:
 //!
 //! ```sh
 //! TENANCY_TEST_MYSQL_URL=mysql://root@127.0.0.1/tenancy_central \
 //!   cargo test --features database-mysql --test mysql -- --ignored --test-threads=1
 //! ```
 //!
-//! The URL's database is wiped by each test.
+//! The URL's database is wiped by each test; its user must be able to create databases.
 #![cfg(feature = "database-mysql")]
 #![allow(missing_docs)]
 
 use laravel::{Application, db::Json, model::create, testing::prelude::*};
 use laravel_tenancy::{
     TenancyConfig, Tenant, TenantModel,
+    database::{DatabaseTenancyBootstrapper, DatabaseTenancyConfig},
+    lifecycle::Pipelines,
     mail::{self, MailSettings},
     maintenance::{self, MaintenanceMode},
 };
@@ -23,7 +25,22 @@ fn url() -> String {
     std::env::var("TENANCY_TEST_MYSQL_URL").expect("TENANCY_TEST_MYSQL_URL")
 }
 
+mod tenant_schema {
+    pub async fn create_notes(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+        tx.schema()
+            .create("notes", |table| {
+                table.id();
+                table.string("body");
+            })
+            .await
+    }
+}
+
 async fn setup() -> (TempDir, Application) {
+    setup_with(TenancyConfig::default()).await
+}
+
+async fn setup_with(tenancy: TenancyConfig) -> (TempDir, Application) {
     let directory = tempfile::tempdir().unwrap();
     let app = Application::configure()
         .for_testing(directory.path())
@@ -33,8 +50,8 @@ async fn setup() -> (TempDir, Application) {
         .with_providers(|providers| {
             providers.add(laravel_tenancy::service_provider());
         })
-        .with_config(|config, _| {
-            config.set(TenancyConfig::default().central_domains(["support.test"]));
+        .with_config(move |config, _| {
+            config.set(tenancy.central_domains(["support.test"]));
         })
         .with_migrations(mysql_migrations())
         .create();
@@ -133,4 +150,82 @@ async fn tenant_selection_follows_the_key_collation() -> laravel::Result<()> {
         .assert_output_contains("globex")
         .assert_output_missing("acme");
     Ok(())
+}
+
+/// laravel-rust retries a query on a new connection when its connection is lost: the new one must
+/// be the same tenant's.
+#[laravel::test]
+#[ignore = "needs TENANCY_TEST_MYSQL_URL"]
+async fn a_retry_after_a_lost_connection_stays_in_the_tenant() -> laravel::Result<()> {
+    let migrations = laravel_tenancy::tenant_migrations! {
+        "2026_12_01_000000_create_notes" => tenant_schema::create_notes;
+    };
+    let database = DatabaseTenancyConfig {
+        prefix: "tenancy_test_".into(),
+        ..DatabaseTenancyConfig::default().migrations(migrations)
+    };
+    let (_directory, app) = setup_with(
+        TenancyConfig::default()
+            .bootstrapper(DatabaseTenancyBootstrapper::default())
+            .database(database)
+            .pipelines(Pipelines::multi_database()),
+    )
+    .await;
+    app.scope(async || {
+        let mut tenants = Vec::new();
+        for id in ["acme", "globex"] {
+            tenants.push(
+                create!(Tenant {
+                    id,
+                    data: Json(serde_json::json!({}))
+                })
+                .await?,
+            );
+        }
+        let central =
+            laravel::db::connection(&laravel_tenancy::database::central_connection_name())?;
+        for tenant in &tenants {
+            laravel_tenancy::run(tenant, async || {
+                let before = laravel::db::query!("SELECT CONNECTION_ID()")
+                    .scalar::<u64>()
+                    .await?
+                    .unwrap();
+                // Closed by the server under the pool, within the second in which it isn't pinged.
+                central
+                    .query(laravel::db::AssertSqlSafe(format!("KILL {before}")))
+                    .unprepared()
+                    .await?;
+                let body = tenant.id.clone();
+                laravel::db::query!("INSERT INTO notes (body) VALUES ({body})")
+                    .statement()
+                    .await?;
+                let after = laravel::db::query!("SELECT CONNECTION_ID()")
+                    .scalar::<u64>()
+                    .await?
+                    .unwrap();
+                assert_ne!(before, after);
+                Ok::<_, laravel::Error>(())
+            })
+            .await??;
+        }
+        for tenant in &tenants {
+            let notes = laravel_tenancy::run(tenant, async || {
+                laravel::db::query!("SELECT DATABASE() AS name, body FROM notes")
+                    .select()
+                    .await
+            })
+            .await??;
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].try_get::<String>("body")?, tenant.id);
+            assert_eq!(
+                notes[0].try_get::<String>("name")?,
+                format!("tenancy_test_{}", tenant.id)
+            );
+        }
+        for tenant in tenants {
+            tenant.delete().await?;
+        }
+        Ok(())
+    })
+    .await
 }
