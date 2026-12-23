@@ -347,6 +347,9 @@ impl SendDigest {
 }
 ```
 
+The lock is taken in the default cache store, which can't be the `tenancy` one (see
+[Cache, storage, Redis](#cache-storage-redis)).
+
 The middleware scopes the handler only. laravel-rust restores a job's model fields before any job
 middleware, on the worker's default connection, and runs `failed` hooks and a chain's `catch`
 callbacks outside it: a job whose models live in another database than the worker's default
@@ -412,9 +415,21 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
 
 ## Cache, storage, Redis
 
-- Cache: register the `tenancy` cache store and make it the default; with
-  `CacheTenancyBootstrapper` keys are prefixed per tenant:
+- Cache: register the `tenancy` cache store; with `CacheTenancyBootstrapper` its keys are
+  prefixed per tenant:
   `config.cache.add_store("tenant", StoreConfig::custom("tenancy").settings(TenantAwareStoreSettings { store: "redis".into() }))`.
+  Use it by name, `laravel::cache::store("tenant")?`, or make it the default store if the
+  application needs none of the following.
+- Locks and rate limits: the `tenancy` store has neither, whatever store it wraps, because
+  laravel-rust 0.5 has no public way to take the wrapped store's locks for a given owner or to
+  compare and swap in it. While it is the default store, everything that locks or limits through the
+  default store fails: `cache::lock`, unique jobs, `rate_limit`, the `Throttle` middleware, login
+  throttling, isolated commands, search syncing, and scheduled tasks that run on one server or
+  without overlapping, unless they name another store. `flexible` on the `tenancy` store returns
+  the stale value but can't refresh it in the background. An application that uses any of them
+  keeps a plain store as the default. `cache::put` and the other functions of the default store then
+  aren't prefixed: cache a tenant's data through `cache::store("tenant")?`, and put the tenant's key
+  in the name of a lock, a limit or a `unique_id` that each tenant should have for itself.
 - Storage: `filesystem::disk("local")` is rooted in `{root}/tenant{key}` while the bootstrapper
   is active; `create_tenant_storage`, `delete_tenant_storage`, storage symlinks and the
   `tenant_asset` handler mirror v4.

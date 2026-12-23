@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Taking a lock or a rate limit from the `tenancy` cache store fails with `Error::Unsupported`, which
+  says what to do instead. It always failed, with an error that didn't name the store:
+  laravel-rust 0.5 has no public way to forward either to the wrapped store.
+- The README no longer recommends the `tenancy` store as the default one without conditions: as the
+  default it breaks `cache::lock`, unique jobs, `rate_limit` and whatever else uses them. The README
+  lists them and describes the setup that works: a plain default store, with the `tenancy` one used
+  by name.
+
 ## 0.7.0
 
 ### Breaking

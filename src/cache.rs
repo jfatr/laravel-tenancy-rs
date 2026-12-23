@@ -3,23 +3,26 @@
 //! laravel-rust's cache prefix is global, so tenancy adds a cache *driver*: [`TenantAwareStore`]
 //! wraps another store and prefixes every key with the current tenant while
 //! [`CacheTenancyBootstrapper`] is active. The service provider registers the `tenancy`
-//! driver; add a store using it and make that store the default:
+//! driver; add a store using it, and use it as `laravel::cache::store("tenant")`:
 //!
 //! ```ignore
 //! .with_config(|config, _| {
-//!     config.cache.stores.insert("tenant".into(), StoreConfig::custom("tenancy").into());
-//!     config.cache.default = "tenant".into();
+//!     config.cache.add_store("tenant", StoreConfig::custom("tenancy"));
 //! })
 //! ```
+//!
+//! It can also be the default store (`config.cache.default = "tenant".into()`), in an application
+//! that needs no locks or rate limits from the default store: see [`TenantAwareStore`].
 //!
 //! The wrapped store is the store named by the custom store's `store` option (`redis` by
 //! default). `flush` flushes the whole wrapped store, every tenant included, as v4's prefix
 //! bootstrapper does.
 
-use crate::{BoxFuture, CurrentTenant, TenancyBootstrapper};
+use crate::{BoxFuture, CurrentTenant, Error, TenancyBootstrapper};
 use laravel::cache::{Repository, Store};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::future::ready;
 use std::time::Duration;
 
 const PREFIX: &str = "tenancy.cache_prefix";
@@ -91,6 +94,14 @@ pub fn prefix() -> Option<String> {
 }
 
 /// A cache store that prefixes keys with the current tenant and delegates to another store.
+///
+/// It has no locks and can't rate limit, whatever store it wraps. laravel-rust 0.5 gives a crate
+/// the wrapped store only as a [`Repository`], which can't take a lock for a given owner (a
+/// [`Lock`](laravel::cache::Lock) always makes up its own) nor compare and swap. While this is the
+/// default store, whatever takes its locks or limits from the default store fails with
+/// [`Error::Unsupported`]: `cache::lock`, unique jobs, `rate_limit` and the `Throttle` middleware,
+/// among others. Applications that use them keep a store of laravel-rust's as the default, and
+/// name this one where they cache a tenant's data.
 #[derive(Debug, Clone)]
 pub struct TenantAwareStore {
     inner: String,
@@ -201,6 +212,37 @@ impl Store for TenantAwareStore {
 
     async fn forget(&self, key: &str) -> laravel::Result<bool> {
         self.repository()?.forget(&Self::key(key)).await
+    }
+
+    // `Repository` has no public equivalent of these two, so they can't be forwarded. The other
+    // lock methods keep the trait's defaults, which fail too: without `acquire_lock` there is no
+    // lock to release, refresh or look up.
+
+    fn compare_and_swap(
+        &self,
+        _key: &str,
+        _current: Option<&str>,
+        _new: String,
+        _ttl: Duration,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        ready(Err(Error::Unsupported(
+            "the `tenancy` cache store can't rate limit; make another store the default and use \
+             this one by name",
+        )
+        .into()))
+    }
+
+    fn acquire_lock(
+        &self,
+        _name: &str,
+        _owner: &str,
+        _ttl: Duration,
+    ) -> impl Future<Output = laravel::Result<bool>> + Send {
+        ready(Err(Error::Unsupported(
+            "the `tenancy` cache store has no locks, which unique jobs need too; make another \
+             store the default and use this one by name",
+        )
+        .into()))
     }
 
     async fn flush(&self) -> laravel::Result<()> {
