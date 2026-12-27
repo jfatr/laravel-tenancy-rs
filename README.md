@@ -1,6 +1,6 @@
 # laravel-tenancy
 
-Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.5),
+Multi-tenancy for [Laravel for Rust](https://github.com/laravel/rust-framework) (`laravel-rust` 0.7),
 a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased `dev-master`).
 
 - **Single-database tenancy**: `tenant_id` columns, scoped queries, PostgreSQL row-level security.
@@ -15,14 +15,18 @@ a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased
 
 ```toml
 [dependencies]
-laravel = { package = "laravel-rust", version = "0.5", features = ["database-postgres"] }
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.7", default-features = false, features = ["database-postgres"] }
+laravel = { package = "laravel-rust", version = "0.7", features = ["database-postgres"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.8", default-features = false, features = ["database-postgres"] }
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
 uses (`database-sqlite`, `database-postgres`, `database-mysql`), and `mail-smtp` to send tenants'
 mail over SMTP. `laravel-rust` is a caret
-dependency (`0.5`), so the crate combines with any 0.5.x application.
+dependency (`0.7`), so the crate combines with any 0.7.x application.
+
+## Upgrading from 0.7
+
+Upgrade your application to Laravel Rust 0.7 before using Tenancy 0.8.
 
 ## Upgrading from 0.6
 
@@ -625,7 +629,7 @@ The `testing` feature adds `laravel_tenancy::testing`. Enable it in your tests o
 
 ```toml
 [dev-dependencies]
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.7", features = ["testing"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.8", features = ["testing"] }
 ```
 
 `refresh_database` rolls back each test's writes on the central database. A tenant database is a

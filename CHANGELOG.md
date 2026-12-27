@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+## 0.8.0
+
 ### Changed
+
+- Requires Laravel Rust 0.7.
 
 - Taking a lock or a rate limit from the `tenancy` cache store fails with `Error::Unsupported`, which
   says what to do instead. It always failed, with an error that didn't name the store:
