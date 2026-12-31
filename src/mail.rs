@@ -1163,7 +1163,7 @@ mod smtp {
 
     /// Whether an IPv4 address is reachable on the public internet.
     fn is_public_v4(v4: Ipv4Addr) -> bool {
-        let [a, b, ..] = v4.octets();
+        let [a, b, c, _] = v4.octets();
         !(v4.is_private()
             || v4.is_loopback()
             || v4.is_link_local()
@@ -1172,6 +1172,8 @@ mod smtp {
             || v4.is_documentation()
             || v4.is_multicast()
             || a == 0
+            // IETF protocol assignments (192.0.0.0/24), where some clouds put their metadata.
+            || (a == 192 && b == 0 && c == 0)
             // Shared address space (100.64.0.0/10) and benchmarking (198.18.0.0/15).
             || (a == 100 && (64..128).contains(&b))
             || (a == 198 && (18..20).contains(&b))
@@ -1223,6 +1225,7 @@ mod smtp {
                 "192.168.1.1",
                 "169.254.169.254",
                 "100.64.0.1",
+                "192.0.0.192",
                 "0.0.0.0",
                 "::1",
                 "fd00::1",
