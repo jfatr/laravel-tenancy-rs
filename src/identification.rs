@@ -534,8 +534,10 @@ impl<T: TenantModel> Middleware for InitializeTenancy<T> {
             Err(error) => return self.fail(error, request, next).await,
         };
         crate::tenancy::initialize_context(tenant.labelled(model.type_id())).await?;
+        // A streamed body, or a task the handler started, still runs for the tenant afterwards.
+        crate::tenancy::keep_after_request();
         let response = database::scoped(next.run(request)).await;
-        crate::tenancy::end_context().await?;
+        crate::tenancy::end_request().await?;
         Ok(response)
     }
 }
