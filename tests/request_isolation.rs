@@ -69,6 +69,14 @@ impl Syncable for Member {
         let name = self.name.clone();
         update!(central { name }).await
     }
+    async fn create_central(&self) -> laravel::Result<Option<Person>> {
+        create!(Person {
+            global_id: self.global_id.clone(),
+            name: self.name.clone()
+        })
+        .await
+        .map(Some)
+    }
 }
 
 async fn whoami() -> String {
@@ -270,6 +278,47 @@ async fn a_tenant_can_not_overwrite_a_resource_it_is_not_attached_to() -> larave
         })
         .await??;
         assert_eq!(Person::query().first().await?.unwrap().name, "Otwell");
+
+        // A copy with a new global id creates its central resource, attached to its tenant only.
+        laravel_tenancy::run(&a_b, async || {
+            let mut copy = create!(Member {
+                global_id: "p-2",
+                name: "Nuno"
+            })
+            .await?;
+            resource_syncing::tenant_saved(&copy).await?;
+            update!(copy { name: "Maduro" }).await?;
+            resource_syncing::tenant_saved(&copy).await
+        })
+        .await??;
+        let created = Person::query()
+            .filter(Person::global_id.eq("p-2"))
+            .get()
+            .await?;
+        assert_eq!(created.len(), 1);
+        assert_eq!(created[0].name, "Maduro");
+        let attached = resource_syncing::tenants_of::<Person>("p-2").await?;
+        assert_eq!(attached, [a_b.id.clone()]);
+        assert_eq!(Member::for_tenant(a.id.clone()).count().await?, 1);
+
+        // An id whose resource is gone is not new while another tenant is attached to it.
+        Person::query()
+            .filter(Person::global_id.eq("p-1"))
+            .delete()
+            .await?;
+        let error = laravel_tenancy::run(&a_b, async || {
+            let forged = Member::scoped()
+                .filter(Member::global_id.eq("p-1"))
+                .first()
+                .await?
+                .unwrap();
+            resource_syncing::tenant_saved(&forged).await
+        })
+        .await?
+        .unwrap_err();
+        assert_eq!(error.status(), 404);
+        let copy = Member::for_tenant(a.id.clone()).first().await?.unwrap();
+        assert_eq!(copy.name, "Otwell");
         Ok(())
     })
     .await

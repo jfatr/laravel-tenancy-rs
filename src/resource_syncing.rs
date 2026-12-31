@@ -71,6 +71,16 @@ pub trait Syncable: Model {
         &self,
         central: &mut Self::Central,
     ) -> impl Future<Output = laravel::Result<()>> + Send;
+    /// Create the central resource of a copy that was created in a tenant, with the copy's global
+    /// id, which needs a unique index in the central table. [`tenant_saved`] calls it in the
+    /// central context, inside a transaction, and attaches the resource to the tenant. By default
+    /// it returns `None`: tenants can't create central resources, and `tenant_saved` fails with
+    /// `404`.
+    fn create_central(
+        &self,
+    ) -> impl Future<Output = laravel::Result<Option<Self::Central>>> + Send {
+        async { Ok(None) }
+    }
     /// The global id.
     fn global_id(&self) -> String {
         Self::GLOBAL_ID.get(self).clone()
@@ -192,11 +202,7 @@ pub async fn attach<M: SyncMaster>(central: &M, tenant_id: TenantId) -> laravel:
         .select()
         .await?;
         if attached.is_empty() {
-            db::query!(
-                "INSERT INTO tenant_resources (tenant_id, global_id, resource_type) VALUES ({tenant_id}, {pivot_global_id}, {resource_type})"
-            )
-            .statement()
-            .await?;
+            insert_pivot::<M>(&pivot_global_id, &tenant_id).await?;
         }
         Ok::<_, laravel::Error>(())
     })
@@ -274,31 +280,66 @@ pub async fn central_saved<M: SyncMaster>(central: &M) -> laravel::Result<()> {
     .await
 }
 
+/// Create the central resource of `copy` and attach it to `tenant_id`, both or neither.
+async fn create_attached<S: Syncable>(
+    copy: &S,
+    global_id: &str,
+    tenant_id: &TenantId,
+) -> laravel::Result<S::Central> {
+    db::transaction(async |_| {
+        let central = without_events(copy.create_central())
+            .await?
+            .ok_or_else(|| laravel::abort(404))?;
+        insert_pivot::<S::Central>(global_id, tenant_id).await?;
+        Ok(central)
+    })
+    .await
+}
+
+async fn insert_pivot<M: SyncMaster>(global_id: &str, tenant_id: &TenantId) -> laravel::Result<()> {
+    let resource_type = M::RESOURCE_TYPE;
+    let (global_id, tenant_id) = (global_id.to_owned(), tenant_id.clone());
+    db::query!(
+        "INSERT INTO tenant_resources (tenant_id, global_id, resource_type) VALUES ({tenant_id}, {global_id}, {resource_type})"
+    )
+    .statement()
+    .await?;
+    Ok(())
+}
+
 /// Propagate a saved tenant copy to the central resource and the other attached tenants. Call
-/// it in the tenant's context after saving the copy.
+/// it in the tenant's context after saving the copy. A copy with a new global id creates its
+/// central resource and attaches it to the tenant, when [`Syncable::create_central`] does.
 ///
 /// # Errors
 /// Returns [`Error::NotInitialized`](crate::Error::NotInitialized) in the central context, `404`
-/// when there is no central resource or it isn't [attached](attach) to this tenant, and database
-/// and listener errors.
+/// when the central resource isn't [attached](attach) to this tenant or doesn't exist and isn't
+/// created, and database and listener errors.
 pub async fn tenant_saved<S: Syncable>(copy: &S) -> laravel::Result<()> {
     let origin = crate::tenant_id().ok_or(crate::Error::NotInitialized)?;
     let global_id = copy.global_id();
     // One central block: leaving it reloads the tenant and runs its bootstrappers again.
     let (central, tenants) = crate::central(async || {
-        let mut central = S::Central::unscoped()
+        let central = S::Central::unscoped()
             .filter(<S::Central as SyncMaster>::GLOBAL_ID.eq(global_id.clone()))
             .first()
-            .await?
-            .ok_or_else(|| laravel::abort(404))?;
+            .await?;
         // The pivot says who shares the resource: a global id alone, which a tenant may have
         // chosen, must not reach the central row and the other tenants' copies.
         let tenants = tenants_of::<S::Central>(&global_id).await?;
-        if !tenants.contains(&origin) {
-            return Err(laravel::abort(404));
+        match central {
+            Some(mut central) if tenants.contains(&origin) => {
+                without_events(copy.apply_to_central(&mut central)).await?;
+                Ok::<_, laravel::Error>((central, tenants))
+            }
+            // Tenants attached to a missing resource (a soft-deleted one, for example) still hold
+            // copies of it, so only an id nobody is attached to is new.
+            None if tenants.is_empty() => {
+                let central = create_attached(copy, &global_id, &origin).await?;
+                Ok((central, tenants))
+            }
+            _ => Err(laravel::abort(404)),
         }
-        without_events(copy.apply_to_central(&mut central)).await?;
-        Ok::<_, laravel::Error>((central, tenants))
     })
     .await??;
     for tenant_id in tenants {
