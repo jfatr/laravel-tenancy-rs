@@ -13,6 +13,11 @@ listed under Security. The README's "Upgrading from 0.8" has the steps an instal
   middleware ended: `scoped()` read every tenant's rows. They now stay the tenant's.
 - `resource_syncing::tenant_saved` let a tenant overwrite the central resource, and every other
   tenant's copy, by saving a copy with its global id. See Breaking.
+- Cancelling or timing out `initialize`, `end` or the end of a `run` could leave a tenant current
+  without its bootstrappers, so its cache keys had no prefix. An unfinished change now leaves the
+  context central, or the previous tenant whole.
+- `run_pipeline` for a tenant of another model could run its steps on the configured model's tenant
+  with the same key.
 - With a PostgreSQL or MySQL URL connection, a tenant key such as `/../tenantacme` or `%61cme` opened
   another tenant's database. The name now reaches the driver exactly as it is.
 - The MySQL user of a tenant whose key has `_`, a wildcard in `GRANT`, had rights on other tenants'
@@ -38,6 +43,9 @@ listed under Security. The README's "Upgrading from 0.8" has the steps an instal
 - In the cache and Redis prefixes, `%` and the character that follows `%tenant%` (`_` by default) are
   percent-encoded in the tenant's key. Keys without them, such as UUIDs, keep their prefix.
 - New tenant databases of the permission-controlled PostgreSQL manager revoke `CONNECT` from `PUBLIC`.
+- Background work and `on_finish` callbacks that the middleware around a tenant route starts after it
+  see the tenant. Use `central(..)` for central work.
+- A tenant deleted while a `tenants:*` command runs is skipped instead of failing the command.
 - `Debug` of `CurrentTenant` replaces crate-owned values with `[redacted]`, and the error of a failed
   `CREATE USER` can't be downcast to the database error.
 

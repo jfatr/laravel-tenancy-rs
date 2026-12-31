@@ -251,6 +251,16 @@ InitializeTenancy::by_origin_header()
 - `routes::clone_routes_as_tenant(route, "tenant", |r| …)` registers routes centrally and under
   `/{tenant}`; `routes::tenant_url` / `redirect_to_domain` replace `CrossDomainRedirect`.
 
+### Streamed responses and background tasks
+
+A streamed body and the tasks a handler starts (`task::background`, `task::spawn`) keep the request's
+tenant after the handler returns. They share the request's context, so don't call `run(..)`,
+`central(..)` or `initialize(..)` in them while the request is still running. A body that is pulled
+lazily (`Streamed::new`, `JsonStream`) runs on the central default connection: with a database per
+tenant or row-level security, wrap its queries in `database::scoped(..)` or use `Streamed::channel`.
+For work that must not depend on the request, dispatch a queued job from the handler, or pass the
+tenant's key explicitly (`Model::for_tenant(id)`).
+
 ## Single-database scoping
 
 laravel-rust has no global scopes, so the scope is an explicit entry point:
