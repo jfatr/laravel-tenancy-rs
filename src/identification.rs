@@ -241,7 +241,12 @@ fn payload_with(
         }
         Identification::Subdomain => {
             let host = request.host().to_ascii_lowercase();
-            subdomain_of(&host, &central()).map(|subdomain| Payload::Domain(subdomain.to_owned()))
+            let domains = central();
+            // A central domain under another one (`app.support.test`) is never a tenant's.
+            if domains.contains(&host) {
+                return Ok(None);
+            }
+            subdomain_of(&host, &domains).map(|subdomain| Payload::Domain(subdomain.to_owned()))
         }
         Identification::DomainOrSubdomain => from_host(request.host().to_ascii_lowercase()),
         Identification::OriginHeader => request
@@ -344,6 +349,11 @@ async fn resolve_configured(
             return lookup(payload, model, config, false).await;
         }
         Payload::Domain(domain) => domain_cache_key(domain),
+        // The lookup by key ignores surrounding whitespace, so every spelling shares one entry: a
+        // client can't fill the cache with copies of a tenant.
+        Payload::Key(key) if config.tenant_column.is_none() => {
+            format!("_tenancy_resolver:key:{}", key.trim())
+        }
         Payload::Key(key) => format!("_tenancy_resolver:key:{key}"),
     };
     // A different model using the same payload must miss this entry.

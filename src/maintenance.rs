@@ -27,7 +27,7 @@ pub struct MaintenanceMode {
     pub retry: Option<u64>,
     /// `Refresh` seconds.
     pub refresh: Option<u64>,
-    /// Visiting `/{secret}` sets a cookie that bypasses maintenance mode.
+    /// Visiting `/{secret}` sets a cookie that bypasses maintenance mode. An empty secret is none.
     pub secret: Option<String>,
     /// Response status, `503` by default.
     pub status: Option<u16>,
@@ -102,7 +102,8 @@ impl Middleware for CheckTenantForMaintenanceMode {
             return Ok(next.run(request).await);
         };
         let path = request.path().to_owned();
-        if let Some(secret) = &mode.secret {
+        // An empty secret would match `/` and let every visitor through.
+        if let Some(secret) = mode.secret.as_deref().filter(|secret| !secret.is_empty()) {
             if path.trim_start_matches('/') == secret {
                 let value = laravel::crypt::encrypt_string(&bypass_value(&tenant.id, secret))?;
                 return Ok(Response::new(Redirect::to("/")).with_cookie((BYPASS_COOKIE, value)));

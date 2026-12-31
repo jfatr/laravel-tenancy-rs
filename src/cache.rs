@@ -31,7 +31,9 @@ const PREFIX: &str = "tenancy.cache_prefix";
 /// Prefixes cache keys with the current tenant (`tenancy.cache.prefix`).
 #[derive(Debug, Clone)]
 pub struct CacheTenancyBootstrapper {
-    /// The prefix format; `%tenant%` becomes the tenant's key.
+    /// The prefix format; `%tenant%` becomes the tenant's key. In the key, the character that
+    /// follows `%tenant%` and `%` are percent-encoded, so no tenant's prefix begins with
+    /// another's: with the default format, the tenant `a_b` gets `tenant_a%5Fb_`.
     pub prefix: String,
 }
 
@@ -55,7 +57,7 @@ impl TenancyBootstrapper for CacheTenancyBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            crate::state::set(PREFIX, self.prefix.replace("%tenant%", &tenant.id));
+            crate::state::set(PREFIX, tenant_prefix(&self.prefix, &tenant.id));
             Ok(())
         })
     }
@@ -66,6 +68,26 @@ impl TenancyBootstrapper for CacheTenancyBootstrapper {
             Ok(())
         })
     }
+}
+
+/// `format` for the tenant with key `id`. Without the encoding, the tenant `a`'s cache key `b_x`
+/// would be the tenant `a_b`'s `x`.
+fn tenant_prefix(format: &str, id: &str) -> String {
+    use std::fmt::Write as _;
+    let separator = format
+        .split_once("%tenant%")
+        .and_then(|(_, rest)| rest.chars().next());
+    let mut key = String::with_capacity(id.len());
+    for character in id.chars() {
+        if separator.is_some() && (character == '%' || Some(character) == separator) {
+            for byte in character.encode_utf8(&mut [0; 4]).bytes() {
+                let _ = write!(key, "%{byte:02X}");
+            }
+        } else {
+            key.push(character);
+        }
+    }
+    format.replace("%tenant%", &key)
 }
 
 tokio::task_local! {
@@ -312,5 +334,26 @@ pub fn redis_key(key: &str) -> String {
     match laravel::context::Context::current().and_then(|_| crate::state::read::<RedisState>()) {
         Some(state) => format!("{}{key}", state.prefix),
         None => key.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tenant_prefix;
+
+    #[test]
+    fn no_tenants_prefix_begins_with_anothers() {
+        let format = "tenant_%tenant%_";
+        let uuid = "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69";
+        assert_eq!(tenant_prefix(format, uuid), format!("tenant_{uuid}_"));
+        let ids = ["a", "a_", "a_b", "a%5Fb", "a%255Fb", "a__b", "_a", "_"];
+        for (at, one) in ids.iter().enumerate() {
+            for other in &ids[at + 1..] {
+                let (one, other) = (tenant_prefix(format, one), tenant_prefix(format, other));
+                assert!(!one.starts_with(&other), "{one} {other}");
+                assert!(!other.starts_with(&one), "{one} {other}");
+            }
+        }
+        assert_eq!(tenant_prefix("%tenant%", "a_b"), "a_b");
     }
 }
