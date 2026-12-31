@@ -207,11 +207,12 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
     Ok(())
 }
 
-/// The tenant as stored now, so later steps see credentials written by `CreateDatabase`.
+/// The tenant as the central writer stores it now, so later steps see the database name and
+/// credentials `CreateDatabase` wrote even when a read replica lags behind.
 pub(crate) async fn refreshed(tenant: &CurrentTenant) -> laravel::Result<CurrentTenant> {
     Ok(TenancyConfig::current()
         .model
-        .find(tenant.id.clone())
+        .find_fresh(tenant.id.clone())
         .await?
         .unwrap_or_else(|| tenant.clone()))
 }
