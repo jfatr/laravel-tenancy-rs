@@ -210,7 +210,7 @@ where
     M: BelongsToTenant,
     T: laravel::model::ComparableTo<T> + Send + Sync + 'static,
 {
-    Ok(M::scoped().filter(column.eq(value)).count().await? == 0)
+    Ok(!scoped_exists(column, value).await?)
 }
 
 /// Whether a row of the current tenant has `value` in `column` — the scoped `exists` rule.
@@ -222,5 +222,5 @@ where
     M: BelongsToTenant,
     T: laravel::model::ComparableTo<T> + Send + Sync + 'static,
 {
-    Ok(M::scoped().filter(column.eq(value)).count().await? > 0)
+    M::scoped().filter(column.eq(value)).exists().await
 }
