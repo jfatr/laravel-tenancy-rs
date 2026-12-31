@@ -101,15 +101,20 @@ impl CreatedDatabases {
     /// Remove and return the entries recorded at or after `mark`.
     fn take_since(&self, mark: u64) -> Vec<(u64, CurrentTenant)> {
         let mut tenants = self.0.lock().unwrap();
-        let (taken, kept) = std::mem::take(&mut *tenants)
-            .into_iter()
-            .partition(|(sequence, _)| *sequence >= mark);
-        *tenants = kept;
+        let start = tenants.partition_point(|(sequence, _)| *sequence < mark);
+        if start == 0 {
+            return std::mem::take(&mut *tenants);
+        }
+        let taken = tenants.split_off(start);
+        tenants.shrink_to(start.saturating_mul(2));
         taken
     }
 
     /// Put back entries whose database could not be dropped, so a later call retries them.
     fn restore(&self, entries: Vec<(u64, CurrentTenant)>) {
+        if entries.is_empty() {
+            return;
+        }
         let mut tenants = self.0.lock().unwrap();
         for entry in entries {
             if !tenants.iter().any(|(_, known)| known.id == entry.1.id) {

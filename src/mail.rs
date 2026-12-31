@@ -455,15 +455,16 @@ impl Transport for TenantTransportDriver {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
         let settings = settings_for(email).await?.ok_or(Error::MailNotConfigured)?;
         let sent = self.mailer.transport.send(&settings, email).await;
-        match (sent, pinned_elsewhere(email)) {
-            (Err(error), Some(tenant)) => {
+        sent.map_err(|error| {
+            if let Some(tenant) = pinned_elsewhere(email) {
                 log_for(&tenant, &error);
                 // A stand-in with the same status, so the error handler's status filter still
                 // applies; the error itself, type and text, stays out of the current context.
-                Err(laravel::Error::new(error.status(), PinnedElsewhere))
+                laravel::Error::new(error.status(), PinnedElsewhere)
+            } else {
+                error
             }
-            (sent, _) => sent,
-        }
+        })
     }
 }
 
