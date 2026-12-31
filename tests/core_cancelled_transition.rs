@@ -32,7 +32,10 @@ struct Slow;
 impl TenancyBootstrapper for Slow {
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            assert!(!hangs(&format!("panic:{}", tenant.id)), "bootstrap panicked");
+            assert!(
+                !hangs(&format!("panic:{}", tenant.id)),
+                "bootstrap panicked"
+            );
             if hangs(&format!("boot:{}", tenant.id)) {
                 std::future::pending::<()>().await;
             }
