@@ -688,7 +688,12 @@ impl Writer {
         match message {
             Message::Line { tenant, date, line } => {
                 let result = self.write(&tenant, date, &line);
-                let _ = self.report(&tenant, "line couldn't be written", result);
+                let _ = Self::report(
+                    &mut self.failed,
+                    &tenant,
+                    "line couldn't be written",
+                    result,
+                );
             }
             Message::Flush(done) => {
                 let result = self.flush();
@@ -724,15 +729,20 @@ impl Writer {
     /// Report a failed write or flush on stderr, since a logger can't report its own failures
     /// through `tracing`, and keep the first one for the next `Flush` reply. Failed lines are
     /// dropped rather than retried.
-    fn report(&mut self, tenant: &str, what: &str, result: io::Result<()>) -> io::Result<()> {
+    fn report(
+        failed: &mut Option<io::Error>,
+        tenant: &str,
+        what: &str,
+        result: io::Result<()>,
+    ) -> io::Result<()> {
         if let Err(error) = &result {
             eprintln!("tenant {tenant}'s log {what}: {error}");
         }
         match result {
-            Err(error) if self.failed.is_none() => {
+            Err(error) if failed.is_none() => {
                 // `Flush` answers with the original, which keeps the OS error code.
                 let copy = copy(&error);
-                self.failed = Some(error);
+                *failed = Some(error);
                 Err(copy)
             }
             result => result,
@@ -783,20 +793,26 @@ impl Writer {
     fn close(&mut self, tenant: &str) {
         if let Some(mut open) = self.open.remove(tenant) {
             let result = open.file.flush();
-            let _ = self.report(tenant, "lines couldn't be written", result);
+            let _ = Self::report(
+                &mut self.failed,
+                tenant,
+                "lines couldn't be written",
+                result,
+            );
         }
     }
 
     /// Flush every open file, returning the first error.
     fn flush(&mut self) -> io::Result<()> {
-        let results: Vec<_> = self
-            .open
-            .iter_mut()
-            .map(|(tenant, open)| (tenant.clone(), open.file.flush()))
-            .collect();
         let mut first = None;
-        for (tenant, result) in results {
-            if let Err(error) = self.report(&tenant, "lines couldn't be written", result) {
+        for (tenant, open) in &mut self.open {
+            let result = open.file.flush();
+            if let Err(error) = Self::report(
+                &mut self.failed,
+                tenant,
+                "lines couldn't be written",
+                result,
+            ) {
                 first.get_or_insert(error);
             }
         }
