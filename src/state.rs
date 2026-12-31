@@ -17,7 +17,15 @@ pub(crate) fn all() -> Map<String, Value> {
 
 /// Deserialize just the fields a bootstrapper needs from the same snapshot used by `all`.
 pub(crate) fn read<T: DeserializeOwned>() -> Option<T> {
+    if let Some(state) = crate::tenancy::left_over_state() {
+        return T::deserialize(Value::Object(state)).ok();
+    }
     crate::tenancy::adopt();
+    raw()
+}
+
+/// [`read`] of the context's own state, without adopting the process tenant.
+pub(crate) fn raw<T: DeserializeOwned>() -> Option<T> {
     context::get_hidden(STATE)
 }
 
