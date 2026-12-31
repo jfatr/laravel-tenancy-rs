@@ -32,7 +32,7 @@
 //! whether it is a URI depends on the database manager's base path, which can't be read. Under a
 //! non-empty base path such a name is a file on disk, and it stays out of the cap too.
 
-use super::config::{connection_fingerprint, in_memory_sqlite, source_text};
+use super::config::{fingerprint_with_source, in_memory_sqlite, source_text};
 use laravel::{
     config::{Config, database::ConnectionConfig},
     context::Context,
@@ -58,7 +58,6 @@ pub struct TenantConnectionEvicted {
 
 struct Entry {
     fingerprint: u64,
-    source: String,
     config: ConnectionConfig,
     /// Whether the connection is registered with the database manager.
     open: bool,
@@ -73,10 +72,17 @@ struct Entry {
     pinned: bool,
 }
 
+impl Entry {
+    fn counted(&self) -> bool {
+        self.open && !self.pinned
+    }
+}
+
 /// The tenant connections of one application's database manager.
 struct Registry {
     manager: Weak<DatabaseManager>,
     entries: HashMap<String, Entry>,
+    open_count: usize,
     clock: u64,
     /// Evictions made outside the application's context, announced by its next registration
     /// or lease.
@@ -95,35 +101,31 @@ impl Registry {
         let Some(cap) = cap else {
             return Vec::new();
         };
-        let counted = |entries: &HashMap<String, Entry>| {
-            entries
-                .values()
-                .filter(|entry| entry.open && !entry.pinned)
-                .count()
-        };
-        if counted(&self.entries) <= cap {
+        if self.open_count <= cap {
             return Vec::new();
         }
         // Connections removed behind the registry's back (`DB::purge`) aren't open anymore.
         let registered = manager.connection_names();
         for (name, entry) in &mut self.entries {
-            entry.open = entry.open && registered.contains(name);
+            if entry.open && registered.binary_search(name).is_err() {
+                self.open_count -= usize::from(entry.counted());
+                entry.open = false;
+            }
         }
         let mut idle: Vec<(u64, String)> = self
             .entries
             .iter()
-            .filter(|(name, entry)| {
-                entry.open && !entry.pinned && entry.leases == 0 && name.as_str() != keep
-            })
+            .filter(|(name, entry)| entry.counted() && entry.leases == 0 && name.as_str() != keep)
             .map(|(name, entry)| (entry.last_used, name.clone()))
             .collect();
         idle.sort_unstable();
-        let excess = counted(&self.entries).saturating_sub(cap);
+        let excess = self.open_count.saturating_sub(cap);
         let mut evicted = Vec::new();
         for (_, name) in idle.into_iter().take(excess) {
             manager.remove_connection(&name);
             if let Some(entry) = self.entries.get_mut(&name) {
                 entry.open = false;
+                self.open_count -= 1;
             }
             evicted.push(name);
         }
@@ -153,6 +155,7 @@ fn registry<'a>(
     let registry = registries.entry(key).or_insert_with(|| Registry {
         manager: Arc::downgrade(manager),
         entries: HashMap::new(),
+        open_count: 0,
         clock: 0,
         pending: Vec::new(),
     });
@@ -160,6 +163,7 @@ fn registry<'a>(
         *registry = Registry {
             manager: Arc::downgrade(manager),
             entries: HashMap::new(),
+            open_count: 0,
             clock: 0,
             pending: Vec::new(),
         };
@@ -172,7 +176,7 @@ fn manager() -> Arc<DatabaseManager> {
 }
 
 fn cap() -> Option<usize> {
-    crate::TenancyConfig::current()
+    crate::TenancyConfig::for_app(&laravel::config())
         .database
         .max_open_connections
 }
@@ -202,8 +206,8 @@ fn announce(evicted: Vec<String>) {
 pub fn register_connection(name: &str, config: ConnectionConfig) {
     let manager = manager();
     let cap = cap();
-    let fingerprint = connection_fingerprint(&config);
     let source = source_text(&config);
+    let fingerprint = fingerprint_with_source(&config, &source);
     let pinned = in_memory_sqlite(&config.source);
     let evicted = {
         let mut registries = lock();
@@ -211,9 +215,11 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
         let now = registry.tick();
         let exists = manager.configuration(name).is_ok();
         let previous = registry.entries.remove(name);
+        registry.open_count -= usize::from(previous.as_ref().is_some_and(Entry::counted));
         let keep = exists
             && previous.as_ref().is_some_and(|previous| {
-                previous.fingerprint == fingerprint || (pinned && previous.source == source)
+                previous.fingerprint == fingerprint
+                    || (pinned && source_text(&previous.config) == source)
             });
         let entry = match previous {
             Some(mut previous) if keep => {
@@ -229,7 +235,6 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
                     previous.map_or((0, now), |previous| (previous.leases, previous.generation));
                 Entry {
                     fingerprint,
-                    source,
                     config,
                     open: true,
                     leases,
@@ -239,6 +244,7 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
                 }
             }
         };
+        registry.open_count += usize::from(entry.counted());
         registry.entries.insert(name.to_owned(), entry);
         // The connection being registered is about to be used: never make room with it.
         let mut evicted = std::mem::take(&mut registry.pending);
@@ -252,7 +258,10 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
 pub(crate) fn forget_connection(name: &str) {
     let manager = manager();
     let mut registries = lock();
-    registry(&mut registries, &manager).entries.remove(name);
+    let registry = registry(&mut registries, &manager);
+    if let Some(entry) = registry.entries.remove(name) {
+        registry.open_count -= usize::from(entry.counted());
+    }
 }
 
 /// Keeps a registered tenant connection open: the cap never evicts a connection while a lease
@@ -336,6 +345,7 @@ pub fn lease_connection(name: &str) -> Option<ConnectionLease> {
         entry.last_used = now;
         if !entry.open || manager.configuration(name).is_err() {
             manager.add_connection(name.to_owned(), entry.config.clone());
+            registry.open_count += usize::from(!entry.open && !entry.pinned);
             entry.open = true;
         }
         let generation = entry.generation;

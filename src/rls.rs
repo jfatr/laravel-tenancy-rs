@@ -851,25 +851,27 @@ impl PostgresRlsBootstrapper {
     pub const NAME: &'static str = "postgres_rls";
 
     fn connection_config(tenant: &CurrentTenant) -> laravel::Result<ConnectionConfig> {
-        let config = TenancyConfig::current();
+        let app = laravel::config();
+        let config = TenancyConfig::for_app(&app);
         let central =
             laravel::db::manager().configuration(&config.database.central_connection_name())?;
-        let (Some(username), Some(password)) =
-            (config.rls.username.clone(), config.rls.password.clone())
-        else {
+        let (Some(username), Some(password)) = (
+            config.rls.username.as_deref(),
+            config.rls.password.as_deref(),
+        ) else {
             return Err(
                 Error::Unsupported("tenancy RLS user credentials are not configured").into(),
             );
         };
-        let variable = config.rls.session_variable.clone();
-        validate_variable(&variable)?;
-        database::validate_parameter(&username, database::ALLOWED_PARAMETER_CHARACTERS)?;
-        database::validate_parameter(&password, database::ALLOWED_PASSWORD_CHARACTERS)?;
+        let variable = &config.rls.session_variable;
+        validate_variable(variable)?;
+        database::validate_parameter(username, database::ALLOWED_PARAMETER_CHARACTERS)?;
+        database::validate_parameter(password, database::ALLOWED_PASSWORD_CHARACTERS)?;
         if database::driver_of(&central) != laravel::db::Driver::Postgres {
             return Err(Error::Unsupported("RLS needs a PostgreSQL connection").into());
         }
         // Same database, RLS role, no replicas (which would connect as the central role).
-        let connection = database::derive_connection(central, None, Some((&username, &password)))?;
+        let connection = database::derive_connection(central, None, Some((username, password)))?;
         Ok(connection.initialize(AssertSqlSafe(format!(
             "SET {variable} = {}",
             quote_literal(&tenant.id)

@@ -6,17 +6,29 @@ use laravel::{
     config::database::{ConnectionConfig, Host, Source},
     db::{Connection, Driver},
 };
-use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, fmt, fmt::Write as _, path::PathBuf, sync::Arc};
 
 /// FNV-1a over the parts, each followed by a separator: stable across runs and Rust versions.
-fn fnv<'a>(parts: impl IntoIterator<Item = &'a str>) -> u64 {
-    parts
-        .into_iter()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, part| {
-            part.bytes().chain([0xff]).fold(hash, |hash, byte| {
-                (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-            })
-        })
+struct Fingerprint(u64);
+
+impl Fingerprint {
+    fn byte(&mut self, byte: u8) {
+        self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+
+    fn part(&mut self, part: fmt::Arguments<'_>) {
+        let _ = self.write_fmt(part);
+        self.byte(0xff);
+    }
+}
+
+impl fmt::Write for Fingerprint {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        for byte in text.bytes() {
+            self.byte(byte);
+        }
+        Ok(())
+    }
 }
 
 /// A fingerprint of everything that decides where and how a connection connects: the source
@@ -26,13 +38,13 @@ fn fnv<'a>(parts: impl IntoIterator<Item = &'a str>) -> u64 {
 /// closure, so replacing one provider by another leaves the fingerprint unchanged.
 #[must_use]
 pub fn connection_fingerprint(config: &ConnectionConfig) -> u64 {
-    let source = source_text(config);
-    let init: Vec<&str> = config
-        .init_sql
-        .iter()
-        .map(laravel::db::SqlStr::as_str)
-        .collect();
-    let pool = format!(
+    fingerprint_with_source(config, &source_text(config))
+}
+
+pub(super) fn fingerprint_with_source(config: &ConnectionConfig, source: &str) -> u64 {
+    let mut hash = Fingerprint(0xcbf2_9ce4_8422_2325);
+    hash.part(format_args!("{source}"));
+    hash.part(format_args!(
         "{} {} {:?} {:?} {:?} {} password_provider={}",
         config.max_connections,
         config.time_precision,
@@ -41,32 +53,29 @@ pub fn connection_fingerprint(config: &ConnectionConfig) -> u64 {
         config.max_lifetime,
         config.sticky,
         config.password_provider.is_some(),
-    );
+    ));
+    for sql in &config.init_sql {
+        hash.part(format_args!("{}", sql.as_str()));
+    }
     // Hosts' Debug redacts URLs: hash their real text.
-    let hosts: Vec<String> = [("read", &config.read), ("write", &config.write)]
-        .into_iter()
-        .flat_map(|(role, endpoint)| {
-            endpoint.iter().flat_map(move |endpoint| {
-                endpoint.hosts.iter().map(move |host| match host {
-                    Host::Url(url) => format!("{role} url {url}"),
-                    Host::Address(address) => format!("{role} address {address}"),
-                })
-            })
-        })
-        .collect();
-    fnv([source.as_str(), pool.as_str()]
-        .into_iter()
-        .chain(init)
-        .chain(hosts.iter().map(String::as_str)))
+    for (role, endpoint) in [("read", &config.read), ("write", &config.write)] {
+        for host in endpoint.iter().flat_map(|endpoint| &endpoint.hosts) {
+            match host {
+                Host::Url(url) => hash.part(format_args!("{role} url {url}")),
+                Host::Address(address) => hash.part(format_args!("{role} address {address}")),
+            }
+        }
+    }
+    hash.0
 }
 
 /// The source's real text: the URL, or the typed options with their credentials.
-pub(super) fn source_text(config: &ConnectionConfig) -> String {
+pub(super) fn source_text(config: &ConnectionConfig) -> Cow<'_, str> {
     #[allow(unreachable_patterns)]
     match &config.source {
-        Source::Url(url) => url.clone(),
+        Source::Url(url) => Cow::Borrowed(url),
         #[cfg(feature = "database-sqlite")]
-        Source::Sqlite(options) => format!("{options:?}"),
+        Source::Sqlite(options) => format!("{options:?}").into(),
         // The options' Debug redacts the password and leaves fields out: list them all.
         #[cfg(feature = "database-postgres")]
         Source::Postgres(options) => format!(
@@ -84,7 +93,8 @@ pub(super) fn source_text(config: &ConnectionConfig) -> String {
             options.application_name,
             options.options,
             options.statement_cache_capacity,
-        ),
+        )
+        .into(),
         #[cfg(feature = "database-mysql")]
         Source::MySql(options) | Source::MariaDb(options) => format!(
             "{} {:?} {} {:?} {:?} {:?} {:?} {} {:?} {:?} {:?} {:?} {}",
@@ -106,8 +116,9 @@ pub(super) fn source_text(config: &ConnectionConfig) -> String {
             options.ssl_client_key,
             options.charset,
             options.statement_cache_capacity,
-        ),
-        other => format!("{other:?}"),
+        )
+        .into(),
+        other => format!("{other:?}").into(),
     }
 }
 
@@ -572,7 +583,9 @@ impl TenantDatabase {
     /// the tenant's [`connection_name`](Self::connection_name) is the central or the template
     /// connection's, which registering or purging it would replace or remove for every tenant.
     pub fn of(tenant: &CurrentTenant) -> laravel::Result<Self> {
-        let config = TenancyConfig::current().database;
+        let app = laravel::config();
+        let tenancy = TenancyConfig::for_app(&app);
+        let config = &tenancy.database;
         let connection = connection_name(&tenant.id);
         if connection == config.central_connection_name()
             || config.template_tenant_connection.as_ref() == Some(&connection)
@@ -599,11 +612,11 @@ impl TenantDatabase {
         let name = tenant
             .internal("db_name")
             .and_then(|value| value.as_str())
-            .map_or_else(|| generate_name(&config, tenant, driver), str::to_owned);
+            .map_or_else(|| generate_name(config, tenant, driver), str::to_owned);
         let sqlite_path = config
             .sqlite_path
             .clone()
-            .unwrap_or_else(|| laravel::config().app.base_path.join("database"));
+            .unwrap_or_else(|| app.app.base_path.join("database"));
         Ok(Self {
             name,
             username: internal_string(tenant, "db_username"),
