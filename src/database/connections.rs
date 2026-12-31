@@ -176,7 +176,7 @@ fn manager() -> Arc<DatabaseManager> {
 }
 
 fn cap() -> Option<usize> {
-    crate::TenancyConfig::current()
+    crate::TenancyConfig::for_app(&laravel::config())
         .database
         .max_open_connections
 }

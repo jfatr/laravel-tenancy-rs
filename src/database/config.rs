@@ -581,7 +581,9 @@ impl TenantDatabase {
     /// # Errors
     /// Fails when the template connection doesn't exist or no manager handles its driver.
     pub fn of(tenant: &CurrentTenant) -> laravel::Result<Self> {
-        let config = TenancyConfig::current().database;
+        let app = laravel::config();
+        let tenancy = TenancyConfig::for_app(&app);
+        let config = &tenancy.database;
         let template = tenant
             .internal("db_connection")
             .and_then(|value| value.as_str())
@@ -598,11 +600,11 @@ impl TenantDatabase {
         let name = tenant
             .internal("db_name")
             .and_then(|value| value.as_str())
-            .map_or_else(|| generate_name(&config, tenant, driver), str::to_owned);
+            .map_or_else(|| generate_name(config, tenant, driver), str::to_owned);
         let sqlite_path = config
             .sqlite_path
             .clone()
-            .unwrap_or_else(|| laravel::config().app.base_path.join("database"));
+            .unwrap_or_else(|| app.app.base_path.join("database"));
         Ok(Self {
             name,
             username: internal_string(tenant, "db_username"),
