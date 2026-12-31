@@ -151,7 +151,8 @@ pub async fn tenants_of<M: SyncMaster>(global_id: &str) -> laravel::Result<Vec<T
 }
 
 async fn tenant(id: TenantId) -> laravel::Result<Option<CurrentTenant>> {
-    TenancyConfig::current().model.find(id).await
+    let model = TenancyConfig::for_app(&laravel::config()).model;
+    model.find(id).await
 }
 
 /// Write `central`'s state into one tenant's copy, creating it when missing.
@@ -282,17 +283,19 @@ pub async fn central_saved<M: SyncMaster>(central: &M) -> laravel::Result<()> {
 pub async fn tenant_saved<S: Syncable>(copy: &S) -> laravel::Result<()> {
     let origin = crate::tenant_id().ok_or(crate::Error::NotInitialized)?;
     let global_id = copy.global_id();
-    let central_global_id = global_id.clone();
-    let mut central = crate::central(async || {
-        S::Central::unscoped()
-            .filter(<S::Central as SyncMaster>::GLOBAL_ID.eq(central_global_id))
+    // One central block: leaving it reloads the tenant and runs its bootstrappers again.
+    let (central, tenants) = crate::central(async || {
+        let mut central = S::Central::unscoped()
+            .filter(<S::Central as SyncMaster>::GLOBAL_ID.eq(global_id.clone()))
             .first()
-            .await
+            .await?
+            .ok_or_else(|| laravel::abort(404))?;
+        without_events(copy.apply_to_central(&mut central)).await?;
+        let tenants = tenants_of::<S::Central>(&global_id).await?;
+        Ok::<_, laravel::Error>((central, tenants))
     })
-    .await??
-    .ok_or_else(|| laravel::abort(404))?;
-    crate::central(async || without_events(copy.apply_to_central(&mut central)).await).await??;
-    for tenant_id in tenants_of::<S::Central>(&global_id).await? {
+    .await??;
+    for tenant_id in tenants {
         if tenant_id == origin {
             continue;
         }
