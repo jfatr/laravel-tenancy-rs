@@ -1,6 +1,7 @@
 use crate::TenantId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use std::fmt;
 
 /// Prefix of internal tenant attributes, as stancl/tenancy's `HasInternalKeys::internalPrefix()`.
 pub const INTERNAL_PREFIX: &str = "tenancy_";
@@ -19,7 +20,10 @@ pub const INTERNAL_PREFIX: &str = "tenancy_";
 /// as [`mail`](crate::mail)) read it through that model. A copy built with [`new`](Self::new)
 /// (or `testing::fake_tenant`, or stored before the model was recorded) has no model and
 /// is taken as a row of [`TenancyConfig::model`](crate::TenancyConfig).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Its `Debug` output, and so that of the tenant events, hides the values the crate stores on the
+/// tenant (`tenancy_*` and the maintenance settings), such as its database password.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct CurrentTenant {
     /// The tenant's key.
     pub id: TenantId,
@@ -28,6 +32,54 @@ pub struct CurrentTenant {
     /// The type path of the tenant's model, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+}
+
+impl fmt::Debug for CurrentTenant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CurrentTenant")
+            .field("id", &self.id)
+            .field(
+                "attributes",
+                &Redacted {
+                    attributes: &self.attributes,
+                    data: true,
+                },
+            )
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+/// Tenant attributes whose crate-owned values are left out of `Debug` output, in the `data` column
+/// too when `data`.
+struct Redacted<'a> {
+    attributes: &'a Value,
+    data: bool,
+}
+
+impl fmt::Debug for Redacted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Value::Object(attributes) = self.attributes else {
+            return self.attributes.fmt(f);
+        };
+        let mut map = f.debug_map();
+        for (key, value) in attributes {
+            if key.starts_with(INTERNAL_PREFIX) || key == crate::maintenance::ATTRIBUTE {
+                map.entry(key, &format_args!("[redacted]"));
+            } else if self.data && key == "data" {
+                map.entry(
+                    key,
+                    &Self {
+                        attributes: value,
+                        data: false,
+                    },
+                );
+            } else {
+                map.entry(key, value);
+            }
+        }
+        map.finish()
+    }
 }
 
 impl CurrentTenant {
@@ -121,4 +173,30 @@ pub(crate) fn key_from_hex(hex: &str) -> Option<TenantId> {
         .collect::<Result<Vec<u8>, _>>()
         .ok()?;
     String::from_utf8(bytes).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_hides_the_values_the_crate_stores() {
+        let tenant = CurrentTenant::new(
+            "acme".into(),
+            serde_json::json!({
+                "tenancy_db_password": "column-secret",
+                "data": {
+                    "name": "Acme",
+                    "tenancy_db_password": "data-secret",
+                    "maintenance_mode": { "secret": "bypass-secret" },
+                },
+            }),
+        );
+        let event = crate::TenancyInitialized { tenant };
+        for output in [format!("{event:?}"), format!("{event:#?}")] {
+            assert!(!output.contains("-secret"), "{output}");
+            assert!(output.contains("Acme"), "{output}");
+            assert!(output.contains("tenancy_db_password"), "{output}");
+        }
+    }
 }
