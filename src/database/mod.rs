@@ -21,6 +21,7 @@ pub use config::{
 pub use connections::{
     ConnectionLease, TenantConnectionEvicted, lease_connection, register_connection,
 };
+pub(crate) use managers::statement_with_password;
 pub use managers::{
     ALLOWED_PARAMETER_CHARACTERS, ALLOWED_PASSWORD_CHARACTERS, MySqlDatabaseManager,
     PermissionControlledMySqlDatabaseManager, PermissionControlledPostgresDatabaseManager,

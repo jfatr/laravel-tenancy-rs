@@ -568,9 +568,21 @@ impl TenantDatabase {
     /// `tenancy_db_username`, `tenancy_db_password`, `tenancy_db_connection`) and the configuration.
     ///
     /// # Errors
-    /// Fails when the template connection doesn't exist or no manager handles its driver.
+    /// Fails when the template connection doesn't exist or no manager handles its driver, and when
+    /// the tenant's [`connection_name`](Self::connection_name) is the central or the template
+    /// connection's, which registering or purging it would replace or remove for every tenant.
     pub fn of(tenant: &CurrentTenant) -> laravel::Result<Self> {
         let config = TenancyConfig::current().database;
+        let connection = connection_name(&tenant.id);
+        if connection == config.central_connection_name()
+            || config.template_tenant_connection.as_ref() == Some(&connection)
+        {
+            return Err(Error::InvalidDatabaseParameter(format!(
+                "tenant `{}`: `{connection}` is a connection of the application",
+                tenant.id
+            ))
+            .into());
+        }
         let template = tenant
             .internal("db_connection")
             .and_then(|value| value.as_str())
@@ -608,7 +620,7 @@ impl TenantDatabase {
     /// The name of the application connection registered for this tenant.
     #[must_use]
     pub fn connection_name(&self) -> String {
-        format!("tenant_{}", self.tenant.id)
+        connection_name(&self.tenant.id)
     }
 
     /// The configuration of the tenant's connection.
@@ -669,6 +681,10 @@ impl TenantDatabase {
     pub fn manages_users(&self) -> bool {
         self.manager.manages_users()
     }
+}
+
+fn connection_name(tenant: &str) -> String {
+    format!("tenant_{tenant}")
 }
 
 fn internal_string(tenant: &CurrentTenant, key: &str) -> Option<String> {

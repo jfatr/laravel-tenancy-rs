@@ -13,11 +13,11 @@ use laravel::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
+    fmt::{self, Write as _},
 };
 
-/// RLS settings (`tenancy.rls`).
-#[derive(Debug, Clone)]
+/// RLS settings (`tenancy.rls`). `Debug` redacts the password.
+#[derive(Clone)]
 pub struct RlsConfig {
     /// How policies are generated.
     pub manager: RlsManager,
@@ -50,6 +50,20 @@ impl Default for RlsConfig {
             force: true,
             shared_tables: Vec::new(),
         }
+    }
+}
+
+impl fmt::Debug for RlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RlsConfig")
+            .field("manager", &self.manager)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("session_variable", &self.session_variable)
+            .field("schema", &self.schema)
+            .field("force", &self.force)
+            .field("shared_tables", &self.shared_tables)
+            .finish()
     }
 }
 
@@ -603,6 +617,27 @@ async fn policy_names(
         .collect()
 }
 
+/// The tables of `schema` whose policies are in effect: with row-level security enabled, and forced
+/// when `force` is set.
+async fn secured_tables(
+    connection: &Connection,
+    schema: &str,
+    force: bool,
+) -> laravel::Result<BTreeSet<String>> {
+    let rows = connection
+        .query(
+            "SELECT c.relname AS name FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relrowsecurity AND (c.relforcerowsecurity OR NOT $2)",
+        )
+        .bind(schema.to_owned())
+        .bind(force)
+        .use_write_connection()
+        .select()
+        .await?;
+    rows.iter().map(|row| row.try_get("name")).collect()
+}
+
 /// What [`create_policies`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicyReport {
@@ -626,6 +661,7 @@ pub async fn create_policies(
     let tables: Vec<String> = policies.keys().cloned().collect();
     let schema = config.rls.schema.clone();
     let existing = policy_names(connection, &schema).await?;
+    let secured = secured_tables(connection, &schema, config.rls.force).await?;
     let mut report = Vec::new();
     for (table, policy) in &existing {
         if !policies.contains_key(table) {
@@ -648,8 +684,12 @@ pub async fn create_policies(
         {
             exec(connection, drop_policy(policy, &schema, &table)).await?;
         }
-        if current.is_none() || stale || force {
+        let create = current.is_none() || stale || force;
+        if create {
             exec(connection, statement).await?;
+        }
+        // A policy does nothing while row-level security is off, and the role gets its grants.
+        if create || !secured.contains(&table) {
             exec(
                 connection,
                 format!(
@@ -668,7 +708,11 @@ pub async fn create_policies(
                 )
                 .await?;
             }
+        }
+        if create {
             report.push(format!("Created policy {expected}."));
+        } else if !secured.contains(&table) {
+            report.push(format!("Enabled row-level security on {table}."));
         } else {
             report.push(format!("Table {table} already has an up to date policy."));
         }
@@ -713,9 +757,10 @@ pub async fn create_rls_user(
         .await?
         .is_empty();
     if !exists {
-        exec(
+        database::statement_with_password(
             connection,
             format!("CREATE USER \"{username}\" LOGIN PASSWORD '{password}'"),
+            &password,
         )
         .await?;
     }
