@@ -560,6 +560,19 @@ impl Visit for Fields {
 /// The JSON line of `event`. A `routed` line belongs to another tenant than the context's, so it
 /// carries none of the context's values.
 fn json_line(event: &Event<'_>, tenant: &str, time: String, routed: bool) -> String {
+    #[derive(serde::Serialize)]
+    struct Line<'a> {
+        time: String,
+        level: &'static str,
+        message: String,
+        target: &'a str,
+        tenant_id: &'a str,
+        #[serde(skip_serializing_if = "Map::is_empty")]
+        fields: Map<String, Value>,
+        #[serde(skip_serializing_if = "Map::is_empty")]
+        context: Map<String, Value>,
+    }
+
     let metadata = event.metadata();
     let mut fields = Fields::default();
     event.record(&mut fields);
@@ -571,23 +584,23 @@ fn json_line(event: &Event<'_>, tenant: &str, time: String, routed: bool) -> Str
         Level::ERROR => "error",
     };
 
-    let mut line = Map::new();
-    line.insert("time".into(), time.into());
-    line.insert("level".into(), level.into());
-    line.insert("message".into(), fields.message.unwrap_or_default().into());
-    line.insert("target".into(), metadata.target().into());
-    line.insert("tenant_id".into(), tenant.to_string().into());
-    if !fields.fields.is_empty() {
-        line.insert("fields".into(), fields.fields.into());
-    }
-    if !routed && Context::current().is_some() {
+    let context = if !routed && Context::current().is_some() {
         let mut values = context::all();
         values.remove(crate::tenancy::LOGGED_TENANT_ID);
-        if !values.is_empty() {
-            line.insert("context".into(), values.into());
-        }
-    }
-    let mut line = Value::Object(line).to_string();
+        values
+    } else {
+        Map::new()
+    };
+    let mut line = serde_json::to_string(&Line {
+        time,
+        level,
+        message: fields.message.unwrap_or_default(),
+        target: metadata.target(),
+        tenant_id: tenant,
+        fields: fields.fields,
+        context,
+    })
+    .expect("a tenant log line serializes");
     line.push('\n');
     line
 }
