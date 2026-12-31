@@ -30,13 +30,13 @@ mail-smtp = ["dep:lettre", "dep:futures-io", "tokio/net", "tokio/time"]
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.7", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 url = "2"
-lettre = { version = "0.11", optional = true, default-features = false, features = ["smtp-transport", "tokio1-rustls-tls"] }
+lettre = { version = "0.11.25", optional = true, default-features = false, features = ["smtp-transport", "tokio1-rustls-tls"] }
 futures-io = { version = "0.3", optional = true }
 
 [dev-dependencies]

@@ -12,7 +12,7 @@ use laravel::{
 use laravel_tenancy::{
     BelongsToTenant, Domain, InitializeTenancy, Payload, TenancyConfig, Tenant,
     TenantAwareStoreSettings, TenantId,
-    cache::CacheTenancyBootstrapper,
+    cache::{CacheTenancyBootstrapper, RedisTenancyBootstrapper, redis_key},
     maintenance::{CheckTenantForMaintenanceMode, MaintenanceMode, put_down},
     resolve,
     resource_syncing::{self, SyncMaster, Syncable},
@@ -103,7 +103,8 @@ async fn setup() -> laravel::Result<(TempDir, Application, Tenant, Tenant)> {
         .with_config(|config, _| {
             let mut tenancy = TenancyConfig::default()
                 .central_domains(["support.test", "app.support.test"])
-                .bootstrapper(CacheTenancyBootstrapper::default());
+                .bootstrapper(CacheTenancyBootstrapper::default())
+                .bootstrapper(RedisTenancyBootstrapper::default());
             tenancy.resolver_cache = Some(Duration::from_secs(60));
             config.set(tenancy);
             config.cache.add_store(
@@ -219,6 +220,9 @@ async fn a_tenants_cache_keys_never_reach_a_tenant_whose_key_begins_with_its_own
         })
         .await??;
         assert_eq!(seen, None);
+        let of_a = laravel_tenancy::run(&a, async || redis_key("b_role")).await?;
+        let of_a_b = laravel_tenancy::run(&a_b, async || redis_key("role")).await?;
+        assert_ne!(of_a, of_a_b);
         Ok(())
     })
     .await

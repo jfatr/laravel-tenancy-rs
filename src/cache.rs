@@ -286,7 +286,8 @@ const REDIS_PREFIX: &str = "tenancy.redis_prefix";
 /// connections have no prefix setting, so scoping only covers keys built through the helper.
 #[derive(Debug, Clone)]
 pub struct RedisTenancyBootstrapper {
-    /// The prefix format; `%tenant%` becomes the tenant's key.
+    /// The prefix format; `%tenant%` becomes the tenant's key, encoded as in
+    /// [`CacheTenancyBootstrapper::prefix`].
     pub prefix: String,
 }
 
@@ -310,7 +311,7 @@ impl TenancyBootstrapper for RedisTenancyBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            crate::state::set(REDIS_PREFIX, self.prefix.replace("%tenant%", &tenant.id));
+            crate::state::set(REDIS_PREFIX, tenant_prefix(&self.prefix, &tenant.id));
             Ok(())
         })
     }
