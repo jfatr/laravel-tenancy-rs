@@ -379,6 +379,22 @@ impl TenantDatabaseManager for SqliteDatabaseManager {
     }
 }
 
+/// Refuse a name PostgreSQL would cut to its first 63 bytes, which can be another tenant's name.
+fn postgres_length(name: &str) -> laravel::Result<()> {
+    if name.len() > 63 {
+        return Err(Error::InvalidDatabaseParameter(format!(
+            "`{name}` is longer than the 63 bytes PostgreSQL keeps of a name"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn postgres_name(database: &TenantDatabase) -> laravel::Result<()> {
+    validate_parameter(&database.name, ALLOWED_PARAMETER_CHARACTERS)?;
+    postgres_length(&database.name)
+}
+
 /// One PostgreSQL database per tenant, created from `template0`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PostgresDatabaseManager;
@@ -389,7 +405,7 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
         database: &'a TenantDatabase,
     ) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            validate_parameter(&database.name, ALLOWED_PARAMETER_CHARACTERS)?;
+            postgres_name(database)?;
             statement(
                 database,
                 format!(
@@ -406,7 +422,7 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
         database: &'a TenantDatabase,
     ) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            validate_parameter(&database.name, ALLOWED_PARAMETER_CHARACTERS)?;
+            postgres_name(database)?;
             database.purge();
             statement(database, format!("DROP DATABASE \"{}\"", database.name)).await
         })
@@ -427,6 +443,7 @@ impl TenantDatabaseManager for PostgresDatabaseManager {
         base: ConnectionConfig,
         database: &TenantDatabase,
     ) -> laravel::Result<ConnectionConfig> {
+        postgres_length(&database.name)?;
         with_database(base, database, None)
     }
 }
@@ -442,7 +459,7 @@ impl TenantDatabaseManager for PostgresSchemaManager {
         database: &'a TenantDatabase,
     ) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            validate_parameter(&database.name, ALLOWED_PARAMETER_CHARACTERS)?;
+            postgres_name(database)?;
             statement(database, format!("CREATE SCHEMA \"{}\"", database.name)).await
         })
     }
@@ -452,7 +469,7 @@ impl TenantDatabaseManager for PostgresSchemaManager {
         database: &'a TenantDatabase,
     ) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            validate_parameter(&database.name, ALLOWED_PARAMETER_CHARACTERS)?;
+            postgres_name(database)?;
             database.purge();
             statement(
                 database,
@@ -477,7 +494,7 @@ impl TenantDatabaseManager for PostgresSchemaManager {
         base: ConnectionConfig,
         database: &TenantDatabase,
     ) -> laravel::Result<ConnectionConfig> {
-        validate_parameter(&database.name, ALLOWED_PARAMETER_CHARACTERS)?;
+        postgres_name(database)?;
         Ok(
             derive_connection(base, None, None)?.initialize(AssertSqlSafe(format!(
                 "SET search_path TO \"{}\"",
@@ -597,6 +614,7 @@ impl TenantDatabaseManager for PermissionControlledPostgresDatabaseManager {
         database: &'a TenantDatabase,
     ) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
+            postgres_name(database)?;
             let (username, _) = credentials(database)?;
             database.purge();
             let admin = with_database(database.template_config.clone(), database, None)?;
@@ -623,6 +641,7 @@ impl TenantDatabaseManager for PermissionControlledPostgresDatabaseManager {
         base: ConnectionConfig,
         database: &TenantDatabase,
     ) -> laravel::Result<ConnectionConfig> {
+        postgres_length(&database.name)?;
         let credentials = credentials(database)?;
         with_database(base, database, Some(credentials))
     }
