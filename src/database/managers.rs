@@ -4,7 +4,7 @@ use super::TenantDatabase;
 use crate::{BoxFuture, Error};
 use laravel::{
     config::database::{ConnectionConfig, Source},
-    db::AssertSqlSafe,
+    db::{AssertSqlSafe, Connection},
 };
 use std::fmt::Write as _;
 
@@ -110,6 +110,9 @@ fn credentials(database: &TenantDatabase) -> laravel::Result<(&str, &str)> {
 
 /// Replace the database (path) and optionally the credentials of a server URL, dropping the
 /// query parameters that would override them (`dbname`, `database`, `user`, `password`).
+///
+/// The driver reads the database back exactly as given: a name built from a key such as
+/// `/../tenantacme` or `%61cme` must not become another tenant's.
 fn rewrite_url(
     url: &str,
     database: Option<&str>,
@@ -120,7 +123,22 @@ fn rewrite_url(
     })?;
     let mut overriding: Vec<&str> = Vec::new();
     if let Some(database) = database {
-        parsed.set_path(&format!("/{database}"));
+        // A URL has no way to write these as a name.
+        if ["", ".", ".."].contains(&database) {
+            return Err(Error::InvalidDatabaseParameter(format!(
+                "`{database}` can't name a database"
+            ))
+            .into());
+        }
+        let mut path = String::from("/");
+        for byte in database.bytes() {
+            if byte.is_ascii_alphanumeric() || b"_-.".contains(&byte) {
+                path.push(char::from(byte));
+            } else {
+                write!(path, "%{byte:02X}").ok();
+            }
+        }
+        parsed.set_path(&path);
         overriding.extend(["dbname", "database"]);
     }
     if let Some((username, password)) = credentials {
@@ -231,6 +249,21 @@ async fn statement(database: &TenantDatabase, sql: String) -> laravel::Result<()
         .query(AssertSqlSafe(sql))
         .unprepared()
         .await?;
+    Ok(())
+}
+
+/// Run a statement that spells out `password`, keeping it out of the error of a failed one, which
+/// quotes the SQL and ends up in logs.
+pub(crate) async fn statement_with_password(
+    connection: &Connection,
+    sql: String,
+    password: &str,
+) -> laravel::Result<()> {
+    connection
+        .query(AssertSqlSafe(sql))
+        .unprepared()
+        .await
+        .map_err(|error| laravel::Error::msg(error.to_string().replace(password, "<redacted>")))?;
     Ok(())
 }
 
@@ -527,16 +560,19 @@ impl TenantDatabaseManager for PermissionControlledPostgresDatabaseManager {
             PostgresDatabaseManager.create_database(database).await?;
             let (username, password) = credentials(database)?;
             if !self.user_exists(database).await? {
-                statement(
-                    database,
+                statement_with_password(
+                    &database.host()?,
                     format!("CREATE USER \"{username}\" LOGIN PASSWORD '{password}'"),
+                    password,
                 )
                 .await?;
             }
+            // PostgreSQL lets every role connect to a new database, other tenants' included.
             statement(
                 database,
                 format!(
-                    "GRANT CONNECT ON DATABASE \"{}\" TO \"{username}\"",
+                    "REVOKE CONNECT ON DATABASE \"{0}\" FROM PUBLIC; \
+                     GRANT CONNECT ON DATABASE \"{0}\" TO \"{username}\"",
                     database.name
                 ),
             )
@@ -660,17 +696,33 @@ impl TenantDatabaseManager for PermissionControlledMySqlDatabaseManager {
         Box::pin(async move {
             self.databases.create_database(database).await?;
             let (username, password) = credentials(database)?;
-            statement(
-                database,
+            statement_with_password(
+                &database.host()?,
                 format!("CREATE USER `{username}`@`%` IDENTIFIED BY '{password}'"),
+                password,
             )
             .await?;
+            // `_` is a wildcard in the name, which would match other tenants' databases, unless
+            // `partial_revokes` (MySQL 8.0.16) is on: then the whole name is literal.
+            let literal = database
+                .host()?
+                .query("SHOW VARIABLES LIKE 'partial_revokes'")
+                .select()
+                .await?
+                .first()
+                .map(|row| row.try_get::<String>("Value"))
+                .transpose()?
+                .is_some_and(|value| value == "ON");
+            let name = if literal {
+                database.name.clone()
+            } else {
+                database.name.replace('_', "\\_")
+            };
             statement(
                 database,
                 format!(
-                    "GRANT {} ON `{}`.* TO `{username}`@`%`",
-                    self.grants.join(", "),
-                    database.name
+                    "GRANT {} ON `{name}`.* TO `{username}`@`%`",
+                    self.grants.join(", ")
                 ),
             )
             .await
@@ -774,5 +826,27 @@ mod tests {
             .unwrap(),
             "mysql://u1:p1@db/tenant1"
         );
+    }
+
+    #[test]
+    fn urls_keep_the_database_name_as_it_is() {
+        let path = |name: &str| {
+            let url = rewrite_url("postgres://db/central", Some(name), None)?;
+            Ok::<_, laravel::Error>(url.trim_start_matches("postgres://db").to_owned())
+        };
+        for (name, expected) in [
+            ("tenant/../tenantacme", "/tenant%2F..%2Ftenantacme"),
+            ("tenant%61cme", "/tenant%2561cme"),
+            ("tenantac\tme", "/tenantac%09me"),
+            ("//acme", "/%2F%2Facme"),
+            ("a?dbname=b#c", "/a%3Fdbname%3Db%23c"),
+            ("tenant_1-a.b", "/tenant_1-a.b"),
+        ] {
+            assert_eq!(path(name).unwrap(), expected, "{name:?}");
+        }
+        // The driver would connect to its default database.
+        for name in ["", ".", ".."] {
+            assert!(path(name).is_err(), "{name:?}");
+        }
     }
 }
