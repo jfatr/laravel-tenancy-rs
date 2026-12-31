@@ -278,8 +278,9 @@ pub async fn central_saved<M: SyncMaster>(central: &M) -> laravel::Result<()> {
 /// it in the tenant's context after saving the copy.
 ///
 /// # Errors
-/// Returns [`Error::NotInitialized`](crate::Error::NotInitialized) in the central context, and
-/// database and listener errors.
+/// Returns [`Error::NotInitialized`](crate::Error::NotInitialized) in the central context, `404`
+/// when there is no central resource or it isn't [attached](attach) to this tenant, and database
+/// and listener errors.
 pub async fn tenant_saved<S: Syncable>(copy: &S) -> laravel::Result<()> {
     let origin = crate::tenant_id().ok_or(crate::Error::NotInitialized)?;
     let global_id = copy.global_id();
@@ -290,8 +291,13 @@ pub async fn tenant_saved<S: Syncable>(copy: &S) -> laravel::Result<()> {
             .first()
             .await?
             .ok_or_else(|| laravel::abort(404))?;
-        without_events(copy.apply_to_central(&mut central)).await?;
+        // The pivot says who shares the resource: a global id alone, which a tenant may have
+        // chosen, must not reach the central row and the other tenants' copies.
         let tenants = tenants_of::<S::Central>(&global_id).await?;
+        if !tenants.contains(&origin) {
+            return Err(laravel::abort(404));
+        }
+        without_events(copy.apply_to_central(&mut central)).await?;
         Ok::<_, laravel::Error>((central, tenants))
     })
     .await??;
