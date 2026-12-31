@@ -239,19 +239,21 @@ fn is_current(id: &str, model: Option<&str>) -> bool {
 /// [`CurrentTenant::new`], and a labelled one, or the other way round), a key alone can't tell two
 /// models' rows apart either, so again only the very copy is unchanged.
 fn is_unchanged(tenant: &CurrentTenant) -> bool {
-    let model = tenant.model();
-    let Some(stored) = stored() else {
+    // The key and model settle almost every call; the attributes are read only when they don't.
+    let Some(current) = stored_identity() else {
         return false;
     };
-    if stored.model().is_some() != model.is_some() {
-        return stored.same_copy(tenant);
+    if current.id != tenant.id {
+        return false;
     }
-    (stored.id == tenant.id && models_match(stored.model(), model))
-        || model.is_some_and(|model| {
-            TenantModelHandle::is_ambiguous(model)
-                && stored.model() == Some(model)
-                && stored == *tenant
-        })
+    let (current, model) = (current.model.as_deref(), tenant.model());
+    if current.is_some() == model.is_some() && models_match(current, model) {
+        return true;
+    }
+    if current.is_some() && model.is_some() && current != model {
+        return false;
+    }
+    stored().is_some_and(|stored| stored.same_copy(tenant))
 }
 
 fn clear() {
@@ -686,13 +688,7 @@ pub(crate) async fn end_context() -> laravel::Result<()> {
     keep(&mut first, Box::pin(revert_bootstrappers(&tenant)).await);
     keep(
         &mut first,
-        Box::pin(scoped(
-            TenancyEnded {
-                tenant: tenant.clone(),
-            }
-            .dispatch(),
-        ))
-        .await,
+        Box::pin(scoped(TenancyEnded { tenant }.dispatch())).await,
     );
     clear();
     first.map_or(Ok(()), Err)
