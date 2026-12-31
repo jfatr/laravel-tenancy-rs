@@ -114,7 +114,20 @@ impl TenancyBootstrapper for FilesystemTenancyBootstrapper {
 /// Panics outside the application.
 #[must_use]
 pub fn suffix() -> Option<String> {
-    crate::state::get(SUFFIX)
+    state()?.suffix
+}
+
+/// The bootstrapper's state, read at once and without the other bootstrappers' values.
+#[derive(serde::Deserialize)]
+struct StorageState {
+    #[serde(rename = "tenancy.storage_suffix")]
+    suffix: Option<String>,
+    #[serde(rename = "tenancy.storage_disks", default)]
+    disks: Vec<String>,
+}
+
+fn state() -> Option<StorageState> {
+    crate::state::read()
 }
 
 /// A disk scoped to the current tenant: a local disk listed in the bootstrapper's `disks`,
@@ -127,9 +140,11 @@ pub fn suffix() -> Option<String> {
 /// # Panics
 /// Panics outside the application.
 pub fn disk(name: &str) -> laravel::Result<Disk> {
-    let scoped_disks: Vec<String> = crate::state::get(DISKS).unwrap_or_default();
-    match suffix() {
-        Some(suffix) if scoped_disks.iter().any(|disk| disk == name) => {
+    match state() {
+        Some(StorageState {
+            suffix: Some(suffix),
+            disks,
+        }) if disks.iter().any(|disk| disk == name) => {
             match laravel::config().filesystems.disks.get(name) {
                 Some(DiskConfig::Local(local)) => {
                     let mut scoped = LocalDisk::new(scoped_root(&local.root, &suffix));
@@ -144,11 +159,9 @@ pub fn disk(name: &str) -> laravel::Result<Disk> {
 }
 
 fn tenant_directory_name(tenant: &CurrentTenant) -> String {
-    format!(
-        "{}{}",
-        crate::TenancyConfig::current().storage_suffix_base,
-        tenant.id
-    )
+    let app = laravel::config();
+    let config = crate::TenancyConfig::for_app(&app);
+    format!("{}{}", config.storage_suffix_base, tenant.id)
 }
 
 fn storage_root() -> PathBuf {
