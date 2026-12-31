@@ -32,7 +32,7 @@
 //! whether it is a URI depends on the database manager's base path, which can't be read. Under a
 //! non-empty base path such a name is a file on disk, and it stays out of the cap too.
 
-use super::config::{connection_fingerprint, in_memory_sqlite, source_text};
+use super::config::{fingerprint_with_source, in_memory_sqlite, source_text};
 use laravel::{
     config::{Config, database::ConnectionConfig},
     context::Context,
@@ -58,7 +58,6 @@ pub struct TenantConnectionEvicted {
 
 struct Entry {
     fingerprint: u64,
-    source: String,
     config: ConnectionConfig,
     /// Whether the connection is registered with the database manager.
     open: bool,
@@ -207,8 +206,8 @@ fn announce(evicted: Vec<String>) {
 pub fn register_connection(name: &str, config: ConnectionConfig) {
     let manager = manager();
     let cap = cap();
-    let fingerprint = connection_fingerprint(&config);
     let source = source_text(&config);
+    let fingerprint = fingerprint_with_source(&config, &source);
     let pinned = in_memory_sqlite(&config.source);
     let evicted = {
         let mut registries = lock();
@@ -219,7 +218,8 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
         registry.open_count -= usize::from(previous.as_ref().is_some_and(Entry::counted));
         let keep = exists
             && previous.as_ref().is_some_and(|previous| {
-                previous.fingerprint == fingerprint || (pinned && previous.source == source)
+                previous.fingerprint == fingerprint
+                    || (pinned && source_text(&previous.config) == source)
             });
         let entry = match previous {
             Some(mut previous) if keep => {
@@ -235,7 +235,6 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
                     previous.map_or((0, now), |previous| (previous.leases, previous.generation));
                 Entry {
                     fingerprint,
-                    source,
                     config,
                     open: true,
                     leases,
