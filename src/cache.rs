@@ -20,7 +20,8 @@
 
 use crate::{BoxFuture, CurrentTenant, Error, TenancyBootstrapper};
 use laravel::cache::{Repository, Store};
-use serde_json::Value;
+use serde::{Serialize, Serializer};
+use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::future::ready;
 use std::time::Duration;
@@ -132,33 +133,43 @@ impl TenantAwareStore {
             None => Cow::Borrowed(key),
         }
     }
+}
 
-    /// Store raw JSON text as the JSON value it encodes, so the wrapped store holds the same
-    /// representation it would without the wrapper (numbers stay incrementable).
-    fn decode(value: &str) -> Value {
-        serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()))
-    }
+/// Raw JSON text, stored as the JSON value it encodes, so the wrapped store holds the same
+/// representation it would without the wrapper (numbers stay incrementable). The text is checked
+/// but never parsed into a tree. Text that isn't JSON is stored as a string.
+struct RawJson<T>(T);
 
-    fn encode(value: &Value) -> String {
-        value.to_string()
+impl<T: AsRef<str>> Serialize for RawJson<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let text = self.0.as_ref();
+        match serde_json::from_str::<&RawValue>(text) {
+            Ok(value) => value.serialize(serializer),
+            Err(_) => serializer.serialize_str(text),
+        }
     }
+}
+
+/// The text of a value read from the wrapped store.
+fn text(value: Box<RawValue>) -> String {
+    Box::<str>::from(value).into()
 }
 
 impl Store for TenantAwareStore {
     async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
-        let value: Option<Value> = self.repository()?.get(&Self::key(key)).await?;
-        Ok(value.as_ref().map(Self::encode))
+        let value: Option<Box<RawValue>> = self.repository()?.get(&Self::key(key)).await?;
+        Ok(value.map(text))
     }
 
     async fn put(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<()> {
         self.repository()?
-            .put(&Self::key(key), Self::decode(&value), ttl)
+            .put(&Self::key(key), RawJson(value), ttl)
             .await
     }
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
         self.repository()?
-            .add(&Self::key(key), Self::decode(&value), ttl)
+            .add(&Self::key(key), RawJson(value), ttl)
             .await
     }
 
@@ -181,7 +192,7 @@ impl Store for TenantAwareStore {
             return Ok(Vec::new());
         }
         let repository = self.repository()?;
-        let values: Vec<Option<Value>> = match Self::active_prefix() {
+        let values: Vec<Option<Box<RawValue>>> = match Self::active_prefix() {
             Some(prefix) => {
                 repository
                     .many(keys.iter().map(|key| format!("{prefix}{key}")))
@@ -189,10 +200,7 @@ impl Store for TenantAwareStore {
             }
             None => repository.many(keys).await?,
         };
-        Ok(values
-            .iter()
-            .map(|value| value.as_ref().map(Self::encode))
-            .collect())
+        Ok(values.into_iter().map(|value| value.map(text)).collect())
     }
 
     async fn put_many(&self, values: Vec<(String, String)>, ttl: Duration) -> laravel::Result<()> {
@@ -205,7 +213,7 @@ impl Store for TenantAwareStore {
                 Some(prefix) => format!("{prefix}{key}"),
                 None => key,
             };
-            (key, Self::decode(&value))
+            (key, RawJson(value))
         });
         self.repository()?.put_many(scoped, ttl).await
     }
