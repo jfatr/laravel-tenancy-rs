@@ -16,13 +16,34 @@ a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.7", features = ["database-postgres"] }
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.8", default-features = false, features = ["database-postgres"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.9", default-features = false, features = ["database-postgres"] }
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
 uses (`database-sqlite`, `database-postgres`, `database-mysql`), and `mail-smtp` to send tenants'
 mail over SMTP. `laravel-rust` is a caret
 dependency (`0.7`), so the crate combines with any 0.7.x application.
+
+## Upgrading from 0.8
+
+0.9.0 fixes ways for a tenant to reach other tenants' data; see [CHANGELOG.md](CHANGELOG.md). An
+existing installation also needs these steps:
+
+- **MySQL, a user per tenant**: unless `partial_revokes` is on, revoke each user's grant and grant it
+  again with every `_` of the database name written `\_`.
+- **PostgreSQL, a user per tenant**: run `REVOKE CONNECT ON DATABASE "<name>" FROM PUBLIC` on each
+  tenant database, and consider it for the central one. Grant `CONNECT` to other roles that need it.
+- **PostgreSQL names over 63 bytes**: PostgreSQL cut them. Set the tenant's `tenancy_db_name` to the
+  name the database really has, once you know no other tenant shares it.
+- **Row-level security**: run `tenants:rls` again.
+- **Cache and Redis**: tenants whose key has `%` or the character after `%tenant%` in the prefix (`_`
+  by default) get a new prefix. Cached values are computed again; rename Redis keys you keep.
+- **Resource syncing**: `attach` each central resource to the tenants that share it. A tenant's copy
+  with a new global id can create its central resource with `Syncable::create_central`.
+
+Validate the tenant keys users choose (letters, digits, `-` and `_`, short enough for the database
+name), and never fill a tenant's `data` with unfiltered input: its `tenancy_*` keys choose the
+database and its credentials.
 
 ## Upgrading from 0.7
 
@@ -438,6 +459,8 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
   is active; `create_tenant_storage`, `delete_tenant_storage`, storage symlinks and the
   `tenant_asset` handler mirror v4.
 - Redis: `cache::redis_key(key)` prefixes keys with `RedisTenancyBootstrapper`.
+- In both prefixes, `%` and the character after `%tenant%` are percent-encoded in the tenant's key,
+  so no tenant's prefix begins with another's.
 
 ## Logs
 
@@ -494,7 +517,9 @@ context, instrument it with `logs::span()`.
 - **Impersonation**: `impersonation::impersonate(tenant, user_id, redirect, remember)` and
   `make_response(token, ttl, &auth, &session, find_user)` on a tenant route.
 - **Resource syncing**: `resource_syncing::{SyncMaster, Syncable}` with `attach`, `detach`,
-  `central_saved`, `tenant_saved` and `central_deleted` over the `tenant_resources` pivot.
+  `central_saved`, `tenant_saved` and `central_deleted` over the `tenant_resources` pivot. A
+  tenant changes only the resources attached to it, and creates new ones when the application
+  implements `Syncable::create_central`.
 - **Events**: tenancy lifecycle, `TenantCreated/Updated/Deleted`, `DomainChanged`, database
   (`DatabaseCreated`, `DatabaseMigrated`, …), pending, maintenance, storage symlinks, syncing.
 
@@ -629,7 +654,7 @@ The `testing` feature adds `laravel_tenancy::testing`. Enable it in your tests o
 
 ```toml
 [dev-dependencies]
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.8", features = ["testing"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.9", features = ["testing"] }
 ```
 
 `refresh_database` rolls back each test's writes on the central database. A tenant database is a

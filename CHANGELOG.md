@@ -2,6 +2,63 @@
 
 ## Unreleased
 
+## 0.9.0
+
+Upgrade from any earlier version: 0.8.0 and older let a tenant reach other tenants' data in the ways
+listed under Security. The README's "Upgrading from 0.8" has the steps an installation needs.
+
+### Security
+
+- A streamed response, and a task a request left running, kept no tenant once the identification
+  middleware ended: `scoped()` read every tenant's rows. They now stay the tenant's.
+- `resource_syncing::tenant_saved` let a tenant overwrite the central resource, and every other
+  tenant's copy, by saving a copy with its global id. See Breaking.
+- With a PostgreSQL or MySQL URL connection, a tenant key such as `/../tenantacme` or `%61cme` opened
+  another tenant's database. The name now reaches the driver exactly as it is.
+- The MySQL user of a tenant whose key has `_`, a wildcard in `GRANT`, had rights on other tenants'
+  databases.
+- The PostgreSQL user of a tenant could connect to every tenant's database.
+- PostgreSQL cuts names to 63 bytes, so two long keys shared a database or schema, and deleting one
+  tenant dropped the other's. See Breaking.
+- `tenants:rls` reported a table as up to date while its row-level security was off or not forced.
+- A tenant's key could replace the central or template connection.
+- Cache and Redis keys of the tenant `a` could be those of the tenant `a_b`. See Breaking.
+- A central domain under another central one could be taken by a tenant's subdomain.
+- An empty maintenance secret let every visitor in.
+- Spellings of a tenant key with surrounding whitespace each filled an entry of the resolver cache.
+- A failed `CREATE USER` left the password in the error, and `Debug` of `RlsConfig`,
+  `CurrentTenant` and the tenant events printed passwords and other crate-owned values.
+- `mail::Smtp` refuses hosts in `192.0.0.0/24`.
+
+### Breaking
+
+- `resource_syncing::tenant_saved` fails with `404` when the central resource exists and isn't
+  attached to the tenant.
+- PostgreSQL database and schema names longer than 63 bytes are refused.
+- In the cache and Redis prefixes, `%` and the character that follows `%tenant%` (`_` by default) are
+  percent-encoded in the tenant's key. Keys without them, such as UUIDs, keep their prefix.
+- New tenant databases of the permission-controlled PostgreSQL manager revoke `CONNECT` from `PUBLIC`.
+- `Debug` of `CurrentTenant` replaces crate-owned values with `[redacted]`, and the error of a failed
+  `CREATE USER` can't be downcast to the database error.
+
+### Added
+
+- `Syncable::create_central`: a copy a tenant creates with a new global id creates its central
+  resource and attaches it, as stancl/tenancy does. By default it still fails with `404`.
+
+### Fixed
+
+- `pull_pending` reads the pool from the writer and never retries a tenant another worker claimed.
+- The steps of a creation pipeline read the tenant from the writer, so a lagging replica can't hide
+  the credentials `CreateDatabase` wrote.
+
+### Changed
+
+- Less CPU and memory: the cache store passes JSON through without parsing it into a tree,
+  `scoped_unique` and `scoped_exists` use `EXISTS`, commands read tenants in chunks and
+  `tenants:list` reads domains together, and log lines, connection leases, connection fingerprints,
+  tenant configuration and tenant switches allocate less.
+
 ## 0.8.0
 
 ### Changed
