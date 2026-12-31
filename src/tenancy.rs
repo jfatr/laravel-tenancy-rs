@@ -558,6 +558,7 @@ async fn initialize_in(
         language.start();
     }
 
+    let unfinished = Unfinished::hold();
     set_tenant(&tenant);
     context::add_hidden(BOOTSTRAPPED, Vec::<String>::new());
     crate::state::clear();
@@ -565,11 +566,38 @@ async fn initialize_in(
         if let Err(revert) = Box::pin(revert_bootstrappers(&tenant)).await {
             laravel::report(revert);
         }
-        clear();
         return Err(error);
     }
+    unfinished.finish();
     let initialized = Box::pin(scoped(TenancyInitialized { tenant }.dispatch())).await;
     ended.and(initialized)
+}
+
+/// Clears the context's tenant on drop, unless the change it covers [finished](Self::finish): a tenant
+/// whose bootstrappers didn't all run, or were already reverted, is never left current when the
+/// change fails, panics or is cancelled. Kept, it would count as initialized, so a later
+/// [`initialize`] or [`run`] would change nothing and work for it without its connection or cache
+/// prefix.
+struct Unfinished {
+    armed: bool,
+}
+
+impl Unfinished {
+    const fn hold() -> Self {
+        Self { armed: true }
+    }
+
+    fn finish(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if self.armed && context::Context::current().is_some() {
+            clear();
+        }
+    }
 }
 
 async fn bootstrap(tenant: &CurrentTenant) -> laravel::Result<()> {
@@ -674,6 +702,8 @@ pub(crate) async fn end_context() -> laravel::Result<()> {
     let Some(tenant) = stored() else {
         return Ok(());
     };
+    // The context becomes central when this returns, or when it is cancelled.
+    let _ended = Unfinished::hold();
     let mut first = None;
     keep(
         &mut first,
@@ -690,7 +720,6 @@ pub(crate) async fn end_context() -> laravel::Result<()> {
         &mut first,
         Box::pin(scoped(TenancyEnded { tenant }.dispatch())).await,
     );
-    clear();
     first.map_or(Ok(()), Err)
 }
 
@@ -720,9 +749,9 @@ pub async fn reinitialize() -> laravel::Result<()> {
         None => None,
     };
     match (disarm_fresh(guard).await, reloaded) {
-        (Previous::Tenant(_), Some((tenant, reloaded))) => {
+        (Previous::Tenant(previous), Some((tenant, reloaded))) => {
             reloaded?;
-            Box::pin(initialize_context(tenant)).await
+            initialize_again(*previous, tenant).await
         }
         _ => Ok(()),
     }
@@ -978,12 +1007,37 @@ async fn reinstate(guard: Restore, language: &Language) -> laravel::Result<()> {
         None => None,
     };
     match (disarm_fresh(guard).await, reloaded) {
-        (Previous::Tenant(_), Some((tenant, reloaded))) => {
-            let initialized = Box::pin(initialize_context(tenant)).await;
+        (Previous::Tenant(previous), Some((tenant, reloaded))) => {
+            let initialized = initialize_again(*previous, tenant).await;
             ended.and(reloaded).and(initialized)
         }
         _ => ended,
     }
+}
+
+/// Initialize `tenant`, the reloaded tenant of `previous`, once the [`Restore`] that held `previous`
+/// is disarmed. Cancelled (or panicking) before the bootstrappers ran, it puts `previous` back as it
+/// was, as the guard would have: the caller's work goes on for its tenant, not centrally. An
+/// error leaves the context central, as for [`initialize`].
+async fn initialize_again(previous: Snapshot, tenant: CurrentTenant) -> laravel::Result<()> {
+    /// The state to put back while the initialization runs.
+    struct PutBack(Option<Snapshot>);
+
+    impl Drop for PutBack {
+        fn drop(&mut self) {
+            if let Some(previous) = &self.0
+                && context::Context::current().is_some()
+                && stored().is_none()
+            {
+                previous.apply();
+            }
+        }
+    }
+
+    let mut previous = PutBack(Some(previous));
+    let initialized = Box::pin(initialize_context(tenant)).await;
+    previous.0 = None;
+    initialized
 }
 
 /// Run `callback` with `tenant` current, then restore the previous tenant or the central
