@@ -13,11 +13,11 @@ use laravel::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
+    fmt::{self, Write as _},
 };
 
-/// RLS settings (`tenancy.rls`).
-#[derive(Debug, Clone)]
+/// RLS settings (`tenancy.rls`). `Debug` redacts the password.
+#[derive(Clone)]
 pub struct RlsConfig {
     /// How policies are generated.
     pub manager: RlsManager,
@@ -50,6 +50,20 @@ impl Default for RlsConfig {
             force: true,
             shared_tables: Vec::new(),
         }
+    }
+}
+
+impl fmt::Debug for RlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RlsConfig")
+            .field("manager", &self.manager)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("session_variable", &self.session_variable)
+            .field("schema", &self.schema)
+            .field("force", &self.force)
+            .field("shared_tables", &self.shared_tables)
+            .finish()
     }
 }
 
