@@ -519,8 +519,8 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
 
 ## Logs
 
-Every log line written while a tenant is current carries `tenant_id` in its context. Log
-channels are fixed at boot, so instead of v4's `LogChannelBootstrapper` the `logs` module adds an
+Every log line written while a tenant is current carries `tenant_id` in its context, except between
+the end of its route and the end of the request. Log channels are fixed at boot, so instead of v4's `LogChannelBootstrapper` the `logs` module adds an
 opt-in `tracing` layer that also copies tenant lines into one JSON-lines file per tenant and day;
 the application's channels still get every line, and central lines go only to them:
 
