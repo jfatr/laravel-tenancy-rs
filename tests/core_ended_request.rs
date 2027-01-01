@@ -8,10 +8,14 @@ mod support;
 use laravel::{
     Application,
     container::Inject,
+    db::Json,
     http::{Middleware, Next, Request, Response, Streamed},
+    model::create,
     testing::prelude::*,
 };
-use laravel_tenancy::{BelongsToTenant, InitializeTenancy, TenancyConfig, cache};
+use laravel_tenancy::{
+    BelongsToTenant, InitializeTenancy, TenancyConfig, Tenant, TenantId, TenantModel, cache,
+};
 use std::time::Duration;
 use support::{Audit, CENTRAL, CountIssues, Issue, World, audit, migrations, world};
 
@@ -49,6 +53,49 @@ impl Middleware for Around {
         audit.push(format!("around {}", seen().await?));
         Ok(response)
     }
+}
+
+/// Middleware around the tenant's route that stays in central and other tenants' blocks while the work
+/// the route left behind reads.
+struct Blocks(TenantId);
+
+impl Middleware for Blocks {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let response = next.run(request).await;
+        let audit = laravel::resolve::<Audit>().await?;
+        let slowly = async || {
+            let before = seen().await?;
+            wait(150).await;
+            assert_eq!(seen().await?, before);
+            Ok::<_, laravel::Error>(before)
+        };
+        audit.push(format!(
+            "central {}",
+            laravel_tenancy::central(slowly).await??
+        ));
+        let current = laravel_tenancy::current().unwrap();
+        let same = laravel_tenancy::run_current(current, seen).await??;
+        audit.push(format!("same {same}"));
+        let other = Tenant::find_tenant(self.0.clone()).await?.unwrap();
+        let other = laravel_tenancy::run(&other, slowly).await??;
+        audit.push(format!("other {other}"));
+        audit.push(format!("around {}", seen().await?));
+        laravel_tenancy::end().await?;
+        audit.push(format!("ended {}", seen().await?));
+        Ok(response)
+    }
+}
+
+/// Reads many times while [`Blocks`] runs.
+async fn watched(audit: Inject<Audit>) -> laravel::Result<&'static str> {
+    laravel::task::background(async move {
+        for _ in 0..16 {
+            wait(25).await;
+            audit.push(format!("background {}", seen().await?));
+        }
+        Ok(())
+    })?;
+    Ok("started")
 }
 
 /// Reads while `Around` still runs, then after the whole request.
@@ -131,6 +178,12 @@ async fn setup() -> (tempfile::TempDir, Application, World) {
                         route.get("/{tenant}/background", background);
                     });
                 route
+                    .middleware(Blocks("other".into()))
+                    .middleware(InitializeTenancy::by_path())
+                    .group(|route| {
+                        route.get("/{tenant}/watched", watched);
+                    });
+                route
                     .middleware(InitializeTenancy::by_path())
                     .group(|route| {
                         route.get("/{tenant}/pulled", pulled);
@@ -199,5 +252,38 @@ async fn work_left_by_a_request_stays_the_tenants() -> laravel::Result<()> {
     );
     app.get(format!("/{}/finish", globex.id)).await.assert_ok();
     assert_eq!(audit(&app).await, [format!("finish {seen}")]);
+    Ok(())
+}
+
+#[laravel::test]
+async fn blocks_around_the_route_leave_its_work_alone() -> laravel::Result<()> {
+    let (_directory, app, World { acme, .. }) = setup().await;
+    app.scope(async || {
+        create!(Tenant {
+            id: "other",
+            data: Json(serde_json::json!({}))
+        })
+        .await
+    })
+    .await?;
+    let acme = whole(&acme.id, 2);
+    let id = acme.split(' ').next().unwrap();
+    app.get(format!("/{id}/watched")).await.assert_ok();
+    wait(700).await;
+    let (background, around): (Vec<String>, Vec<String>) = audit(&app)
+        .await
+        .into_iter()
+        .partition(|entry| entry.starts_with("background"));
+    assert_eq!(background, vec![format!("background {acme}"); 16]);
+    assert_eq!(
+        around,
+        [
+            "central central 3 \n".to_owned(),
+            format!("same {acme}"),
+            format!("other {}", whole("other", 0)),
+            format!("around {acme}"),
+            "ended central 3 \n".to_owned(),
+        ]
+    );
     Ok(())
 }

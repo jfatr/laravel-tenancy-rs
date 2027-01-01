@@ -262,8 +262,8 @@ The tenant stays current until the request ends. The middleware around the ident
 the tenant's too, once the route returned, and so are the jobs it dispatches: use `central(..)` for
 central work. Only the default connection is central again there.
 
-**Inertia** computes lazy, deferred and shared props in its own middleware, after the route's. With a
-database per tenant or row-level security, attach it after the identification middleware instead of in
+**Inertia** computes lazy and deferred props, lazy shared ones included, in its own middleware, after the
+route's. With a database per tenant or row-level security, attach it after the identification middleware instead of in
 the `web` group, or those props query the central connection, where row-level security doesn't apply:
 
 ```rust,ignore
@@ -274,11 +274,13 @@ route
 ```
 
 With a single database, `scoped()` filters those props by the tenant wherever Inertia's middleware is.
+In the `web` group, a value `share` computes directly, without `inertia::lazy`, has no tenant: `share`
+runs before the identification middleware there. Make it lazy, or attach Inertia's middleware after.
 
 **Streamed bodies and background tasks** (`task::background`, `task::spawn`) keep the request's tenant.
 They share the request's context, so don't call `run(..)`, `central(..)` or `initialize(..)` in them
-while the request is still running; a `central(..)` or `run(..)` block of the middleware around the route
-also decides for what they do at that very moment. A body that is pulled lazily (`Streamed::new`,
+while the request is still running. A `central(..)` or `run(..)` block of the middleware around the route
+changes nothing for what they read, but decides for the jobs they dispatch at that very moment. A body that is pulled lazily (`Streamed::new`,
 `JsonStream`) runs on the central default connection: with a database per tenant or row-level security,
 wrap its queries in `database::scoped(..)` or use `Streamed::channel`. For work that must not depend on
 the request, dispatch a queued job from the handler, or pass the tenant's key explicitly

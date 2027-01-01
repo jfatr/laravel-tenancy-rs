@@ -11,7 +11,7 @@ listed under Security. The README's "Upgrading from 0.8" has the steps an instal
 
 - A streamed response, and a task a request left running, kept no tenant once the identification
   middleware ended: `scoped()` read every tenant's rows. They now stay the tenant's.
-- Inertia's lazy, deferred and shared props had no tenant when its middleware was in the `web` group:
+- Inertia's lazy and deferred props, lazy shared ones included, had no tenant when its middleware was in the `web` group:
   `scoped()` sent every tenant's rows to the page. The tenant now stays current for the rest of the
   request. With a database per tenant or row-level security, also move Inertia's middleware after the
   identification middleware: see the README's "After the route".

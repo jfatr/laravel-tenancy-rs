@@ -28,14 +28,15 @@ const CENTRAL: &str = "tenancy.central";
 /// Hidden context key holding the tenant an empty context falls back to inside a scoped block of a
 /// `tenants:run` subprocess, instead of the process tenant.
 const FALLBACK: &str = "tenancy.fallback";
-/// Hidden context key holding the tenant while its identification middleware ends it: see [`Ended`].
+/// Hidden context key holding the tenant whose middleware ended while its request goes on: see
+/// [`Ended`].
 const ENDED: &str = "tenancy.ended";
-/// Hidden context key marking a [`central`] block of a listener while the tenant is [`ENDED`], so the
-/// jobs dispatched in it are central.
+/// Hidden context key marking a [`central`] block of the middleware around a request whose tenant
+/// [`ENDED`], so the jobs dispatched in it are central.
 const CENTRAL_JOBS: &str = "tenancy.central_jobs";
-/// Hidden context key marking the tenant [`end_request`] put back in the context: its bootstrappers
-/// were reverted and its events dispatched.
-const REQUEST_ENDED: &str = "tenancy.request_ended";
+/// Hidden context key marking where that middleware reads the context's own values instead of the
+/// [`ENDED`] tenant: see [`OwnValues`].
+const OWN_VALUES: &str = "tenancy.own_values";
 
 /// The tenant the whole process belongs to, in a `tenants:run` subprocess. Its key never changes;
 /// its attributes follow the writes [`refresh_current`] publishes.
@@ -78,13 +79,16 @@ impl Snapshot {
     }
 }
 
-/// The tenant of a request while its identification middleware ends it ([`end_request`]), for the
-/// work the request left running: a streamed body's producer, or a task started with
-/// `task::background` or `task::spawn`. That work shares the request's context, so taking the tenant
-/// out of it would leave the work central, where scoped queries read every tenant's rows.
+/// The tenant of a request between the end of its identification middleware and the end of the
+/// request. The code that still runs for its page reads it: the work the request left running (a
+/// streamed body's producer, or a task started with `task::background` or `task::spawn`), and the
+/// middleware around the identification middleware, where Inertia computes lazy props. They share the
+/// request's context, and a central one would let their scoped queries read every tenant's rows.
 ///
-/// The listeners and bootstrappers that end the tenant run in the request's own task and see the
-/// central context, and the work left behind runs in others, so the task tells who sees the tenant.
+/// The context's own values are central meanwhile, so a [`run`] or [`central`] block of that
+/// middleware begins and ends there. It changes nothing for the work left behind: the middleware
+/// runs in the request's own task, and that work in others, so the task tells them apart. Once
+/// the whole request finished, the tenant goes back into the context ([`keep_after_request`]).
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Ended {
     /// The request's task.
@@ -96,8 +100,8 @@ fn current_task() -> Option<String> {
     tokio::task::try_id().map(|task| task.to_string())
 }
 
-/// The tenant of work an ended request left running, in that work's own task. A job copies the
-/// values of the request that dispatched it, so it settles them first ([`settle_job`]).
+/// The tenant of an ended request, for the code that still runs for it. A job copies the values of
+/// the request that dispatched it, so it settles them first ([`settle_job`]).
 fn left_over() -> Option<Snapshot> {
     // Almost every context has none, which costs one lookup.
     context::get_hidden::<serde::de::IgnoredAny>(ENDED)?;
@@ -115,9 +119,10 @@ fn in_request() -> bool {
 /// The ended request's tenant, when the code reading it runs for that tenant, without changing the
 /// context.
 ///
-/// A job dispatched meanwhile doesn't tell who dispatched it: the work left behind, or a listener. It
-/// is the tenant's, because a central one would read every tenant's rows, unless it was dispatched
-/// inside [`central`] or for the tenant of a [`run`].
+/// A job dispatched between the end of the identification middleware and the end of the request
+/// doesn't tell who dispatched it: the work left behind, or the middleware around. It is the
+/// tenant's, because a central one would read every tenant's rows, unless it was dispatched inside
+/// [`central`] or for the tenant of a [`run`].
 fn ended() -> Option<Snapshot> {
     /// The task alone; serde skips the tenant's attributes.
     #[derive(serde::Deserialize)]
@@ -127,7 +132,10 @@ fn ended() -> Option<Snapshot> {
     // Almost every context has none, which costs one lookup.
     let ended = context::get_hidden::<Task>(ENDED)?;
     if in_request() {
-        if ended.task == current_task() {
+        if ended.task == current_task()
+            && (context::get_hidden::<bool>(OWN_VALUES).is_some()
+                || context::get_hidden::<serde::de::IgnoredAny>(TENANT).is_some())
+        {
             return None;
         }
     } else if context::get_hidden::<bool>(CENTRAL_JOBS).is_some()
@@ -147,6 +155,41 @@ fn settle_job(snapshot: Option<&Snapshot>) {
     }
     context::forget_hidden(ENDED);
     context::forget_hidden(CENTRAL_JOBS);
+    context::forget_hidden(OWN_VALUES);
+}
+
+/// Whether this is the request's own task, after its tenant [`ENDED`].
+fn in_ended_request() -> bool {
+    #[derive(serde::Deserialize)]
+    struct Task {
+        task: Option<String>,
+    }
+    context::get_hidden::<Task>(ENDED)
+        .is_some_and(|ended| in_request() && ended.task == current_task())
+}
+
+/// The [`OWN_VALUES`] mark, held by the request's own task while it ends the tenant and in its
+/// [`run`] and [`central`] blocks, unless an enclosing one holds it. Forgotten on drop.
+struct OwnValues {
+    added: bool,
+}
+
+impl OwnValues {
+    fn hold() -> Self {
+        let added = in_ended_request() && context::get_hidden::<bool>(OWN_VALUES).is_none();
+        if added {
+            context::add_hidden(OWN_VALUES, true);
+        }
+        Self { added }
+    }
+}
+
+impl Drop for OwnValues {
+    fn drop(&mut self) {
+        if self.added && context::Context::current().is_some() {
+            context::forget_hidden(OWN_VALUES);
+        }
+    }
 }
 
 /// The bootstrappers' state of [`left_over`]'s tenant.
@@ -155,57 +198,50 @@ pub(crate) fn left_over_state() -> Option<Map<String, Value>> {
 }
 
 /// Before work an ended request left running changes the tenant itself, let the context's own values
-/// decide again: the change's [`Restore`] holds the tenant to return to.
+/// decide again: the change's [`Restore`] holds the tenant to return to. The request's own task
+/// already changes the context's own values, and leaves that work its tenant.
 fn take_over() {
-    if left_over().is_some() {
+    if left_over().is_some() && !in_ended_request() {
         context::forget_hidden(ENDED);
     }
 }
 
-/// [`end_context`] at the end of the identification middleware: the bootstrappers are reverted and
-/// the events dispatched, and then the tenant goes back into the context for the rest of the
-/// request. Code outside the middleware still works for the tenant's page (Inertia computes lazy
-/// props there), and a central context would let its scoped queries read every tenant's rows. Work
-/// the request left running never sees a central context in between (see [`Ended`]).
-pub(crate) async fn end_request() -> laravel::Result<()> {
-    if context::get_hidden::<bool>(REQUEST_ENDED).is_some() {
-        // An identification middleware inside this one ended the tenant already.
-        return Ok(());
+/// Once the current request finished, its middleware included and before its body is sent, put the
+/// tenant [`end_request`] ended back in the context's own values: only the work the request left
+/// behind and the body still run in it, and no task tells them apart from the request anymore.
+pub(crate) fn keep_after_request() {
+    if !context::Context::current().is_some_and(|context| context.is_request()) {
+        return;
     }
-    let _put_back = match Snapshot::raw() {
-        Some(snapshot) if in_request() => {
-            context::add_hidden(
-                ENDED,
-                Ended {
-                    task: current_task(),
-                    snapshot,
-                },
-            );
-            Some(PutBack)
-        }
-        _ => None,
-    };
-    end_context().await
-}
-
-/// Puts the tenant [`end_request`] ended back in the context on drop, when ending it failed,
-/// panicked or was cancelled too.
-struct PutBack;
-
-impl Drop for PutBack {
-    fn drop(&mut self) {
-        if context::Context::current().is_none() {
-            return;
-        }
+    context::on_finish(async || {
         if let Some(ended) = context::get_hidden::<Ended>(ENDED) {
-            // Kept when a listener, or work left running, made another tenant current.
             if stored_identity().is_none() {
                 ended.snapshot.apply();
-                context::add_hidden(REQUEST_ENDED, true);
             }
             context::forget_hidden(ENDED);
+            context::forget_hidden(OWN_VALUES);
         }
+        Ok(())
+    });
+}
+
+/// [`end_context`] at the end of the identification middleware: the rest of the request and the work
+/// it leaves running keep the tenant (see [`Ended`]). The listeners and bootstrappers that end it
+/// see the context's own values, as for [`end`].
+pub(crate) async fn end_request() -> laravel::Result<()> {
+    if context::Context::current().is_some_and(|context| context.is_request())
+        && let Some(snapshot) = Snapshot::raw()
+    {
+        context::add_hidden(
+            ENDED,
+            Ended {
+                task: current_task(),
+                snapshot,
+            },
+        );
     }
+    let _own = OwnValues::hold();
+    end_context().await
 }
 
 /// Keep the first error of a sequence of steps that must all run.
@@ -216,7 +252,6 @@ fn keep(first: &mut Option<laravel::Error>, result: laravel::Result<()>) {
 }
 
 fn set_tenant(tenant: &CurrentTenant) {
-    context::forget_hidden(REQUEST_ENDED);
     context::add_hidden(TENANT, tenant);
     context::add(LOGGED_TENANT_ID, &tenant.id);
     if PROCESS.get().is_some() {
@@ -402,7 +437,6 @@ fn is_unchanged(tenant: &CurrentTenant) -> bool {
 }
 
 fn clear() {
-    context::forget_hidden(REQUEST_ENDED);
     context::forget_hidden(TENANT);
     context::forget_hidden(BOOTSTRAPPED);
     crate::state::clear();
@@ -854,6 +888,11 @@ pub async fn end() -> laravel::Result<()> {
     if initialized() {
         process_guard(None, END)?;
     }
+    if in_ended_request() && stored().is_none() {
+        // The middleware around a tenant's route leaves the request's tenant for good.
+        context::add_hidden(OWN_VALUES, true);
+        context::add_hidden(CENTRAL_JOBS, true);
+    }
     end_context().await
 }
 
@@ -1291,6 +1330,7 @@ where
     Fut: Future,
 {
     let mut language = Language::hold();
+    let _own = OwnValues::hold();
     let guard = Restore::new();
     let outcome = match Box::pin(initialize_in(tenant, Some(&mut language))).await {
         Ok(()) => {
@@ -1318,6 +1358,7 @@ where
     Fut: Future<Output = laravel::Result<()>>,
 {
     let mut language = Language::hold();
+    let _own = OwnValues::hold();
     let guard = Restore::new();
     let mut outcome = Ok(());
     for tenant in tenants {
@@ -1355,6 +1396,7 @@ where
     Fut: Future,
 {
     let mut language = Language::hold();
+    let _own = OwnValues::hold();
     let guard = Restore::new();
     take_over();
     let _jobs = CentralJobs::hold();

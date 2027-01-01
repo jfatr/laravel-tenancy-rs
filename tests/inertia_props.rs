@@ -169,6 +169,8 @@ async fn props_after_the_identification_use_the_tenants_database() -> laravel::R
                     .middleware(inertia::middleware(Database))
                     .group(|route| {
                         route.get("/{tenant}/page", async || {
+                            // Both props would open the new file's first connection at once.
+                            database_file().await;
                             inertia::render(
                                 "Issues",
                                 props! { own => inertia::lazy(async || database_file().await) },
