@@ -2,7 +2,8 @@
 //! signup, as stancl/tenancy's `HasPending`.
 
 use crate::{
-    CurrentTenant, HasPending, Tenant, TenantModel, database::on_central, events::tenant_event,
+    CurrentTenant, HasPending, Tenant, TenantId, TenantModel, database::on_central,
+    events::tenant_event,
 };
 use laravel::{
     db::{AfterCommitError, Json, Values},
@@ -37,7 +38,7 @@ pub async fn pull_pending<T: HasPending>() -> laravel::Result<Option<CurrentTena
 ///
 /// As v4, inside one transaction on the central connection: the candidate is claimed with a
 /// conditional update of `pending_since` only (another worker that claimed it first makes this
-/// one take the next candidate), then re-read — so changes of [`PullingPendingTenant`]
+/// one take the next candidate, never the lost one again), then re-read — so changes of [`PullingPendingTenant`]
 /// listeners are kept — and `apply` updates it through the model's own update, which
 /// dispatches `Updated<T>` (and so the tenancy `TenantUpdated` handling) once the transaction
 /// commits. [`PendingTenantPulled`] is dispatched afterwards with the updated tenant.
@@ -49,8 +50,16 @@ where
     T: HasPending,
     F: AsyncFn(&mut T) -> laravel::Result<()>,
 {
+    // The candidates another worker claimed first. A read may keep returning them as pending: in a
+    // caller's transaction whose snapshot is older than the claim (MySQL's REPEATABLE READ).
+    let mut lost: Vec<TenantId> = Vec::new();
     loop {
-        let Some(candidate) = T::only_pending().order_by(T::PENDING_SINCE).first().await? else {
+        // On the writer: a lagging replica would return tenants that already left the pool.
+        let mut candidates = T::only_pending().use_write_connection();
+        if !lost.is_empty() {
+            candidates = candidates.filter(T::META.key.is_not_in(lost.clone()));
+        }
+        let Some(candidate) = candidates.order_by(T::PENDING_SINCE).first().await? else {
             return Ok(None);
         };
         let id = candidate.tenant_key();
@@ -60,17 +69,18 @@ where
         .dispatch()
         .await?;
         let central = laravel::db::connection(&crate::database::central_connection_name())?;
+        let claim = id.clone();
         let mut committed: Option<T> = None;
         let outcome = central
             .transaction(async |_| {
                 let claimed = T::only_pending()
-                    .filter(T::META.key.eq(id.clone()))
+                    .filter(T::META.key.eq(claim.clone()))
                     .update_values(Values::new().set(T::PENDING_SINCE.name(), None::<Timestamp>))
                     .await?;
                 if claimed == 0 {
                     return Ok(None);
                 }
-                let Some(mut tenant) = T::find_tenant(id).await? else {
+                let Some(mut tenant) = T::find_tenant(claim).await? else {
                     return Ok(None);
                 };
                 apply(&mut tenant).await?;
@@ -95,6 +105,7 @@ where
         };
         let Some(tenant) = pulled else {
             // Another worker pulled it first.
+            lost.push(id);
             continue;
         };
         let tenant = tenant.to_current()?;

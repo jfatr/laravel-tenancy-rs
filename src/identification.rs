@@ -58,7 +58,13 @@ impl fmt::Debug for OnFail {
 }
 
 /// Route middleware that identifies the tenant, makes it current (with its bootstrappers and
-/// database connection) for the rest of the request, and ends tenancy afterwards.
+/// database connection) for the route, and ends tenancy afterwards.
+///
+/// The tenant stays current for the rest of the request, so code in the middleware around this one
+/// is the tenant's too, except inside [`central`](crate::central). The connection isn't: outside this
+/// middleware, the default connection is the central one again. With a database per tenant or
+/// row-level security, attach Inertia's middleware after this one, because it computes lazy
+/// and deferred props after the route's middleware, and calls `share` before it.
 ///
 /// ```ignore
 /// route.middleware(InitializeTenancy::by_subdomain()).group(|route| { .. });
@@ -241,7 +247,12 @@ fn payload_with(
         }
         Identification::Subdomain => {
             let host = request.host().to_ascii_lowercase();
-            subdomain_of(&host, &central()).map(|subdomain| Payload::Domain(subdomain.to_owned()))
+            let domains = central();
+            // A central domain under another one (`app.support.test`) is never a tenant's.
+            if domains.contains(&host) {
+                return Ok(None);
+            }
+            subdomain_of(&host, &domains).map(|subdomain| Payload::Domain(subdomain.to_owned()))
         }
         Identification::DomainOrSubdomain => from_host(request.host().to_ascii_lowercase()),
         Identification::OriginHeader => request
@@ -344,6 +355,11 @@ async fn resolve_configured(
             return lookup(payload, model, config, false).await;
         }
         Payload::Domain(domain) => domain_cache_key(domain),
+        // The lookup by key ignores surrounding whitespace, so every spelling shares one entry: a
+        // client can't fill the cache with copies of a tenant.
+        Payload::Key(key) if config.tenant_column.is_none() => {
+            format!("_tenancy_resolver:key:{}", key.trim())
+        }
         Payload::Key(key) => format!("_tenancy_resolver:key:{key}"),
     };
     // A different model using the same payload must miss this entry.
@@ -534,8 +550,10 @@ impl<T: TenantModel> Middleware for InitializeTenancy<T> {
             Err(error) => return self.fail(error, request, next).await,
         };
         crate::tenancy::initialize_context(tenant.labelled(model.type_id())).await?;
+        // The rest of the request, a streamed body and a task the handler started stay the tenant's.
+        crate::tenancy::keep_after_request();
         let response = database::scoped(next.run(request)).await;
-        crate::tenancy::end_context().await?;
+        crate::tenancy::end_request().await?;
         Ok(response)
     }
 }

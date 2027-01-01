@@ -24,7 +24,7 @@
 use crate::{CurrentTenant, Error, INTERNAL_PREFIX, TenancyConfig, TenantId};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// A configuration section tenants may override.
 ///
@@ -94,28 +94,29 @@ fn app_section<S: TenantSection>(config: &laravel::config::Config) -> laravel::R
 }
 
 /// The application's section `S` with `tenant`'s mapped attributes and then `overrides` laid over
-/// it. The outer error is a missing section; the inner one says why the values don't fit `S`,
+/// it. The outer error is from serializing the section; the inner one says why the values don't fit `S`,
 /// without quoting them for an [encrypted](TenantSection::ENCRYPTED) section.
 fn layered<S: TenantSection>(
-    tenant: Option<&CurrentTenant>,
+    config: &laravel::config::Config,
+    section: &S,
+    tenant: &CurrentTenant,
     overrides: Option<&Value>,
 ) -> laravel::Result<Result<S, String>> {
-    let config = laravel::config();
-    let section = app_section::<S>(&config)?;
-    let mut layers = Vec::new();
-    if let Some(tenant) = tenant {
-        for (path, attribute) in TenancyConfig::current().tenant_config.of::<S>() {
-            if let Some(value) = tenant.get(attribute) {
-                layers.push(nest(path, value.clone()));
-            }
-        }
-    }
-    layers.extend(overrides.cloned());
-    if layers.is_empty() {
+    let tenancy = TenancyConfig::for_app(config);
+    let mut layers = tenancy
+        .tenant_config
+        .of::<S>()
+        .iter()
+        .filter_map(|(path, attribute)| Some((path, tenant.get(attribute)?)))
+        .peekable();
+    if layers.peek().is_none() && overrides.is_none() {
         return Ok(Ok(section.clone()));
     }
     let mut value = serde_json::to_value(section)?;
-    for layer in &layers {
+    for (path, patch) in layers {
+        merge(&mut value, &nest(path, patch.clone()));
+    }
+    if let Some(layer) = overrides {
         merge(&mut value, layer);
     }
     Ok(fit(value))
@@ -161,10 +162,16 @@ fn nest(path: &str, value: Value) -> Value {
 /// Returns the decryption error when the overrides were encrypted with a key the application no
 /// longer has.
 pub fn overrides<S: TenantSection>(tenant: &CurrentTenant) -> laravel::Result<Option<Value>> {
+    Ok(read_overrides::<S>(tenant)?.map(Cow::into_owned))
+}
+
+fn read_overrides<S: TenantSection>(
+    tenant: &CurrentTenant,
+) -> laravel::Result<Option<Cow<'_, Value>>> {
     match tenant.get(&attribute::<S>()) {
         None => Ok(None),
-        Some(Value::String(payload)) => Ok(Some(laravel::crypt::decrypt(payload)?)),
-        Some(value) => Ok(Some(value.clone())),
+        Some(Value::String(payload)) => Ok(Some(Cow::Owned(laravel::crypt::decrypt(payload)?))),
+        Some(value) => Ok(Some(Cow::Borrowed(value))),
     }
 }
 
@@ -180,9 +187,11 @@ pub fn overrides<S: TenantSection>(tenant: &CurrentTenant) -> laravel::Result<Op
 /// Panics outside the application.
 pub fn config_for<S: TenantSection>(tenant: &CurrentTenant) -> laravel::Result<S> {
     // A missing section is reported before the stored overrides are decrypted.
-    app_section::<S>(&laravel::config())?;
-    let overrides = overrides::<S>(tenant)?;
-    Ok(layered(Some(tenant), overrides.as_ref())?.map_err(Error::TenantConfigMismatch)?)
+    let config = laravel::config();
+    let section = app_section::<S>(&config)?;
+    let overrides = read_overrides::<S>(tenant)?;
+    Ok(layered(&config, section, tenant, overrides.as_deref())?
+        .map_err(Error::TenantConfigMismatch)?)
 }
 
 /// The section `S` for the current tenant, or as the application configured it in the central
@@ -200,7 +209,7 @@ pub fn config_for<S: TenantSection>(tenant: &CurrentTenant) -> laravel::Result<S
 pub fn config<S: TenantSection>() -> laravel::Result<S> {
     match crate::current() {
         Some(tenant) => config_for(&tenant),
-        None => Ok(layered(None, None)?.map_err(Error::TenantConfigMismatch)?),
+        None => Ok(app_section::<S>(&laravel::config())?.clone()),
     }
 }
 
@@ -238,7 +247,14 @@ pub async fn set_config<S: TenantSection>(
         .find(tenant.clone())
         .await?
         .ok_or_else(|| Error::TenantCouldNotBeIdentifiedById(tenant.clone()))?;
-    layered::<S>(Some(&current), Some(&overrides))?.map_err(Error::InvalidTenantConfig)?;
+    let config = laravel::config();
+    layered(
+        &config,
+        app_section::<S>(&config)?,
+        &current,
+        Some(&overrides),
+    )?
+    .map_err(Error::InvalidTenantConfig)?;
     let stored = if S::ENCRYPTED {
         Value::String(laravel::crypt::encrypt(&overrides)?)
     } else {

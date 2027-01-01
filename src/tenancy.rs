@@ -28,6 +28,15 @@ const CENTRAL: &str = "tenancy.central";
 /// Hidden context key holding the tenant an empty context falls back to inside a scoped block of a
 /// `tenants:run` subprocess, instead of the process tenant.
 const FALLBACK: &str = "tenancy.fallback";
+/// Hidden context key holding the tenant whose middleware ended while its request goes on: see
+/// [`Ended`].
+const ENDED: &str = "tenancy.ended";
+/// Hidden context key marking a [`central`] block of the middleware around a request whose tenant
+/// [`ENDED`], so the jobs dispatched in it are central.
+const CENTRAL_JOBS: &str = "tenancy.central_jobs";
+/// Hidden context key marking where that middleware reads the context's own values instead of the
+/// [`ENDED`] tenant: see [`OwnValues`].
+const OWN_VALUES: &str = "tenancy.own_values";
 
 /// The tenant the whole process belongs to, in a `tenants:run` subprocess. Its key never changes;
 /// its attributes follow the writes [`refresh_current`] publishes.
@@ -47,6 +56,9 @@ struct Snapshot {
 
 impl Snapshot {
     fn current() -> Option<Self> {
+        if let Some(snapshot) = left_over() {
+            return Some(snapshot);
+        }
         adopt();
         Self::raw()
     }
@@ -56,7 +68,7 @@ impl Snapshot {
         Some(Self {
             tenant: context::get_hidden(TENANT)?,
             bootstrapped: context::get_hidden(BOOTSTRAPPED).unwrap_or_default(),
-            state: crate::state::all(),
+            state: crate::state::raw().unwrap_or_default(),
         })
     }
 
@@ -65,6 +77,183 @@ impl Snapshot {
         context::add_hidden(BOOTSTRAPPED, &self.bootstrapped);
         crate::state::replace(&self.state);
     }
+}
+
+/// The tenant of a request between the end of its identification middleware and the end of the
+/// request. The code that still runs for its page reads it: the work the request left running (a
+/// streamed body's producer, or a task started with `task::background` or `task::spawn`), and the
+/// middleware around the identification middleware, where Inertia computes lazy props. They share the
+/// request's context, and a central one would let their scoped queries read every tenant's rows.
+///
+/// The context's own values are central meanwhile, so a [`run`] or [`central`] block of that
+/// middleware begins and ends there. It changes nothing for the work left behind: the middleware
+/// runs in the request's own task, and that work in others, so the task tells them apart. Once
+/// the whole request finished, the tenant goes back into the context ([`keep_after_request`]).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Ended {
+    /// The request's task.
+    task: Option<String>,
+    snapshot: Snapshot,
+}
+
+fn current_task() -> Option<String> {
+    tokio::task::try_id().map(|task| task.to_string())
+}
+
+/// The tenant of an ended request, for the code that still runs for it. A job copies the values of
+/// the request that dispatched it, so it settles them first ([`settle_job`]).
+fn left_over() -> Option<Snapshot> {
+    // Almost every context has none, which costs one lookup.
+    context::get_hidden::<serde::de::IgnoredAny>(ENDED)?;
+    if in_request() {
+        return ended();
+    }
+    settle_job(ended().as_ref());
+    None
+}
+
+fn in_request() -> bool {
+    context::Context::current().is_some_and(|context| context.is_request())
+}
+
+/// The ended request's tenant, when the code reading it runs for that tenant, without changing the
+/// context.
+///
+/// A job dispatched between the end of the identification middleware and the end of the request
+/// doesn't tell who dispatched it: the work left behind, or the middleware around. It is the
+/// tenant's, because a central one would read every tenant's rows, unless it was dispatched inside
+/// [`central`] or for the tenant of a [`run`].
+fn ended() -> Option<Snapshot> {
+    /// The task alone; serde skips the tenant's attributes.
+    #[derive(serde::Deserialize)]
+    struct Task {
+        task: Option<String>,
+    }
+    // Almost every context has none, which costs one lookup.
+    let ended = context::get_hidden::<Task>(ENDED)?;
+    if in_request() {
+        if ended.task == current_task()
+            && (context::get_hidden::<bool>(OWN_VALUES).is_some()
+                || context::get_hidden::<serde::de::IgnoredAny>(TENANT).is_some())
+        {
+            return None;
+        }
+    } else if context::get_hidden::<bool>(CENTRAL_JOBS).is_some()
+        || context::get_hidden::<serde::de::IgnoredAny>(TENANT).is_some()
+    {
+        return None;
+    }
+    context::get_hidden::<Ended>(ENDED).map(|ended| ended.snapshot)
+}
+
+/// Turn a job's copy of [`ENDED`] into the ordinary values of a job of `snapshot`'s tenant, or of
+/// none. The tenant goes in before the mark goes away, so another task of the job never finds
+/// neither.
+fn settle_job(snapshot: Option<&Snapshot>) {
+    if let Some(snapshot) = snapshot {
+        snapshot.apply();
+    }
+    context::forget_hidden(ENDED);
+    context::forget_hidden(CENTRAL_JOBS);
+    context::forget_hidden(OWN_VALUES);
+}
+
+/// Whether this is the request's own task, after its tenant [`ENDED`].
+fn in_ended_request() -> bool {
+    #[derive(serde::Deserialize)]
+    struct Task {
+        task: Option<String>,
+    }
+    context::get_hidden::<Task>(ENDED)
+        .is_some_and(|ended| in_request() && ended.task == current_task())
+}
+
+/// The [`OWN_VALUES`] mark, held by the request's own task while it ends the tenant and in its
+/// [`run`] and [`central`] blocks, unless an enclosing one holds it. Forgotten on drop.
+struct OwnValues {
+    added: bool,
+}
+
+impl OwnValues {
+    fn hold() -> Self {
+        let added = in_ended_request() && context::get_hidden::<bool>(OWN_VALUES).is_none();
+        if added {
+            context::add_hidden(OWN_VALUES, true);
+        }
+        Self { added }
+    }
+}
+
+impl Drop for OwnValues {
+    fn drop(&mut self) {
+        if self.added && context::Context::current().is_some() {
+            context::forget_hidden(OWN_VALUES);
+        }
+    }
+}
+
+/// The bootstrappers' state of [`left_over`]'s tenant.
+pub(crate) fn left_over_state() -> Option<Map<String, Value>> {
+    left_over().map(|snapshot| snapshot.state)
+}
+
+/// Replace the bootstrappers' state of [`left_over`]'s tenant. `false` when there is none, and the
+/// context's own values hold the state.
+pub(crate) fn store_left_over_state(state: &Map<String, Value>) -> bool {
+    if left_over().is_none() {
+        return false;
+    }
+    if let Some(mut ended) = context::get_hidden::<Ended>(ENDED) {
+        ended.snapshot.state.clone_from(state);
+        context::add_hidden(ENDED, ended);
+    }
+    true
+}
+
+/// Before work an ended request left running changes the tenant itself, let the context's own values
+/// decide again: the change's [`Restore`] holds the tenant to return to. The request's own task
+/// already changes the context's own values, and leaves that work its tenant.
+fn take_over() {
+    if left_over().is_some() && !in_ended_request() {
+        context::forget_hidden(ENDED);
+    }
+}
+
+/// Once the current request finished, its middleware included and before its body is sent, put the
+/// tenant [`end_request`] ended back in the context's own values: only the work the request left
+/// behind and the body still run in it, and no task tells them apart from the request anymore.
+pub(crate) fn keep_after_request() {
+    if !context::Context::current().is_some_and(|context| context.is_request()) {
+        return;
+    }
+    context::on_finish(async || {
+        if let Some(ended) = context::get_hidden::<Ended>(ENDED) {
+            // Even when the middleware around it initialized another tenant and didn't end it.
+            ended.snapshot.apply();
+            context::forget_hidden(ENDED);
+            context::forget_hidden(OWN_VALUES);
+        }
+        Ok(())
+    });
+}
+
+/// [`end_context`] at the end of the identification middleware: the rest of the request and the work
+/// it leaves running keep the tenant (see [`Ended`]). The listeners and bootstrappers that end it
+/// see the context's own values, as for [`end`].
+pub(crate) async fn end_request() -> laravel::Result<()> {
+    if context::Context::current().is_some_and(|context| context.is_request())
+        && let Some(snapshot) = Snapshot::raw()
+    {
+        context::add_hidden(
+            ENDED,
+            Ended {
+                task: current_task(),
+                snapshot,
+            },
+        );
+    }
+    let _own = OwnValues::hold();
+    end_context().await
 }
 
 /// Keep the first error of a sequence of steps that must all run.
@@ -98,6 +287,9 @@ fn stored_identity() -> Option<Identity> {
 /// The type path of the current tenant's model, when its copy knows it (see
 /// [`CurrentTenant::model`]).
 pub(crate) fn current_model() -> Option<String> {
+    if let Some(snapshot) = left_over() {
+        return snapshot.tenant.model().map(str::to_owned);
+    }
     stored_identity().and_then(|tenant| tenant.model)
 }
 
@@ -146,12 +338,15 @@ async fn publish_committed(id: TenantId, model: &'static str) {
 }
 
 /// Whether the context holds a copy of the tenant with key `id` as `model` that
-/// [`refresh_now`] would replace: the current tenant, the fallback or the process tenant.
+/// [`refresh_now`] would replace: the current tenant, the fallback, the tenant of an ended request
+/// or the process tenant.
 fn holds_copy(id: &str, model: &str) -> bool {
     context::Context::current().is_some()
         && (is_current(id, Some(model))
             || context::get_hidden::<Snapshot>(FALLBACK)
                 .is_some_and(|fallback| matches(&fallback, id, Some(model)))
+            || context::get_hidden::<Ended>(ENDED)
+                .is_some_and(|ended| matches(&ended.snapshot, id, Some(model)))
             || PROCESS.get().is_some_and(|process| {
                 matches(
                     &process.read().unwrap_or_else(PoisonError::into_inner),
@@ -179,6 +374,12 @@ fn refresh_now(tenant: &CurrentTenant, model: &str) {
     {
         fallback.tenant = refreshed(&fallback.tenant);
         context::add_hidden(FALLBACK, &fallback);
+    }
+    if let Some(mut ended) = context::get_hidden::<Ended>(ENDED)
+        && matches(&ended.snapshot, &tenant.id, Some(model))
+    {
+        ended.snapshot.tenant = refreshed(&ended.snapshot.tenant);
+        context::add_hidden(ENDED, ended);
     }
     if let Some(process) = PROCESS.get() {
         let mut process = process.write().unwrap_or_else(PoisonError::into_inner);
@@ -239,19 +440,21 @@ fn is_current(id: &str, model: Option<&str>) -> bool {
 /// [`CurrentTenant::new`], and a labelled one, or the other way round), a key alone can't tell two
 /// models' rows apart either, so again only the very copy is unchanged.
 fn is_unchanged(tenant: &CurrentTenant) -> bool {
-    let model = tenant.model();
-    let Some(stored) = stored() else {
+    // The key and model settle almost every call; the attributes are read only when they don't.
+    let Some(current) = stored_identity() else {
         return false;
     };
-    if stored.model().is_some() != model.is_some() {
-        return stored.same_copy(tenant);
+    if current.id != tenant.id {
+        return false;
     }
-    (stored.id == tenant.id && models_match(stored.model(), model))
-        || model.is_some_and(|model| {
-            TenantModelHandle::is_ambiguous(model)
-                && stored.model() == Some(model)
-                && stored == *tenant
-        })
+    let (current, model) = (current.model.as_deref(), tenant.model());
+    if current.is_some() == model.is_some() && models_match(current, model) {
+        return true;
+    }
+    if current.is_some() && model.is_some() && current != model {
+        return false;
+    }
+    stored().is_some_and(|stored| stored.same_copy(tenant))
 }
 
 fn clear() {
@@ -300,6 +503,8 @@ fn stored() -> Option<CurrentTenant> {
 /// The tenant a queued job was dispatched for, from its payload's context alone: in a
 /// `tenants:run` subprocess a job dispatched centrally must not adopt the process tenant.
 pub(crate) fn job_tenant_id() -> Option<TenantId> {
+    // Settles a job that an ended request's work dispatched.
+    let _ = left_over();
     stored_identity().map(|tenant| tenant.id)
 }
 
@@ -357,6 +562,9 @@ pub fn initialized() -> bool {
 /// Panics outside the application.
 #[must_use]
 pub fn tenant_id() -> Option<TenantId> {
+    if let Some(snapshot) = left_over() {
+        return Some(snapshot.tenant.id);
+    }
     adopt();
     stored_identity().map(|tenant| tenant.id)
 }
@@ -378,6 +586,9 @@ pub(crate) fn current_id() -> Option<TenantId> {
     #[derive(serde::Deserialize)]
     struct SnapshotKey {
         tenant: TenantKey,
+    }
+    if let Some(snapshot) = ended() {
+        return Some(snapshot.tenant.id);
     }
     if let Some(tenant) = context::get_hidden::<TenantKey>(TENANT) {
         return Some(tenant.id);
@@ -401,6 +612,9 @@ pub(crate) fn current_id() -> Option<TenantId> {
 /// Panics outside the application.
 #[must_use]
 pub fn current() -> Option<CurrentTenant> {
+    if let Some(snapshot) = left_over() {
+        return Some(snapshot.tenant);
+    }
     adopt();
     context::get_hidden(TENANT)
 }
@@ -434,6 +648,9 @@ pub fn tenant_or_fail<T: TenantModel>() -> laravel::Result<T> {
 /// Panics outside the application.
 #[must_use]
 pub fn bootstrapped() -> Vec<String> {
+    if let Some(snapshot) = left_over() {
+        return snapshot.bootstrapped;
+    }
     adopt();
     context::get_hidden(BOOTSTRAPPED).unwrap_or_default()
 }
@@ -537,6 +754,7 @@ async fn initialize_in(
     tenant: CurrentTenant,
     language: Option<&mut Language>,
 ) -> laravel::Result<()> {
+    take_over();
     if is_unchanged(&tenant) {
         return Ok(());
     }
@@ -556,6 +774,7 @@ async fn initialize_in(
         language.start();
     }
 
+    let unfinished = Unfinished::hold();
     set_tenant(&tenant);
     context::add_hidden(BOOTSTRAPPED, Vec::<String>::new());
     crate::state::clear();
@@ -563,11 +782,38 @@ async fn initialize_in(
         if let Err(revert) = Box::pin(revert_bootstrappers(&tenant)).await {
             laravel::report(revert);
         }
-        clear();
         return Err(error);
     }
+    unfinished.finish();
     let initialized = Box::pin(scoped(TenancyInitialized { tenant }.dispatch())).await;
     ended.and(initialized)
+}
+
+/// Clears the context's tenant on drop, unless the change it covers [finished](Self::finish): a tenant
+/// whose bootstrappers didn't all run, or were already reverted, is never left current when the
+/// change fails, panics or is cancelled. Kept, it would count as initialized, so a later
+/// [`initialize`] or [`run`] would change nothing and work for it without its connection or cache
+/// prefix.
+struct Unfinished {
+    armed: bool,
+}
+
+impl Unfinished {
+    const fn hold() -> Self {
+        Self { armed: true }
+    }
+
+    fn finish(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if self.armed && context::Context::current().is_some() {
+            clear();
+        }
+    }
 }
 
 async fn bootstrap(tenant: &CurrentTenant) -> laravel::Result<()> {
@@ -663,6 +909,11 @@ pub async fn end() -> laravel::Result<()> {
     if initialized() {
         process_guard(None, END)?;
     }
+    if in_ended_request() && stored().is_none() {
+        // The middleware around a tenant's route leaves the request's tenant for good.
+        context::add_hidden(OWN_VALUES, true);
+        context::add_hidden(CENTRAL_JOBS, true);
+    }
     end_context().await
 }
 
@@ -672,6 +923,8 @@ pub(crate) async fn end_context() -> laravel::Result<()> {
     let Some(tenant) = stored() else {
         return Ok(());
     };
+    // The context becomes central when this returns, or when it is cancelled.
+    let _ended = Unfinished::hold();
     let mut first = None;
     keep(
         &mut first,
@@ -686,15 +939,8 @@ pub(crate) async fn end_context() -> laravel::Result<()> {
     keep(&mut first, Box::pin(revert_bootstrappers(&tenant)).await);
     keep(
         &mut first,
-        Box::pin(scoped(
-            TenancyEnded {
-                tenant: tenant.clone(),
-            }
-            .dispatch(),
-        ))
-        .await,
+        Box::pin(scoped(TenancyEnded { tenant }.dispatch())).await,
     );
-    clear();
     first.map_or(Ok(()), Err)
 }
 
@@ -724,9 +970,9 @@ pub async fn reinitialize() -> laravel::Result<()> {
         None => None,
     };
     match (disarm_fresh(guard).await, reloaded) {
-        (Previous::Tenant(_), Some((tenant, reloaded))) => {
+        (Previous::Tenant(previous), Some((tenant, reloaded))) => {
             reloaded?;
-            Box::pin(initialize_context(tenant)).await
+            initialize_again(*previous, tenant).await
         }
         _ => Ok(()),
     }
@@ -917,6 +1163,31 @@ impl Drop for CentralMark {
     }
 }
 
+/// The [`CENTRAL_JOBS`] mark held for the length of a [`central`] block, added only where the
+/// request's tenant ended and no enclosing block added it, and forgotten on drop.
+struct CentralJobs {
+    added: bool,
+}
+
+impl CentralJobs {
+    fn hold() -> Self {
+        let added = context::get_hidden::<serde::de::IgnoredAny>(ENDED).is_some()
+            && context::get_hidden::<bool>(CENTRAL_JOBS).is_none();
+        if added {
+            context::add_hidden(CENTRAL_JOBS, true);
+        }
+        Self { added }
+    }
+}
+
+impl Drop for CentralJobs {
+    fn drop(&mut self) {
+        if self.added && context::Context::current().is_some() {
+            context::forget_hidden(CENTRAL_JOBS);
+        }
+    }
+}
+
 /// Reload the enclosing block's fallback tenant from the database, as every restored tenant is
 /// (the copy the guard saved at entry misses the writes committed since), then disarm `guard`,
 /// putting that fallback back. The reload runs while the guard is armed, so a cancelled lookup
@@ -982,12 +1253,37 @@ async fn reinstate(guard: Restore, language: &Language) -> laravel::Result<()> {
         None => None,
     };
     match (disarm_fresh(guard).await, reloaded) {
-        (Previous::Tenant(_), Some((tenant, reloaded))) => {
-            let initialized = Box::pin(initialize_context(tenant)).await;
+        (Previous::Tenant(previous), Some((tenant, reloaded))) => {
+            let initialized = initialize_again(*previous, tenant).await;
             ended.and(reloaded).and(initialized)
         }
         _ => ended,
     }
+}
+
+/// Initialize `tenant`, the reloaded tenant of `previous`, once the [`Restore`] that held `previous`
+/// is disarmed. Cancelled (or panicking) before the bootstrappers ran, it puts `previous` back as it
+/// was, as the guard would have: the caller's work goes on for its tenant, not centrally. An
+/// error leaves the context central, as for [`initialize`].
+async fn initialize_again(previous: Snapshot, tenant: CurrentTenant) -> laravel::Result<()> {
+    /// The state to put back while the initialization runs.
+    struct PutBack(Option<Snapshot>);
+
+    impl Drop for PutBack {
+        fn drop(&mut self) {
+            if let Some(previous) = &self.0
+                && context::Context::current().is_some()
+                && stored().is_none()
+            {
+                previous.apply();
+            }
+        }
+    }
+
+    let mut previous = PutBack(Some(previous));
+    let initialized = Box::pin(initialize_context(tenant)).await;
+    previous.0 = None;
+    initialized
 }
 
 /// Run `callback` with `tenant` current, then restore the previous tenant or the central
@@ -1006,8 +1302,11 @@ async fn reinstate(guard: Restore, language: &Language) -> laravel::Result<()> {
 /// callback starts with the language of the code that called `run`. [`central`] and
 /// [`run_for_multiple`] do the same, the latter for each tenant.
 ///
-/// Don't run two callbacks concurrently in one context (for example with `join!`): they share
-/// the context's current tenant.
+/// The whole context changes tenant, so don't call it while other work of the same request, command or
+/// job is running: two callbacks in a `join!`, a background task, a stream's producer, or the lazy and
+/// deferred props of an Inertia page, which are computed together. That work would read this tenant's
+/// rows. Compute the value before, or name the tenant with
+/// [`for_tenant`](crate::BelongsToTenant::for_tenant).
 ///
 /// # Errors
 /// Returns lifecycle errors. The callback's own result is returned as `Ok`.
@@ -1055,6 +1354,7 @@ where
     Fut: Future,
 {
     let mut language = Language::hold();
+    let _own = OwnValues::hold();
     let guard = Restore::new();
     let outcome = match Box::pin(initialize_in(tenant, Some(&mut language))).await {
         Ok(()) => {
@@ -1082,6 +1382,7 @@ where
     Fut: Future<Output = laravel::Result<()>>,
 {
     let mut language = Language::hold();
+    let _own = OwnValues::hold();
     let guard = Restore::new();
     let mut outcome = Ok(());
     for tenant in tenants {
@@ -1108,6 +1409,11 @@ where
 /// The tenant is reloaded from the database before it is initialized again, so writes made to it
 /// inside the callback are kept (see [`run`] for when).
 ///
+/// As [`run`], it changes the whole context: don't call it while other work of the same request is
+/// running, such as the other lazy props of an Inertia page. That work would read every tenant's
+/// rows. Use a model's [`central`](crate::BelongsToTenant::central) query or
+/// [`on_central`](crate::database::on_central) there.
+///
 /// # Errors
 /// Returns lifecycle errors. The callback's own result is returned as `Ok`.
 ///
@@ -1119,7 +1425,10 @@ where
     Fut: Future,
 {
     let mut language = Language::hold();
+    let _own = OwnValues::hold();
     let guard = Restore::new();
+    take_over();
+    let _jobs = CentralJobs::hold();
     let ended = Box::pin(end_context()).await;
     language.start();
     let outcome = match ended {

@@ -10,12 +10,21 @@
 //! Processes rather than tasks, because a context's values (where the current tenant lives) are
 //! shared by every future of the context, so two tenants can't be current in one command at once.
 
-use crate::{BoxFuture, CurrentTenant, Domain, TenancyConfig, TenantId, database, maintenance};
+use crate::{
+    BoxFuture, CurrentTenant, Domain, TenancyConfig, TenantId, TenantModelHandle, database,
+    maintenance,
+};
 use laravel::console::{Console, Verbosity, clap, command};
 use laravel::container::Inject;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
-use std::{collections::BTreeMap, ffi::OsString, fmt, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    ffi::OsString,
+    fmt,
+    path::PathBuf,
+    sync::Arc,
+};
 
 /// Environment variable naming the tenant a `tenants:run` subprocess runs for.
 ///
@@ -60,6 +69,37 @@ impl TenantOptions {
     /// # Errors
     /// Returns database errors.
     pub async fn tenants(&self) -> laravel::Result<Vec<CurrentTenant>> {
+        let tenants = self.named()?;
+        // Both lists filter in the query, under the key column's collation, in one read: a
+        // tenant's process (`--tenants=<key>`) reads one row.
+        let ids = (!tenants.is_empty()).then_some(tenants.as_slice());
+        TenancyConfig::current()
+            .model
+            .select(ids, &self.skip_tenants, self.with_pending)
+            .await
+    }
+
+    /// The keys of [`tenants`](Self::tenants), without the rest of their rows.
+    async fn keys(&self) -> laravel::Result<Vec<TenantId>> {
+        let tenants = self.named()?;
+        let ids = (!tenants.is_empty()).then_some(tenants.as_slice());
+        TenancyConfig::current()
+            .model
+            .select_keys(ids, &self.skip_tenants, self.with_pending)
+            .await
+    }
+
+    /// [`tenants`](Self::tenants), read a few at a time.
+    async fn selected(&self) -> laravel::Result<Selected> {
+        Ok(Selected {
+            model: TenancyConfig::current().model,
+            keys: self.keys().await?.into_iter(),
+            read: VecDeque::new(),
+        })
+    }
+
+    /// The keys `--tenants` and `--tenant-hex` name.
+    fn named(&self) -> laravel::Result<Vec<TenantId>> {
         let mut tenants = self.tenants.clone();
         if let Some(hex) = &self.tenant_hex {
             tenants.push(crate::current::key_from_hex(hex).ok_or_else(|| {
@@ -69,13 +109,47 @@ impl TenantOptions {
                 )
             })?);
         }
-        // Both lists filter in the query, under the key column's collation, in one read: a
-        // tenant's process (`--tenants=<key>`) reads one row.
-        let ids = (!tenants.is_empty()).then_some(tenants.as_slice());
-        TenancyConfig::current()
-            .model
-            .select(ids, &self.skip_tenants, self.with_pending)
-            .await
+        Ok(tenants)
+    }
+}
+
+/// The tenants of a command, chosen when it starts and read a few at a time, so it holds the
+/// attributes of a few tenants however many it runs for.
+struct Selected {
+    model: TenantModelHandle,
+    keys: std::vec::IntoIter<TenantId>,
+    read: VecDeque<CurrentTenant>,
+}
+
+impl Selected {
+    /// Tenants read at once.
+    const CHUNK: usize = 100;
+
+    /// The next tenant, in key order. One deleted since the command started is left out.
+    async fn next(&mut self) -> laravel::Result<Option<CurrentTenant>> {
+        while self.read.is_empty() {
+            let keys: Vec<TenantId> = self.keys.by_ref().take(Self::CHUNK).collect();
+            if keys.is_empty() {
+                return Ok(None);
+            }
+            // The keys were chosen with or without pending tenants already.
+            let mut rows: HashMap<TenantId, CurrentTenant> = self
+                .model
+                .only(&keys, true)
+                .await?
+                .into_iter()
+                .map(|tenant| (tenant.id.clone(), tenant))
+                .collect();
+            for key in keys {
+                // A read replica other than the one that listed the keys may not have the row yet.
+                let tenant = match rows.remove(&key) {
+                    Some(tenant) => Some(tenant),
+                    None => self.model.find_fresh(key).await?,
+                };
+                self.read.extend(tenant);
+            }
+        }
+        Ok(self.read.pop_front())
     }
 }
 
@@ -245,11 +319,12 @@ where
     F: AsyncFnMut(&CurrentTenant) -> laravel::Result<Vec<String>>,
 {
     if let Some(processes) = processes.filter(|processes| processes.count > 1) {
-        let tenants = options.tenants().await?;
+        let tenants = options.keys().await?;
         return for_each_process(console, tenants, skip_failing, verb, &processes).await;
     }
     let mut failed = 0;
-    for tenant in options.tenants().await? {
+    let mut tenants = options.selected().await?;
+    while let Some(tenant) = tenants.next().await? {
         console.info(format!("{verb} tenant {}", tenant.id));
         match work(&tenant).await {
             Ok(lines) => {
@@ -278,14 +353,14 @@ where
 /// Without `skip_failing`, no tenant starts after the first failure; the running ones finish.
 async fn for_each_process(
     console: &mut Console,
-    tenants: Vec<CurrentTenant>,
+    tenants: Vec<TenantId>,
     skip_failing: bool,
     verb: &str,
     processes: &Processes,
 ) -> laravel::Result<()> {
     let executable = executable()?;
     let total = tenants.len();
-    let mut waiting = tenants.into_iter().map(|tenant| tenant.id);
+    let mut waiting = tenants.into_iter();
     let mut running = tokio::task::JoinSet::new();
     let start = |running: &mut tokio::task::JoinSet<_>, tenant: TenantId| {
         let executable = executable.clone();
@@ -369,6 +444,32 @@ async fn for_each_process(
     Err(laravel::abort_with(500, message))
 }
 
+/// The domains of each of `tenants`, in one query.
+async fn domains_of(tenants: &[TenantId]) -> laravel::Result<Vec<Vec<String>>> {
+    let rows = Domain::central_query()
+        .filter(Domain::tenant_id.is_in(tenants.to_vec()))
+        .order_by(Domain::id)
+        .get()
+        .await?;
+    let mut domains: HashMap<TenantId, Vec<String>> = HashMap::new();
+    for row in rows {
+        domains.entry(row.tenant_id).or_default().push(row.domain);
+    }
+    let mut listed: Vec<Vec<String>> = tenants
+        .iter()
+        .map(|tenant| domains.remove(tenant).unwrap_or_default())
+        .collect();
+    if !domains.is_empty() {
+        // A domain may spell its tenant's key otherwise (`ACME`, `acme`) under a case-insensitive
+        // collation, by which only the database matches them.
+        for (tenant, listed) in tenants.iter().zip(&mut listed) {
+            let rows = Domain::of_tenant(tenant.clone()).await?;
+            *listed = rows.into_iter().map(|row| row.domain).collect();
+        }
+    }
+    Ok(listed)
+}
+
 /// List tenants and their domains.
 #[derive(Debug, clap::Parser)]
 #[command(name = "tenants:list")]
@@ -380,15 +481,14 @@ pub struct ListTenants {
 #[command]
 impl ListTenants {
     async fn handle(self, console: &mut Console) -> laravel::Result<()> {
-        let tenants = self.options.tenants().await?;
+        /// Tenants whose domains are read in one query.
+        const CHUNK: usize = 500;
+        let tenants = self.options.keys().await?;
         console.info(format!("Listing {} tenants.", tenants.len()));
-        for tenant in tenants {
-            let domains: Vec<String> = Domain::of_tenant(tenant.id.clone())
-                .await?
-                .into_iter()
-                .map(|domain| domain.domain)
-                .collect();
-            console.line(format!("id: {}  {}", tenant.id, domains.join(" / ")));
+        for chunk in tenants.chunks(CHUNK) {
+            for (tenant, domains) in chunk.iter().zip(domains_of(chunk).await?) {
+                console.line(format!("id: {tenant}  {}", domains.join(" / ")));
+            }
         }
         Ok(())
     }
@@ -662,7 +762,7 @@ impl CreatePendingTenants {
 #[command(name = "tenants:pending-clear")]
 pub struct ClearPendingTenants {
     /// Only delete tenants pending for more than this many days.
-    #[arg(long = "older-than-days")]
+    #[arg(long = "older-than-days", value_parser = clap::value_parser!(i64).range(0..=36_500))]
     older_than_days: Option<i64>,
 }
 
@@ -931,7 +1031,8 @@ impl RunTenants {
             Some(executable()?)
         };
         let mut failed = Vec::new();
-        for tenant in self.options.tenants().await? {
+        let mut tenants = self.options.selected().await?;
+        while let Some(tenant) = tenants.next().await? {
             let id = tenant.id.clone();
             console.info(format!("Tenant: {id}"));
             let code = match (&runner, &executable) {

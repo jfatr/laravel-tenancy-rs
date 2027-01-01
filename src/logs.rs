@@ -560,6 +560,19 @@ impl Visit for Fields {
 /// The JSON line of `event`. A `routed` line belongs to another tenant than the context's, so it
 /// carries none of the context's values.
 fn json_line(event: &Event<'_>, tenant: &str, time: String, routed: bool) -> String {
+    #[derive(serde::Serialize)]
+    struct Line<'a> {
+        time: String,
+        level: &'static str,
+        message: String,
+        target: &'a str,
+        tenant_id: &'a str,
+        #[serde(skip_serializing_if = "Map::is_empty")]
+        fields: Map<String, Value>,
+        #[serde(skip_serializing_if = "Map::is_empty")]
+        context: Map<String, Value>,
+    }
+
     let metadata = event.metadata();
     let mut fields = Fields::default();
     event.record(&mut fields);
@@ -571,23 +584,23 @@ fn json_line(event: &Event<'_>, tenant: &str, time: String, routed: bool) -> Str
         Level::ERROR => "error",
     };
 
-    let mut line = Map::new();
-    line.insert("time".into(), time.into());
-    line.insert("level".into(), level.into());
-    line.insert("message".into(), fields.message.unwrap_or_default().into());
-    line.insert("target".into(), metadata.target().into());
-    line.insert("tenant_id".into(), tenant.to_string().into());
-    if !fields.fields.is_empty() {
-        line.insert("fields".into(), fields.fields.into());
-    }
-    if !routed && Context::current().is_some() {
+    let context = if !routed && Context::current().is_some() {
         let mut values = context::all();
         values.remove(crate::tenancy::LOGGED_TENANT_ID);
-        if !values.is_empty() {
-            line.insert("context".into(), values.into());
-        }
-    }
-    let mut line = Value::Object(line).to_string();
+        values
+    } else {
+        Map::new()
+    };
+    let mut line = serde_json::to_string(&Line {
+        time,
+        level,
+        message: fields.message.unwrap_or_default(),
+        target: metadata.target(),
+        tenant_id: tenant,
+        fields: fields.fields,
+        context,
+    })
+    .expect("a tenant log line serializes");
     line.push('\n');
     line
 }
@@ -675,7 +688,12 @@ impl Writer {
         match message {
             Message::Line { tenant, date, line } => {
                 let result = self.write(&tenant, date, &line);
-                let _ = self.report(&tenant, "line couldn't be written", result);
+                let _ = Self::report(
+                    &mut self.failed,
+                    &tenant,
+                    "line couldn't be written",
+                    result,
+                );
             }
             Message::Flush(done) => {
                 let result = self.flush();
@@ -711,15 +729,20 @@ impl Writer {
     /// Report a failed write or flush on stderr, since a logger can't report its own failures
     /// through `tracing`, and keep the first one for the next `Flush` reply. Failed lines are
     /// dropped rather than retried.
-    fn report(&mut self, tenant: &str, what: &str, result: io::Result<()>) -> io::Result<()> {
+    fn report(
+        failed: &mut Option<io::Error>,
+        tenant: &str,
+        what: &str,
+        result: io::Result<()>,
+    ) -> io::Result<()> {
         if let Err(error) = &result {
             eprintln!("tenant {tenant}'s log {what}: {error}");
         }
         match result {
-            Err(error) if self.failed.is_none() => {
+            Err(error) if failed.is_none() => {
                 // `Flush` answers with the original, which keeps the OS error code.
                 let copy = copy(&error);
-                self.failed = Some(error);
+                *failed = Some(error);
                 Err(copy)
             }
             result => result,
@@ -770,20 +793,26 @@ impl Writer {
     fn close(&mut self, tenant: &str) {
         if let Some(mut open) = self.open.remove(tenant) {
             let result = open.file.flush();
-            let _ = self.report(tenant, "lines couldn't be written", result);
+            let _ = Self::report(
+                &mut self.failed,
+                tenant,
+                "lines couldn't be written",
+                result,
+            );
         }
     }
 
     /// Flush every open file, returning the first error.
     fn flush(&mut self) -> io::Result<()> {
-        let results: Vec<_> = self
-            .open
-            .iter_mut()
-            .map(|(tenant, open)| (tenant.clone(), open.file.flush()))
-            .collect();
         let mut first = None;
-        for (tenant, result) in results {
-            if let Err(error) = self.report(&tenant, "lines couldn't be written", result) {
+        for (tenant, open) in &mut self.open {
+            let result = open.file.flush();
+            if let Err(error) = Self::report(
+                &mut self.failed,
+                tenant,
+                "lines couldn't be written",
+                result,
+            ) {
                 first.get_or_insert(error);
             }
         }

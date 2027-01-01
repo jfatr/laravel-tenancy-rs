@@ -216,8 +216,10 @@ pub trait HasPending: TenantModel {
 
 /// A lookup that may find a tenant.
 type Found = BoxFuture<'static, laravel::Result<Option<CurrentTenant>>>;
-/// A lookup of several tenants.
-type FoundAll = BoxFuture<'static, laravel::Result<Vec<CurrentTenant>>>;
+/// Reads every tenant, or only the listed ones, with or without pending tenants, less the excluded
+/// keys, in key order.
+type FindAll<R> =
+    fn(bool, Option<Vec<TenantId>>, Vec<TenantId>) -> BoxFuture<'static, laravel::Result<Vec<R>>>;
 
 /// Every handle built in this process, by the model's type path, so the model a tenant was
 /// initialized with can be found again from the path the context keeps.
@@ -249,6 +251,30 @@ fn register(type_key: TypeId, handle: TenantModelHandle) {
     }
 }
 
+/// `query` limited to the tenants of `ids`, when given, less those of `except`, in key order.
+fn listed<T: TenantModel>(
+    mut query: Builder<T>,
+    ids: Option<Vec<TenantId>>,
+    except: Vec<TenantId>,
+) -> Builder<T> {
+    if let Some(ids) = ids {
+        query = query.filter(T::META.key.is_in(ids));
+    }
+    if !except.is_empty() {
+        query = query.filter(T::META.key.is_not_in(except));
+    }
+    query.order_by(T::META.key)
+}
+
+/// Every tenant, or only those that aren't pending.
+fn pending_too<T: HasPending>(include_pending: bool) -> Builder<T> {
+    if include_pending {
+        T::central_query()
+    } else {
+        T::without_pending()
+    }
+}
+
 /// A type-erased handle to the application's tenant model, so jobs, commands, pipelines and
 /// bootstrappers work without naming it. Register it with [`crate::TenancyConfig::model`].
 #[derive(Clone, Copy)]
@@ -265,9 +291,9 @@ pub struct TenantModelHandle {
     find_fresh: fn(TenantId) -> Found,
     find_committed: fn(TenantId) -> Found,
     find_by: fn(String, String, bool) -> Found,
-    /// Every tenant, or only the listed ones, with or without pending tenants, less the excluded
-    /// keys, in key order.
-    all: fn(bool, Option<Vec<TenantId>>, Vec<TenantId>) -> FoundAll,
+    all: FindAll<CurrentTenant>,
+    /// The keys alone of the tenants `all` reads.
+    keys: FindAll<TenantId>,
     write_internal:
         fn(TenantId, Map<String, Value>) -> BoxFuture<'static, laravel::Result<CurrentTenant>>,
     pull_pending: Option<fn() -> Found>,
@@ -292,6 +318,10 @@ impl Eq for TenantModelHandle {}
 
 impl TenantModelHandle {
     /// The handle of `T`.
+    ///
+    /// It also makes `T` known to this process, so the crate can find the model of a tenant a
+    /// queued job carries. [`TenancyServiceProvider`](crate::TenancyServiceProvider) calls it for
+    /// its model; call it in a service provider of the application for a tenant model without one.
     #[must_use]
     pub fn of<T: TenantModel>() -> Self {
         let handle = Self::build::<T>();
@@ -305,6 +335,16 @@ impl TenantModelHandle {
         match models().get(type_id) {
             Some(Registered::Unique(_, handle)) => Some(*handle),
             _ => None,
+        }
+    }
+
+    /// The model whose row `tenant` is: the one its copy names, or the configured one when it names
+    /// none. `None` when the named model isn't known in this process or shares its type path, so
+    /// nothing is read from or written to another model's tenant with the same key.
+    pub(crate) fn storing(tenant: &CurrentTenant) -> Option<Self> {
+        match tenant.model() {
+            None => Some(crate::TenancyConfig::current().model),
+            Some(path) => Self::by_type(path),
         }
     }
 
@@ -357,18 +397,18 @@ impl TenantModelHandle {
             },
             all: |_include_pending, ids, except| {
                 Box::pin(async move {
-                    let mut query = T::central_query();
-                    if let Some(ids) = ids {
-                        query = query.filter(T::META.key.is_in(ids));
-                    }
-                    if !except.is_empty() {
-                        query = query.filter(T::META.key.is_not_in(except));
-                    }
-                    let tenants = query.order_by(T::META.key).get().await?;
+                    let query = listed::<T>(T::central_query(), ids, except);
+                    let tenants = query.get().await?;
                     Ok(tenants
                         .iter()
                         .map(stamped)
                         .collect::<serde_json::Result<_>>()?)
+                })
+            },
+            keys: |_include_pending, ids, except| {
+                Box::pin(async move {
+                    let query = listed::<T>(T::central_query(), ids, except);
+                    query.pluck(T::META.key).await
                 })
             },
             write_internal: |id, values| {
@@ -419,22 +459,18 @@ impl TenantModelHandle {
         Self {
             all: |include_pending, ids, except| {
                 Box::pin(async move {
-                    let mut query = if include_pending {
-                        T::central_query()
-                    } else {
-                        T::without_pending()
-                    };
-                    if let Some(ids) = ids {
-                        query = query.filter(T::META.key.is_in(ids));
-                    }
-                    if !except.is_empty() {
-                        query = query.filter(T::META.key.is_not_in(except));
-                    }
-                    let tenants = query.order_by(T::META.key).get().await?;
+                    let query = listed::<T>(pending_too::<T>(include_pending), ids, except);
+                    let tenants = query.get().await?;
                     Ok(tenants
                         .iter()
                         .map(stamped)
                         .collect::<serde_json::Result<_>>()?)
+                })
+            },
+            keys: |include_pending, ids, except| {
+                Box::pin(async move {
+                    let query = listed::<T>(pending_too::<T>(include_pending), ids, except);
+                    query.pluck(T::META.key).await
                 })
             },
             pull_pending: Some(|| Box::pin(async { crate::pending::pull_pending::<T>().await })),
@@ -538,32 +574,57 @@ impl TenantModelHandle {
         except: &[TenantId],
         include_pending: bool,
     ) -> laravel::Result<Vec<CurrentTenant>> {
+        self.select_with(self.all, |tenant| &tenant.id, ids, except, include_pending)
+            .await
+    }
+
+    /// The keys of the tenants [`select`](Self::select) returns, in its order, without reading the
+    /// rest of their rows.
+    pub(crate) async fn select_keys(
+        &self,
+        ids: Option<&[TenantId]>,
+        except: &[TenantId],
+        include_pending: bool,
+    ) -> laravel::Result<Vec<TenantId>> {
+        self.select_with(self.keys, |key| key, ids, except, include_pending)
+            .await
+    }
+
+    /// [`select`](Self::select) through `read`, whose rows have the key `key` returns.
+    async fn select_with<R>(
+        &self,
+        read: FindAll<R>,
+        key: fn(&R) -> &TenantId,
+        ids: Option<&[TenantId]>,
+        except: &[TenantId],
+        include_pending: bool,
+    ) -> laravel::Result<Vec<R>> {
         /// Ids per query, one bound parameter each, beside every key of `except`.
         const CHUNK: usize = 500;
         let mut except = except.to_vec();
         except.sort_unstable();
         except.dedup();
         let Some(ids) = ids else {
-            return (self.all)(include_pending, None, except).await;
+            return read(include_pending, None, except).await;
         };
         let mut ids = ids.to_vec();
         ids.sort_unstable();
         ids.dedup();
         // Chunks of sorted ids, each queried in key order.
-        let mut tenants: Vec<CurrentTenant> = Vec::new();
+        let mut tenants: Vec<R> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for chunk in ids.chunks(CHUNK) {
             // Two spellings of one key in different chunks (`ACME`, `acme` under a
             // case-insensitive collation) return the same row twice.
-            for tenant in (self.all)(include_pending, Some(chunk.to_vec()), except.clone()).await? {
-                if seen.insert(tenant.id.clone()) {
+            for tenant in read(include_pending, Some(chunk.to_vec()), except.clone()).await? {
+                if seen.insert(key(&tenant).clone()) {
                     tenants.push(tenant);
                 }
             }
         }
         if ids.len() > CHUNK {
             // Each query is in the database's order, but the chunks follow the ids' byte order.
-            tenants.sort_by(|a, b| a.id.cmp(&b.id));
+            tenants.sort_by(|a, b| key(a).cmp(key(b)));
         }
         Ok(tenants)
     }

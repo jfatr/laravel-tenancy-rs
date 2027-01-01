@@ -17,8 +17,23 @@ pub(crate) fn all() -> Map<String, Value> {
 
 /// Deserialize just the fields a bootstrapper needs from the same snapshot used by `all`.
 pub(crate) fn read<T: DeserializeOwned>() -> Option<T> {
+    if let Some(state) = crate::tenancy::left_over_state() {
+        return T::deserialize(Value::Object(state)).ok();
+    }
     crate::tenancy::adopt();
+    raw()
+}
+
+/// [`read`] of the context's own state, without adopting the process tenant.
+pub(crate) fn raw<T: DeserializeOwned>() -> Option<T> {
     context::get_hidden(STATE)
+}
+
+/// Write the state [`all`] read, back where it came from.
+fn store(state: &Map<String, Value>) {
+    if !crate::tenancy::store_left_over_state(state) {
+        replace(state);
+    }
 }
 
 pub(crate) fn replace(state: &Map<String, Value>) {
@@ -39,7 +54,7 @@ pub fn set(key: &str, value: impl Serialize) {
         key.to_owned(),
         serde_json::to_value(value).expect("tenancy state values serialize as JSON"),
     );
-    replace(&state);
+    store(&state);
 }
 
 /// A value of the current tenant's bootstrapper state.
@@ -58,6 +73,6 @@ pub fn get<T: DeserializeOwned>(key: &str) -> Option<T> {
 pub fn forget(key: &str) {
     let mut state = all();
     if state.remove(key).is_some() {
-        replace(&state);
+        store(&state);
     }
 }

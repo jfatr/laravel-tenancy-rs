@@ -16,13 +16,39 @@ a port of [stancl/tenancy](https://tenancyforlaravel.com) **v4** (the unreleased
 ```toml
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.7", features = ["database-postgres"] }
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.8", default-features = false, features = ["database-postgres"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.9", default-features = false, features = ["database-postgres"] }
 ```
 
 The crate enables `database-sqlite` by default; select the driver features your application
 uses (`database-sqlite`, `database-postgres`, `database-mysql`), and `mail-smtp` to send tenants'
 mail over SMTP. `laravel-rust` is a caret
 dependency (`0.7`), so the crate combines with any 0.7.x application.
+
+## Upgrading from 0.8
+
+0.9.0 fixes ways for a tenant to reach other tenants' data; see [CHANGELOG.md](CHANGELOG.md). An
+existing installation also needs these steps:
+
+- **MySQL, a user per tenant**: unless `partial_revokes` is on, revoke each user's grant and grant it
+  again with every `_` of the database name written `\_`.
+- **PostgreSQL, a user per tenant**: run `REVOKE CONNECT ON DATABASE "<name>" FROM PUBLIC` on each
+  tenant database, and consider it for the central one. Grant `CONNECT` to other roles that need it.
+- **PostgreSQL names over 63 bytes**: PostgreSQL cut them. Set the tenant's `tenancy_db_name` to the
+  name the database really has, once you know no other tenant shares it.
+- **Row-level security**: run `tenants:rls` again.
+- **Cache and Redis**: tenants whose key has `%` or the character after `%tenant%` in the prefix (`_`
+  by default) get a new prefix, and so does every tenant under a prefix where nothing, or a `%`,
+  follows `%tenant%`. Cached values are computed again; rename Redis keys you keep.
+- **Inertia**: with a database per tenant or row-level security, attach its middleware after the
+  identification middleware. See [After the route](#after-the-route).
+- **Middleware around tenant routes**: what it does after the route is the tenant's now; wrap central
+  work in `central(..)`.
+- **Resource syncing**: `attach` each central resource to the tenants that share it. A tenant's copy
+  with a new global id can create its central resource with `Syncable::create_central`.
+
+Validate the tenant keys users choose (letters, digits, `-` and `_`, short enough for the database
+name), and never fill a tenant's `data` with unfiltered input: its `tenancy_*` keys choose the
+database and its credentials.
 
 ## Upgrading from 0.7
 
@@ -230,6 +256,45 @@ InitializeTenancy::by_origin_header()
 - `routes::clone_routes_as_tenant(route, "tenant", |r| …)` registers routes centrally and under
   `/{tenant}`; `routes::tenant_url` / `redirect_to_domain` replace `CrossDomainRedirect`.
 
+### After the route
+
+The tenant stays current until the request ends. The middleware around the identification middleware is
+the tenant's too, once the route returned, and so are the jobs it dispatches: use `central(..)` for
+central work. Only the default connection is central again there.
+
+**Inertia** computes lazy and deferred props, lazy shared ones included, in its own middleware, after the
+route's. With a database per tenant or row-level security, attach it after the identification middleware instead of in
+the `web` group, or those props query the central connection, where row-level security doesn't apply:
+
+```rust,ignore
+route
+    .middleware(InitializeTenancy::by_subdomain())
+    .middleware(inertia::middleware(HandleInertiaRequests))
+    .group(|route| { /* tenant pages */ });
+```
+
+With a single database, `scoped()` filters those props by the tenant wherever Inertia's middleware is.
+In the `web` group, a value `share` computes directly, without `inertia::lazy`, has no tenant: `share`
+runs before the identification middleware there. Make it lazy, or attach Inertia's middleware after.
+
+Don't call `central(..)`, `run(..)` or `initialize(..)` **inside** a lazy or deferred prop. Inertia
+computes a page's props at the same time in one context, so the other props would read every tenant's
+rows, or the other tenant's. Use `Model::central()`, `Model::for_tenant(id)` or
+`database::on_central(..)` there, or compute the value in the handler.
+
+**Streamed bodies and background tasks** (`task::background`, `task::spawn`) keep the request's tenant.
+They share the request's context, so don't call `run(..)`, `central(..)` or `initialize(..)` in them
+while the request is still running, nor in the handler or the middleware inside the identification
+middleware while they run. A `central(..)` or `run(..)` block of the middleware around the route
+changes nothing for what they read, but decides for the jobs they dispatch at that very moment; there,
+prefer a block to `initialize(..)` or `end()`, which decide for those jobs until the request ends. For
+work that must not depend on the request, dispatch a queued job from the handler, or pass the tenant's
+key explicitly (`Model::for_tenant(id)`).
+
+A body that is pulled lazily (`Streamed::new`, `JsonStream`) runs on the central default connection:
+with a database per tenant or row-level security, wrap its queries in `database::scoped(..)` or use
+`Streamed::channel`.
+
 ## Single-database scoping
 
 laravel-rust has no global scopes, so the scope is an explicit entry point:
@@ -279,6 +344,13 @@ config.set(
   work on the tenant connection; after a bare `initialize`, wrap work in `database::scoped(..)`.
 - Pipelines run synchronously or queued (`Pipelines::queued()`); custom steps with
   `Pipelines::step(name, |tenant| …)`.
+- A queue worker must know the model of the tenants its jobs carry. `TenancyServiceProvider` takes
+  care of its own model; for another tenant model without one, call
+  `TenantModelHandle::of::<Model>()` in a service provider of the application.
+- A queued pipeline's job carries the tenant as it was, its `data` included, so protect the queue's
+  storage as you protect the tenants table: both hold the tenants' database credentials. A queued
+  deletion acts on the names it carries, so let it finish before you create a tenant with the same
+  key. A tenant's `Debug` output also shows its `data`: don't log it.
 - Tenant connections are re-registered when their configuration changes (template, database,
   credentials). In-memory SQLite tenant databases are the exception: while their source stays
   the same they keep their connection, and so their previous pool settings, because replacing it
@@ -424,6 +496,9 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
   `config.cache.add_store("tenant", StoreConfig::custom("tenancy").settings(TenantAwareStoreSettings { store: "redis".into() }))`.
   Use it by name, `laravel::cache::store("tenant")?`, or make it the default store if the
   application needs none of the following.
+- Don't call `.memo()` on the `tenancy` store where one request, command or job visits several tenants:
+  the framework memoizes under the key without the tenant's prefix, so a tenant would get another
+  one's value.
 - Locks and rate limits: the `tenancy` store has neither, whatever store it wraps, because
   laravel-rust 0.5 has no public way to take the wrapped store's locks for a given owner or to
   compare and swap in it. While it is the default store, everything that locks or limits through the
@@ -438,11 +513,14 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
   is active; `create_tenant_storage`, `delete_tenant_storage`, storage symlinks and the
   `tenant_asset` handler mirror v4.
 - Redis: `cache::redis_key(key)` prefixes keys with `RedisTenancyBootstrapper`.
+- In both prefixes, `%` and the character after `%tenant%` are percent-encoded in the tenant's key,
+  so no tenant's prefix begins with another's. A format where nothing, or a `%`, follows `%tenant%`
+  gets a `_` there.
 
 ## Logs
 
-Every log line written while a tenant is current carries `tenant_id` in its context. Log
-channels are fixed at boot, so instead of v4's `LogChannelBootstrapper` the `logs` module adds an
+Every log line written while a tenant is current carries `tenant_id` in its context, except between
+the end of its route and the end of the request. Log channels are fixed at boot, so instead of v4's `LogChannelBootstrapper` the `logs` module adds an
 opt-in `tracing` layer that also copies tenant lines into one JSON-lines file per tenant and day;
 the application's channels still get every line, and central lines go only to them:
 
@@ -494,7 +572,9 @@ context, instrument it with `logs::span()`.
 - **Impersonation**: `impersonation::impersonate(tenant, user_id, redirect, remember)` and
   `make_response(token, ttl, &auth, &session, find_user)` on a tenant route.
 - **Resource syncing**: `resource_syncing::{SyncMaster, Syncable}` with `attach`, `detach`,
-  `central_saved`, `tenant_saved` and `central_deleted` over the `tenant_resources` pivot.
+  `central_saved`, `tenant_saved` and `central_deleted` over the `tenant_resources` pivot. A
+  tenant changes only the resources attached to it, and creates new ones when the application
+  implements `Syncable::create_central`.
 - **Events**: tenancy lifecycle, `TenantCreated/Updated/Deleted`, `DomainChanged`, database
   (`DatabaseCreated`, `DatabaseMigrated`, …), pending, maintenance, storage symlinks, syncing.
 
@@ -629,7 +709,7 @@ The `testing` feature adds `laravel_tenancy::testing`. Enable it in your tests o
 
 ```toml
 [dev-dependencies]
-laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.8", features = ["testing"] }
+laravel-tenancy = { package = "laravel-tenancy-rs", version = "0.9", features = ["testing"] }
 ```
 
 `refresh_database` rolls back each test's writes on the central database. A tenant database is a
@@ -707,9 +787,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 # PostgreSQL managers and RLS against a server:
-TENANCY_TEST_POSTGRES_URL=postgres://… cargo test --no-default-features --features database-postgres --test postgres -- --ignored --test-threads=1
-# Internal writes and a database per tenant on MySQL:
-TENANCY_TEST_MYSQL_URL=mysql://… cargo test --features database-mysql --test mysql -- --ignored --test-threads=1
+TENANCY_TEST_POSTGRES_URL=postgres://… cargo test --no-default-features --features database-postgres --test postgres --test security_postgres_isolation --test security_postgres_long_names -- --ignored --test-threads=1
+# Internal writes, and a database and a user per tenant, on MySQL:
+TENANCY_TEST_MYSQL_URL=mysql://… cargo test --features database-mysql --test mysql --test security_mysql_grants --test core_command_selection --test core_pull_stale_reads -- --ignored --test-threads=1
 ```
 
 ## License

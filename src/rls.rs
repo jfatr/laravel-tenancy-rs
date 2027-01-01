@@ -13,11 +13,11 @@ use laravel::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
+    fmt::{self, Write as _},
 };
 
-/// RLS settings (`tenancy.rls`).
-#[derive(Debug, Clone)]
+/// RLS settings (`tenancy.rls`). `Debug` redacts the password.
+#[derive(Clone)]
 pub struct RlsConfig {
     /// How policies are generated.
     pub manager: RlsManager,
@@ -50,6 +50,20 @@ impl Default for RlsConfig {
             force: true,
             shared_tables: Vec::new(),
         }
+    }
+}
+
+impl fmt::Debug for RlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RlsConfig")
+            .field("manager", &self.manager)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("session_variable", &self.session_variable)
+            .field("schema", &self.schema)
+            .field("force", &self.force)
+            .field("shared_tables", &self.shared_tables)
+            .finish()
     }
 }
 
@@ -603,6 +617,27 @@ async fn policy_names(
         .collect()
 }
 
+/// The tables of `schema` whose policies are in effect: with row-level security enabled, and forced
+/// when `force` is set.
+async fn secured_tables(
+    connection: &Connection,
+    schema: &str,
+    force: bool,
+) -> laravel::Result<BTreeSet<String>> {
+    let rows = connection
+        .query(
+            "SELECT c.relname AS name FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND c.relrowsecurity AND (c.relforcerowsecurity OR NOT $2)",
+        )
+        .bind(schema.to_owned())
+        .bind(force)
+        .use_write_connection()
+        .select()
+        .await?;
+    rows.iter().map(|row| row.try_get("name")).collect()
+}
+
 /// What [`create_policies`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PolicyReport {
@@ -626,6 +661,7 @@ pub async fn create_policies(
     let tables: Vec<String> = policies.keys().cloned().collect();
     let schema = config.rls.schema.clone();
     let existing = policy_names(connection, &schema).await?;
+    let secured = secured_tables(connection, &schema, config.rls.force).await?;
     let mut report = Vec::new();
     for (table, policy) in &existing {
         if !policies.contains_key(table) {
@@ -648,8 +684,12 @@ pub async fn create_policies(
         {
             exec(connection, drop_policy(policy, &schema, &table)).await?;
         }
-        if current.is_none() || stale || force {
+        let create = current.is_none() || stale || force;
+        if create {
             exec(connection, statement).await?;
+        }
+        // A policy does nothing while row-level security is off, and the role gets its grants.
+        if create || !secured.contains(&table) {
             exec(
                 connection,
                 format!(
@@ -668,7 +708,11 @@ pub async fn create_policies(
                 )
                 .await?;
             }
+        }
+        if create {
             report.push(format!("Created policy {expected}."));
+        } else if !secured.contains(&table) {
+            report.push(format!("Enabled row-level security on {table}."));
         } else {
             report.push(format!("Table {table} already has an up to date policy."));
         }
@@ -713,9 +757,10 @@ pub async fn create_rls_user(
         .await?
         .is_empty();
     if !exists {
-        exec(
+        database::statement_with_password(
             connection,
             format!("CREATE USER \"{username}\" LOGIN PASSWORD '{password}'"),
+            &password,
         )
         .await?;
     }
@@ -806,25 +851,27 @@ impl PostgresRlsBootstrapper {
     pub const NAME: &'static str = "postgres_rls";
 
     fn connection_config(tenant: &CurrentTenant) -> laravel::Result<ConnectionConfig> {
-        let config = TenancyConfig::current();
+        let app = laravel::config();
+        let config = TenancyConfig::for_app(&app);
         let central =
             laravel::db::manager().configuration(&config.database.central_connection_name())?;
-        let (Some(username), Some(password)) =
-            (config.rls.username.clone(), config.rls.password.clone())
-        else {
+        let (Some(username), Some(password)) = (
+            config.rls.username.as_deref(),
+            config.rls.password.as_deref(),
+        ) else {
             return Err(
                 Error::Unsupported("tenancy RLS user credentials are not configured").into(),
             );
         };
-        let variable = config.rls.session_variable.clone();
-        validate_variable(&variable)?;
-        database::validate_parameter(&username, database::ALLOWED_PARAMETER_CHARACTERS)?;
-        database::validate_parameter(&password, database::ALLOWED_PASSWORD_CHARACTERS)?;
+        let variable = &config.rls.session_variable;
+        validate_variable(variable)?;
+        database::validate_parameter(username, database::ALLOWED_PARAMETER_CHARACTERS)?;
+        database::validate_parameter(password, database::ALLOWED_PASSWORD_CHARACTERS)?;
         if database::driver_of(&central) != laravel::db::Driver::Postgres {
             return Err(Error::Unsupported("RLS needs a PostgreSQL connection").into());
         }
         // Same database, RLS role, no replicas (which would connect as the central role).
-        let connection = database::derive_connection(central, None, Some((&username, &password)))?;
+        let connection = database::derive_connection(central, None, Some((username, password)))?;
         Ok(connection.initialize(AssertSqlSafe(format!(
             "SET {variable} = {}",
             quote_literal(&tenant.id)
@@ -841,6 +888,7 @@ impl TenancyBootstrapper for PostgresRlsBootstrapper {
         Box::pin(async move {
             // Not `tenant_rls_{key}`: that is the `tenant_{key}` connection of the tenant `rls_{key}`.
             let name = format!("rls_tenant_{}", tenant.id);
+            database::refuse_application_connection(&tenant.id, &name)?;
             database::register_connection(&name, Self::connection_config(tenant)?);
             database::set_tenant_connection(&name);
             Ok(())

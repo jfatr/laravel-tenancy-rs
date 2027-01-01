@@ -1,6 +1,6 @@
 [package]
 name = "laravel-tenancy-rs"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Multi-tenancy for Laravel for Rust, inspired by stancl/tenancy"
@@ -30,16 +30,17 @@ mail-smtp = ["dep:lettre", "dep:futures-io", "tokio/net", "tokio/time"]
 [dependencies]
 laravel = { package = "laravel-rust", version = "0.7", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "process"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 url = "2"
-lettre = { version = "0.11", optional = true, default-features = false, features = ["smtp-transport", "tokio1-rustls-tls"] }
+lettre = { version = "0.11.25", optional = true, default-features = false, features = ["smtp-transport", "tokio1-rustls-tls"] }
 futures-io = { version = "0.3", optional = true }
 
 [dev-dependencies]
+laravel = { package = "laravel-rust", version = "0.7", default-features = false, features = ["inertia"] }
 tempfile = "3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["macros", "net", "rt", "time"] }

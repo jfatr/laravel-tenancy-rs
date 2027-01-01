@@ -20,7 +20,8 @@
 
 use crate::{BoxFuture, CurrentTenant, Error, TenancyBootstrapper};
 use laravel::cache::{Repository, Store};
-use serde_json::Value;
+use serde::{Serialize, Serializer};
+use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::future::ready;
 use std::time::Duration;
@@ -30,7 +31,10 @@ const PREFIX: &str = "tenancy.cache_prefix";
 /// Prefixes cache keys with the current tenant (`tenancy.cache.prefix`).
 #[derive(Debug, Clone)]
 pub struct CacheTenancyBootstrapper {
-    /// The prefix format; `%tenant%` becomes the tenant's key.
+    /// The prefix format; `%tenant%` becomes the tenant's key. In the key, the character that
+    /// follows `%tenant%` and `%` are percent-encoded, so no tenant's prefix begins with
+    /// another's: with the default format, the tenant `a_b` gets `tenant_a%5Fb_`. A format where
+    /// nothing, or a `%`, follows `%tenant%` gets a `_` there.
     pub prefix: String,
 }
 
@@ -54,7 +58,7 @@ impl TenancyBootstrapper for CacheTenancyBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            crate::state::set(PREFIX, self.prefix.replace("%tenant%", &tenant.id));
+            crate::state::set(PREFIX, tenant_prefix(&self.prefix, &tenant.id));
             Ok(())
         })
     }
@@ -65,6 +69,34 @@ impl TenancyBootstrapper for CacheTenancyBootstrapper {
             Ok(())
         })
     }
+}
+
+/// `format` for the tenant with key `id`. Without the encoding, the tenant `a`'s cache key `b_x`
+/// would be the tenant `a_b`'s `x`.
+fn tenant_prefix(format: &str, id: &str) -> String {
+    use std::fmt::Write as _;
+    let Some((start, rest)) = format.split_once("%tenant%") else {
+        return format.to_owned();
+    };
+    // A character that the encoded key never has must follow it: `%` begins every encoding, and a
+    // second `%tenant%` puts a key there.
+    let added = if rest.is_empty() || rest.starts_with('%') {
+        "_"
+    } else {
+        ""
+    };
+    let separator = added.chars().chain(rest.chars()).next();
+    let mut key = String::with_capacity(id.len());
+    for character in id.chars() {
+        if character == '%' || Some(character) == separator {
+            for byte in character.encode_utf8(&mut [0; 4]).bytes() {
+                let _ = write!(key, "%{byte:02X}");
+            }
+        } else {
+            key.push(character);
+        }
+    }
+    format!("{start}{key}{added}{}", rest.replace("%tenant%", &key))
 }
 
 tokio::task_local! {
@@ -102,6 +134,9 @@ pub fn prefix() -> Option<String> {
 /// [`Error::Unsupported`]: `cache::lock`, unique jobs, `rate_limit` and the `Throttle` middleware,
 /// among others. Applications that use them keep a store of laravel-rust's as the default, and
 /// name this one where they cache a tenant's data.
+///
+/// Don't memoize it (`cache::store(..)?.memo()`) in a request, command or job that visits several
+/// tenants: the framework memoizes under the key without the tenant's prefix.
 #[derive(Debug, Clone)]
 pub struct TenantAwareStore {
     inner: String,
@@ -132,33 +167,43 @@ impl TenantAwareStore {
             None => Cow::Borrowed(key),
         }
     }
+}
 
-    /// Store raw JSON text as the JSON value it encodes, so the wrapped store holds the same
-    /// representation it would without the wrapper (numbers stay incrementable).
-    fn decode(value: &str) -> Value {
-        serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()))
-    }
+/// Raw JSON text, stored as the JSON value it encodes, so the wrapped store holds the same
+/// representation it would without the wrapper (numbers stay incrementable). The text is checked
+/// but never parsed into a tree. Text that isn't JSON is stored as a string.
+struct RawJson<T>(T);
 
-    fn encode(value: &Value) -> String {
-        value.to_string()
+impl<T: AsRef<str>> Serialize for RawJson<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let text = self.0.as_ref();
+        match serde_json::from_str::<&RawValue>(text) {
+            Ok(value) => value.serialize(serializer),
+            Err(_) => serializer.serialize_str(text),
+        }
     }
+}
+
+/// The text of a value read from the wrapped store.
+fn text(value: Box<RawValue>) -> String {
+    Box::<str>::from(value).into()
 }
 
 impl Store for TenantAwareStore {
     async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
-        let value: Option<Value> = self.repository()?.get(&Self::key(key)).await?;
-        Ok(value.as_ref().map(Self::encode))
+        let value: Option<Box<RawValue>> = self.repository()?.get(&Self::key(key)).await?;
+        Ok(value.map(text))
     }
 
     async fn put(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<()> {
         self.repository()?
-            .put(&Self::key(key), Self::decode(&value), ttl)
+            .put(&Self::key(key), RawJson(value), ttl)
             .await
     }
 
     async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
         self.repository()?
-            .add(&Self::key(key), Self::decode(&value), ttl)
+            .add(&Self::key(key), RawJson(value), ttl)
             .await
     }
 
@@ -181,7 +226,7 @@ impl Store for TenantAwareStore {
             return Ok(Vec::new());
         }
         let repository = self.repository()?;
-        let values: Vec<Option<Value>> = match Self::active_prefix() {
+        let values: Vec<Option<Box<RawValue>>> = match Self::active_prefix() {
             Some(prefix) => {
                 repository
                     .many(keys.iter().map(|key| format!("{prefix}{key}")))
@@ -189,10 +234,7 @@ impl Store for TenantAwareStore {
             }
             None => repository.many(keys).await?,
         };
-        Ok(values
-            .iter()
-            .map(|value| value.as_ref().map(Self::encode))
-            .collect())
+        Ok(values.into_iter().map(|value| value.map(text)).collect())
     }
 
     async fn put_many(&self, values: Vec<(String, String)>, ttl: Duration) -> laravel::Result<()> {
@@ -205,7 +247,7 @@ impl Store for TenantAwareStore {
                 Some(prefix) => format!("{prefix}{key}"),
                 None => key,
             };
-            (key, Self::decode(&value))
+            (key, RawJson(value))
         });
         self.repository()?.put_many(scoped, ttl).await
     }
@@ -256,7 +298,8 @@ const REDIS_PREFIX: &str = "tenancy.redis_prefix";
 /// connections have no prefix setting, so scoping only covers keys built through the helper.
 #[derive(Debug, Clone)]
 pub struct RedisTenancyBootstrapper {
-    /// The prefix format; `%tenant%` becomes the tenant's key.
+    /// The prefix format; `%tenant%` becomes the tenant's key, encoded as in
+    /// [`CacheTenancyBootstrapper::prefix`].
     pub prefix: String,
 }
 
@@ -280,7 +323,7 @@ impl TenancyBootstrapper for RedisTenancyBootstrapper {
 
     fn bootstrap<'a>(&'a self, tenant: &'a CurrentTenant) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            crate::state::set(REDIS_PREFIX, self.prefix.replace("%tenant%", &tenant.id));
+            crate::state::set(REDIS_PREFIX, tenant_prefix(&self.prefix, &tenant.id));
             Ok(())
         })
     }
@@ -304,5 +347,39 @@ pub fn redis_key(key: &str) -> String {
     match laravel::context::Context::current().and_then(|_| crate::state::read::<RedisState>()) {
         Some(state) => format!("{}{key}", state.prefix),
         None => key.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tenant_prefix;
+
+    #[test]
+    fn no_tenants_prefix_begins_with_anothers() {
+        let uuid = "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69";
+        assert_eq!(
+            tenant_prefix("tenant_%tenant%_", uuid),
+            format!("tenant_{uuid}_")
+        );
+        assert_eq!(tenant_prefix("%tenant%", "a_b"), "a%5Fb_");
+        assert_eq!(tenant_prefix("shared_", "a_b"), "shared_");
+        let ids = [
+            "a", "a_", "a_b", "a%5Fb", "a%255Fb", "a__b", "_a", "_", "a%", "1", "10", "11",
+        ];
+        for format in [
+            "tenant_%tenant%_",
+            "tenant_%tenant%",
+            "t_%tenant%%",
+            "%tenant%%tenant%",
+            "%tenant%:%tenant%",
+        ] {
+            for (at, one) in ids.iter().enumerate() {
+                for other in &ids[at + 1..] {
+                    let (one, other) = (tenant_prefix(format, one), tenant_prefix(format, other));
+                    assert!(!one.starts_with(&other), "{format} {one} {other}");
+                    assert!(!other.starts_with(&one), "{format} {one} {other}");
+                }
+            }
+        }
     }
 }

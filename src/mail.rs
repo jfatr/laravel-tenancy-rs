@@ -455,15 +455,16 @@ impl Transport for TenantTransportDriver {
     async fn send(&self, email: &Email) -> laravel::Result<SentMessage> {
         let settings = settings_for(email).await?.ok_or(Error::MailNotConfigured)?;
         let sent = self.mailer.transport.send(&settings, email).await;
-        match (sent, pinned_elsewhere(email)) {
-            (Err(error), Some(tenant)) => {
+        sent.map_err(|error| {
+            if let Some(tenant) = pinned_elsewhere(email) {
                 log_for(&tenant, &error);
                 // A stand-in with the same status, so the error handler's status filter still
                 // applies; the error itself, type and text, stays out of the current context.
-                Err(laravel::Error::new(error.status(), PinnedElsewhere))
+                laravel::Error::new(error.status(), PinnedElsewhere)
+            } else {
+                error
             }
-            (sent, _) => sent,
-        }
+        })
     }
 }
 
@@ -1163,7 +1164,7 @@ mod smtp {
 
     /// Whether an IPv4 address is reachable on the public internet.
     fn is_public_v4(v4: Ipv4Addr) -> bool {
-        let [a, b, ..] = v4.octets();
+        let [a, b, c, _] = v4.octets();
         !(v4.is_private()
             || v4.is_loopback()
             || v4.is_link_local()
@@ -1172,6 +1173,8 @@ mod smtp {
             || v4.is_documentation()
             || v4.is_multicast()
             || a == 0
+            // IETF protocol assignments (192.0.0.0/24), where some clouds put their metadata.
+            || (a == 192 && b == 0 && c == 0)
             // Shared address space (100.64.0.0/10) and benchmarking (198.18.0.0/15).
             || (a == 100 && (64..128).contains(&b))
             || (a == 198 && (18..20).contains(&b))
@@ -1223,6 +1226,7 @@ mod smtp {
                 "192.168.1.1",
                 "169.254.169.254",
                 "100.64.0.1",
+                "192.0.0.192",
                 "0.0.0.0",
                 "::1",
                 "fd00::1",

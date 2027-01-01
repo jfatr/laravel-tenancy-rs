@@ -9,7 +9,8 @@
 //! `DeleteDomains` before `DeleteDatabase` instead.
 
 use crate::{
-    BoxFuture, CurrentTenant, Domain, TenancyConfig, TenantId, events::tenant_event, identification,
+    BoxFuture, CurrentTenant, Domain, TenancyConfig, TenantId, TenantModelHandle,
+    events::tenant_event, identification,
 };
 use laravel::queue::{Queueable, job};
 use serde::{Deserialize, Serialize};
@@ -144,8 +145,10 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
         match step {
             PipelineStep::CreateDatabase => {
                 // A tenant that opted out of database creation stops the pipeline, as a v4 job
-                // returning false stops its JobPipeline.
-                if !Box::pin(crate::database::create_database(tenant)).await? {
+                // returning false stops its JobPipeline. Read again, so a retried job keeps the
+                // credentials its first attempt stored.
+                let tenant = refreshed(tenant).await?;
+                if !Box::pin(crate::database::create_database(&tenant)).await? {
                     return Ok(());
                 }
             }
@@ -207,13 +210,16 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
     Ok(())
 }
 
-/// The tenant as stored now, so later steps see credentials written by `CreateDatabase`.
+/// The tenant as the central writer stores it now, so later steps see the database name and
+/// credentials `CreateDatabase` wrote even when a read replica lags behind. It is read through the
+/// model its copy names, whose key the configured model's tenants may share, and kept as it is when
+/// that model isn't known in this process.
 pub(crate) async fn refreshed(tenant: &CurrentTenant) -> laravel::Result<CurrentTenant> {
-    Ok(TenancyConfig::current()
-        .model
-        .find(tenant.id.clone())
-        .await?
-        .unwrap_or_else(|| tenant.clone()))
+    let stored = match TenantModelHandle::storing(tenant) {
+        Some(model) => model.find_fresh(tenant.id.clone()).await?,
+        None => None,
+    };
+    Ok(stored.unwrap_or_else(|| tenant.clone()))
 }
 
 /// Runs a tenant pipeline on the queue.
