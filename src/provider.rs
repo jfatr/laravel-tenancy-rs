@@ -1,5 +1,5 @@
 use crate::{
-    Domain, TenancyConfig, Tenant, TenantModel,
+    Domain, TenancyConfig, Tenant, TenantModel, TenantModelHandle,
     cache::TenantAwareStore,
     commands::{RUN_TENANT_ENV, RUN_TENANT_HEX_ENV, TenantCommand, TenantCommands},
     lifecycle::{self, DomainChange},
@@ -90,6 +90,8 @@ impl<T: TenantModel> ServiceProvider for TenancyServiceProvider<T> {
     }
 
     fn register(&self, app: &mut Registrar) {
+        // A queue worker finds the model of a job's tenant by its type path before it uses it.
+        let _ = TenantModelHandle::of::<T>();
         crate::commands::register(app.commands());
         app.commands().add::<crate::commands::RunTenants>();
         app.instance(self.commands.clone());

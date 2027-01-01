@@ -271,7 +271,8 @@ pub async fn make_credentials(tenant: &CurrentTenant) -> laravel::Result<Current
         return Ok(tenant.clone());
     }
     let model = TenantModelHandle::storing(tenant).ok_or(Error::Unsupported(
-        "the tenant's model isn't known in this process or shares its type path with another",
+        "the tenant's model isn't known in this process (call TenantModelHandle::of::<Model>() at \
+         boot) or shares its type path with another",
     ))?;
     model.write_internal(tenant.id.clone(), values).await
 }

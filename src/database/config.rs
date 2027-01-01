@@ -681,12 +681,7 @@ impl TenantDatabase {
 
     /// Close and forget the tenant's connection pool, as `DB::purge('tenant')`.
     pub fn purge(&self) {
-        let manager = laravel::db::manager();
-        let name = self.connection_name();
-        if manager.connection_names().contains(&name) {
-            manager.remove_connection(&name);
-        }
-        super::connections::forget_connection(&name);
+        super::connections::purge_connection(&self.connection_name());
     }
 
     /// Whether the manager creates a database user for the tenant.

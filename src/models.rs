@@ -318,6 +318,10 @@ impl Eq for TenantModelHandle {}
 
 impl TenantModelHandle {
     /// The handle of `T`.
+    ///
+    /// It also makes `T` known to this process, so the crate can find the model of a tenant a
+    /// queued job carries. [`TenancyServiceProvider`](crate::TenancyServiceProvider) calls it for
+    /// its model; call it in a service provider of the application for a tenant model without one.
     #[must_use]
     pub fn of<T: TenantModel>() -> Self {
         let handle = Self::build::<T>();

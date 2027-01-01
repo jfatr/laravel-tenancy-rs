@@ -315,6 +315,9 @@ config.set(
   work on the tenant connection; after a bare `initialize`, wrap work in `database::scoped(..)`.
 - Pipelines run synchronously or queued (`Pipelines::queued()`); custom steps with
   `Pipelines::step(name, |tenant| …)`.
+- A queue worker must know the model of the tenants its jobs carry. `TenancyServiceProvider` takes
+  care of its own model; for another tenant model without one, call
+  `TenantModelHandle::of::<Model>()` in a service provider of the application.
 - A queued pipeline's job carries the tenant as it was, its `data` included, so protect the queue's
   storage as you protect the tenants table: both hold the tenants' database credentials. A queued
   deletion acts on the names it carries, so let it finish before you create a tenant with the same

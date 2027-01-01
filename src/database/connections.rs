@@ -66,7 +66,7 @@ struct Entry {
     /// The registry's clock when the connection was last registered, leased or released.
     last_used: u64,
     /// The registry's clock when this registration began: a lease taken before
-    /// [`forget_connection`] doesn't count against a later registration under the same name.
+    /// [`purge_connection`] doesn't count against a later registration under the same name.
     generation: u64,
     /// In-memory SQLite: never evicted, not counted.
     pinned: bool,
@@ -281,11 +281,16 @@ fn belongs_to_application(name: &str) -> bool {
         && manager.configuration(name).is_ok()
 }
 
-/// Forget the registration of `name` (after it was removed from the database manager).
-pub(crate) fn forget_connection(name: &str) {
+/// Remove `name` from the database manager and forget its registration, in one step under the
+/// registry's lock: a registration in between would leave a connection no entry knows, which
+/// [`refuse_application_connection`] takes for the application's.
+pub(crate) fn purge_connection(name: &str) {
     let manager = manager();
     let mut registries = lock();
     let registry = registry(&mut registries, &manager);
+    if manager.configuration(name).is_ok() {
+        manager.remove_connection(name);
+    }
     if let Some(entry) = registry.entries.remove(name) {
         registry.open_count -= usize::from(entry.counted());
     }
