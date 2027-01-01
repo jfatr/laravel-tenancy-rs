@@ -145,8 +145,10 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
         match step {
             PipelineStep::CreateDatabase => {
                 // A tenant that opted out of database creation stops the pipeline, as a v4 job
-                // returning false stops its JobPipeline.
-                if !Box::pin(crate::database::create_database(tenant)).await? {
+                // returning false stops its JobPipeline. Read again, so a retried job keeps the
+                // credentials its first attempt stored.
+                let tenant = refreshed(tenant).await?;
+                if !Box::pin(crate::database::create_database(&tenant)).await? {
                     return Ok(());
                 }
             }
@@ -213,11 +215,7 @@ pub async fn run_pipeline(tenant: &CurrentTenant, steps: &[PipelineStep]) -> lar
 /// model its copy names, whose key the configured model's tenants may share, and kept as it is when
 /// that model isn't known in this process.
 pub(crate) async fn refreshed(tenant: &CurrentTenant) -> laravel::Result<CurrentTenant> {
-    let model = match tenant.model() {
-        None => Some(TenancyConfig::current().model),
-        Some(path) => TenantModelHandle::by_type(path),
-    };
-    let stored = match model {
+    let stored = match TenantModelHandle::storing(tenant) {
         Some(model) => model.find_fresh(tenant.id.clone()).await?,
         None => None,
     };

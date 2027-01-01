@@ -762,7 +762,7 @@ impl CreatePendingTenants {
 #[command(name = "tenants:pending-clear")]
 pub struct ClearPendingTenants {
     /// Only delete tenants pending for more than this many days.
-    #[arg(long = "older-than-days")]
+    #[arg(long = "older-than-days", value_parser = clap::value_parser!(i64).range(0..=36_500))]
     older_than_days: Option<i64>,
 }
 

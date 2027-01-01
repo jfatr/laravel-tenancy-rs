@@ -33,7 +33,8 @@ const PREFIX: &str = "tenancy.cache_prefix";
 pub struct CacheTenancyBootstrapper {
     /// The prefix format; `%tenant%` becomes the tenant's key. In the key, the character that
     /// follows `%tenant%` and `%` are percent-encoded, so no tenant's prefix begins with
-    /// another's: with the default format, the tenant `a_b` gets `tenant_a%5Fb_`.
+    /// another's: with the default format, the tenant `a_b` gets `tenant_a%5Fb_`. A format where
+    /// nothing, or a `%`, follows `%tenant%` gets a `_` there.
     pub prefix: String,
 }
 
@@ -74,12 +75,20 @@ impl TenancyBootstrapper for CacheTenancyBootstrapper {
 /// would be the tenant `a_b`'s `x`.
 fn tenant_prefix(format: &str, id: &str) -> String {
     use std::fmt::Write as _;
-    let separator = format
-        .split_once("%tenant%")
-        .and_then(|(_, rest)| rest.chars().next());
+    let Some((start, rest)) = format.split_once("%tenant%") else {
+        return format.to_owned();
+    };
+    // A character that the encoded key never has must follow it: `%` begins every encoding, and a
+    // second `%tenant%` puts a key there.
+    let added = if rest.is_empty() || rest.starts_with('%') {
+        "_"
+    } else {
+        ""
+    };
+    let separator = added.chars().chain(rest.chars()).next();
     let mut key = String::with_capacity(id.len());
     for character in id.chars() {
-        if separator.is_some() && (character == '%' || Some(character) == separator) {
+        if character == '%' || Some(character) == separator {
             for byte in character.encode_utf8(&mut [0; 4]).bytes() {
                 let _ = write!(key, "%{byte:02X}");
             }
@@ -87,7 +96,7 @@ fn tenant_prefix(format: &str, id: &str) -> String {
             key.push(character);
         }
     }
-    format.replace("%tenant%", &key)
+    format!("{start}{key}{added}{}", rest.replace("%tenant%", &key))
 }
 
 tokio::task_local! {
@@ -344,17 +353,30 @@ mod tests {
 
     #[test]
     fn no_tenants_prefix_begins_with_anothers() {
-        let format = "tenant_%tenant%_";
         let uuid = "0193a4c4-7d0e-7b4c-9d0a-2f1e3c4b5a69";
-        assert_eq!(tenant_prefix(format, uuid), format!("tenant_{uuid}_"));
-        let ids = ["a", "a_", "a_b", "a%5Fb", "a%255Fb", "a__b", "_a", "_"];
-        for (at, one) in ids.iter().enumerate() {
-            for other in &ids[at + 1..] {
-                let (one, other) = (tenant_prefix(format, one), tenant_prefix(format, other));
-                assert!(!one.starts_with(&other), "{one} {other}");
-                assert!(!other.starts_with(&one), "{one} {other}");
+        assert_eq!(
+            tenant_prefix("tenant_%tenant%_", uuid),
+            format!("tenant_{uuid}_")
+        );
+        assert_eq!(tenant_prefix("%tenant%", "a_b"), "a%5Fb_");
+        assert_eq!(tenant_prefix("shared_", "a_b"), "shared_");
+        let ids = [
+            "a", "a_", "a_b", "a%5Fb", "a%255Fb", "a__b", "_a", "_", "a%", "1", "10", "11",
+        ];
+        for format in [
+            "tenant_%tenant%_",
+            "tenant_%tenant%",
+            "t_%tenant%%",
+            "%tenant%%tenant%",
+            "%tenant%:%tenant%",
+        ] {
+            for (at, one) in ids.iter().enumerate() {
+                for other in &ids[at + 1..] {
+                    let (one, other) = (tenant_prefix(format, one), tenant_prefix(format, other));
+                    assert!(!one.starts_with(&other), "{format} {one} {other}");
+                    assert!(!other.starts_with(&one), "{format} {one} {other}");
+                }
             }
         }
-        assert_eq!(tenant_prefix("%tenant%", "a_b"), "a_b");
     }
 }

@@ -37,7 +37,8 @@ existing installation also needs these steps:
   name the database really has, once you know no other tenant shares it.
 - **Row-level security**: run `tenants:rls` again.
 - **Cache and Redis**: tenants whose key has `%` or the character after `%tenant%` in the prefix (`_`
-  by default) get a new prefix. Cached values are computed again; rename Redis keys you keep.
+  by default) get a new prefix, and so does every tenant under a prefix where nothing, or a `%`,
+  follows `%tenant%`. Cached values are computed again; rename Redis keys you keep.
 - **Resource syncing**: `attach` each central resource to the tenants that share it. A tenant's copy
   with a new global id can create its central resource with `Syncable::create_central`.
 
@@ -258,6 +259,10 @@ tenant after the handler returns. They share the request's context, so don't cal
 `central(..)` or `initialize(..)` in them while the request is still running. A body that is pulled
 lazily (`Streamed::new`, `JsonStream`) runs on the central default connection: with a database per
 tenant or row-level security, wrap its queries in `database::scoped(..)` or use `Streamed::channel`.
+Jobs they dispatch are the tenant's. So is a job the middleware around the identification middleware
+dispatches after the tenant's route, because nothing tells the two apart: dispatch it inside
+`central(..)` for a central job. A `central(..)` or `run(..)` block of that middleware also decides
+for the jobs this work dispatches at that very moment.
 For work that must not depend on the request, dispatch a queued job from the handler, or pass the
 tenant's key explicitly (`Model::for_tenant(id)`).
 
@@ -310,6 +315,10 @@ config.set(
   work on the tenant connection; after a bare `initialize`, wrap work in `database::scoped(..)`.
 - Pipelines run synchronously or queued (`Pipelines::queued()`); custom steps with
   `Pipelines::step(name, |tenant| …)`.
+- A queued pipeline's job carries the tenant as it was, its `data` included, so protect the queue's
+  storage as you protect the tenants table: both hold the tenants' database credentials. A queued
+  deletion acts on the names it carries, so let it finish before you create a tenant with the same
+  key. A tenant's `Debug` output also shows its `data`: don't log it.
 - Tenant connections are re-registered when their configuration changes (template, database,
   credentials). In-memory SQLite tenant databases are the exception: while their source stays
   the same they keep their connection, and so their previous pool settings, because replacing it
@@ -470,7 +479,8 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
   `tenant_asset` handler mirror v4.
 - Redis: `cache::redis_key(key)` prefixes keys with `RedisTenancyBootstrapper`.
 - In both prefixes, `%` and the character after `%tenant%` are percent-encoded in the tenant's key,
-  so no tenant's prefix begins with another's.
+  so no tenant's prefix begins with another's. A format where nothing, or a `%`, follows `%tenant%`
+  gets a `_` there.
 
 ## Logs
 
@@ -742,9 +752,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 # PostgreSQL managers and RLS against a server:
-TENANCY_TEST_POSTGRES_URL=postgres://… cargo test --no-default-features --features database-postgres --test postgres -- --ignored --test-threads=1
-# Internal writes and a database per tenant on MySQL:
-TENANCY_TEST_MYSQL_URL=mysql://… cargo test --features database-mysql --test mysql -- --ignored --test-threads=1
+TENANCY_TEST_POSTGRES_URL=postgres://… cargo test --no-default-features --features database-postgres --test postgres --test security_postgres_isolation --test security_postgres_long_names -- --ignored --test-threads=1
+# Internal writes, and a database and a user per tenant, on MySQL:
+TENANCY_TEST_MYSQL_URL=mysql://… cargo test --features database-mysql --test mysql --test security_mysql_grants --test core_command_selection --test core_pull_stale_reads -- --ignored --test-threads=1
 ```
 
 ## License

@@ -31,6 +31,9 @@ const FALLBACK: &str = "tenancy.fallback";
 /// Hidden context key holding the tenant whose middleware ended while its request goes on: see
 /// [`Ended`].
 const ENDED: &str = "tenancy.ended";
+/// Hidden context key marking a [`central`] block of the middleware around a request whose tenant
+/// [`ENDED`], so the jobs dispatched in it are central.
+const CENTRAL_JOBS: &str = "tenancy.central_jobs";
 
 /// The tenant the whole process belongs to, in a `tenants:run` subprocess. Its key never changes;
 /// its attributes follow the writes [`refresh_current`] publishes.
@@ -92,9 +95,30 @@ fn current_task() -> Option<String> {
     tokio::task::try_id().map(|task| task.to_string())
 }
 
-/// The tenant of work an ended request left running, in that work's own task. A job never has one,
-/// though it copies the context of the request that dispatched it.
+/// The tenant of work an ended request left running, in that work's own task. A job copies the
+/// values of the request that dispatched it, so it settles them first ([`settle_job`]).
 fn left_over() -> Option<Snapshot> {
+    // Almost every context has none, which costs one lookup.
+    context::get_hidden::<serde::de::IgnoredAny>(ENDED)?;
+    if in_request() {
+        return ended();
+    }
+    settle_job(ended().as_ref());
+    None
+}
+
+fn in_request() -> bool {
+    context::Context::current().is_some_and(|context| context.is_request())
+}
+
+/// The ended request's tenant, when the code reading it runs for that tenant, without changing the
+/// context.
+///
+/// A job dispatched between the end of the identification middleware and the end of the request
+/// doesn't tell who dispatched it: the work left behind, or the middleware around. It is the
+/// tenant's, because a central one would read every tenant's rows, unless it was dispatched inside
+/// [`central`] or for the tenant of a [`run`].
+fn ended() -> Option<Snapshot> {
     /// The task alone; serde skips the tenant's attributes.
     #[derive(serde::Deserialize)]
     struct Task {
@@ -102,11 +126,27 @@ fn left_over() -> Option<Snapshot> {
     }
     // Almost every context has none, which costs one lookup.
     let ended = context::get_hidden::<Task>(ENDED)?;
-    let request = context::Context::current().is_some_and(|context| context.is_request());
-    if !request || ended.task == current_task() {
+    if in_request() {
+        if ended.task == current_task() {
+            return None;
+        }
+    } else if context::get_hidden::<bool>(CENTRAL_JOBS).is_some()
+        || context::get_hidden::<serde::de::IgnoredAny>(TENANT).is_some()
+    {
         return None;
     }
     context::get_hidden::<Ended>(ENDED).map(|ended| ended.snapshot)
+}
+
+/// Turn a job's copy of [`ENDED`] into the ordinary values of a job of `snapshot`'s tenant, or of
+/// none. The tenant goes in before the mark goes away, so another task of the job never finds
+/// neither.
+fn settle_job(snapshot: Option<&Snapshot>) {
+    if let Some(snapshot) = snapshot {
+        snapshot.apply();
+    }
+    context::forget_hidden(ENDED);
+    context::forget_hidden(CENTRAL_JOBS);
 }
 
 /// The bootstrappers' state of [`left_over`]'s tenant.
@@ -395,6 +435,8 @@ fn stored() -> Option<CurrentTenant> {
 /// The tenant a queued job was dispatched for, from its payload's context alone: in a
 /// `tenants:run` subprocess a job dispatched centrally must not adopt the process tenant.
 pub(crate) fn job_tenant_id() -> Option<TenantId> {
+    // Settles a job that an ended request's work dispatched.
+    let _ = left_over();
     stored_identity().map(|tenant| tenant.id)
 }
 
@@ -477,7 +519,7 @@ pub(crate) fn current_id() -> Option<TenantId> {
     struct SnapshotKey {
         tenant: TenantKey,
     }
-    if let Some(snapshot) = left_over() {
+    if let Some(snapshot) = ended() {
         return Some(snapshot.tenant.id);
     }
     if let Some(tenant) = context::get_hidden::<TenantKey>(TENANT) {
@@ -1048,6 +1090,31 @@ impl Drop for CentralMark {
     }
 }
 
+/// The [`CENTRAL_JOBS`] mark held for the length of a [`central`] block, added only where the
+/// request's tenant ended and no enclosing block added it, and forgotten on drop.
+struct CentralJobs {
+    added: bool,
+}
+
+impl CentralJobs {
+    fn hold() -> Self {
+        let added = context::get_hidden::<serde::de::IgnoredAny>(ENDED).is_some()
+            && context::get_hidden::<bool>(CENTRAL_JOBS).is_none();
+        if added {
+            context::add_hidden(CENTRAL_JOBS, true);
+        }
+        Self { added }
+    }
+}
+
+impl Drop for CentralJobs {
+    fn drop(&mut self) {
+        if self.added && context::Context::current().is_some() {
+            context::forget_hidden(CENTRAL_JOBS);
+        }
+    }
+}
+
 /// Reload the enclosing block's fallback tenant from the database, as every restored tenant is
 /// (the copy the guard saved at entry misses the writes committed since), then disarm `guard`,
 /// putting that fallback back. The reload runs while the guard is armed, so a cancelled lookup
@@ -1277,6 +1344,7 @@ where
     let mut language = Language::hold();
     let guard = Restore::new();
     take_over();
+    let _jobs = CentralJobs::hold();
     let ended = Box::pin(end_context()).await;
     language.start();
     let outcome = match ended {

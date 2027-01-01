@@ -83,7 +83,8 @@ jobs:
       - run: cargo doc --locked --no-deps --features mail-smtp
 
   # PostgreSQL managers, user-per-tenant and row-level security against a real server
-  # (the ignored tests in tests/postgres.rs; see the README's Development section).
+  # (the ignored tests in tests/postgres.rs and tests/security_postgres_*.rs; see the README's
+  # Development section).
   postgres:
     name: PostgreSQL ${{ matrix.postgres }} server suite
     runs-on: ubuntu-latest
@@ -115,7 +116,43 @@ jobs:
           key: postgres
       - run: >-
           cargo test --locked --no-default-features --features database-postgres
-          --test postgres -- --ignored --test-threads=1
+          --test postgres --test security_postgres_isolation --test security_postgres_long_names
+          -- --ignored --test-threads=1
+
+  # A database and a user per tenant, internal writes and stale reads against a real server (the
+  # ignored tests that need TENANCY_TEST_MYSQL_URL; see the README's Development section).
+  mysql:
+    name: MySQL ${{ matrix.mysql }} server suite
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mysql: ["8.4"]
+    services:
+      mysql:
+        image: mysql:${{ matrix.mysql }}
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: tenancy_central
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -uroot -psecret"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      TENANCY_TEST_MYSQL_URL: mysql://root:secret@127.0.0.1:3306/tenancy_central
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mysql-server
+      - run: >-
+          cargo test --locked --features database-mysql
+          --test mysql --test security_mysql_grants --test core_command_selection
+          --test core_pull_stale_reads -- --ignored --test-threads=1
 
   # The newest semver-compatible dependencies (laravel-rust 0.7.x and everything else), so a
   # new laravel-rust patch release that breaks the crate shows up here rather than in users'

@@ -1,6 +1,6 @@
 //! Work a tenant's request started and left running (a streamed body, a background or spawned task)
 //! stays the tenant's once the identification middleware ended tenancy, while the middleware around
-//! it and the jobs it dispatches are central.
+//! it, and the jobs it dispatches in a central block, are central.
 #![allow(missing_docs)]
 
 mod support;
@@ -37,12 +37,15 @@ impl Middleware for Around {
         let response = next.run(request).await;
         let audit = laravel::resolve::<Audit>().await?;
         audit.push(format!("around {}", seen().await?));
-        CountIssues {
-            label: "around".into(),
-            reinitialize: false,
+        for reinitialize in [false, true] {
+            let job = |label: &str| CountIssues {
+                label: label.into(),
+                reinitialize,
+            };
+            // Nothing tells this job from one that the work left behind dispatched.
+            job("around").dispatch().await?;
+            laravel_tenancy::central(async || job("central").dispatch().await).await??;
         }
-        .dispatch()
-        .await?;
         wait(200).await;
         audit.push(format!("around {}", seen().await?));
         Ok(response)
@@ -161,13 +164,17 @@ async fn a_streamed_response_stays_the_tenants() -> laravel::Result<()> {
         format!("{acme}{acme}central 3 \n{acme}"),
         "the producer left its tenant"
     );
-    // The request's own middleware and its job are central, whatever the producer reads.
+    // The request's own middleware is central, whatever the producer reads, and so are the jobs it
+    // dispatches in a central block.
     assert_eq!(
         audit(&app).await,
         [
-            "around central 3 \n",
-            "around job central sees 3",
-            "around central 3 \n"
+            "around central 3 \n".to_owned(),
+            format!("around job {id} sees 2"),
+            "central job central sees 3".to_owned(),
+            format!("around job {id} sees 2"),
+            "central job central sees 3".to_owned(),
+            "around central 3 \n".to_owned(),
         ]
     );
     let response = app.get(format!("/{id}/pulled")).await;

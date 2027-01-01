@@ -1,0 +1,108 @@
+//! Creating the database of a tenant of another model than the configured one stores its name in
+//! that tenant, not in the configured model's tenant with the same key.
+#![cfg(feature = "database-sqlite")]
+#![allow(missing_docs)]
+
+use laravel::{
+    db::{Builder, Json},
+    model::{create, model, update},
+    testing::prelude::*,
+};
+use laravel_tenancy::{
+    TenancyConfig, Tenant, TenantId, TenantModel,
+    database::DatabaseTenancyConfig,
+    lifecycle::{PipelineStep, run_pipeline},
+};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+laravel::db::migrations!(fn migrations = "tests/migrations");
+
+/// A second tenant model that stores internal attributes.
+#[model(table = "workspaces")]
+#[derive(Deserialize)]
+pub struct Workspace {
+    pub id: TenantId,
+    pub data: Json<Value>,
+}
+
+impl TenantModel for Workspace {
+    fn query() -> Builder<Self> {
+        Self::query()
+    }
+    async fn write_internal(&mut self, values: Map<String, Value>) -> laravel::Result<()> {
+        let mut data = self.data.0.as_object().cloned().unwrap_or_default();
+        data.extend(values);
+        let data = Json(Value::Object(data));
+        update!(self { data }).await
+    }
+}
+
+#[laravel::test]
+async fn created_credentials_go_to_the_tenants_own_model() -> laravel::Result<()> {
+    let directory = tempfile::tempdir().unwrap();
+    let databases = directory.path().join("tenants");
+    let app = laravel::Application::configure()
+        .for_testing(directory.path())
+        .with_env("APP_URL", "http://support.test")
+        .with_env("DB_CONNECTION", "sqlite")
+        .with_env(
+            "DATABASE_URL",
+            format!(
+                "sqlite://{}?mode=rwc",
+                directory.path().join("app.sqlite").display()
+            ),
+        )
+        .with_providers(|providers| {
+            providers.add(laravel_tenancy::service_provider());
+        })
+        .with_config(move |config, _| {
+            config.set(
+                TenancyConfig::default()
+                    .central_domains(["support.test"])
+                    .database(DatabaseTenancyConfig {
+                        sqlite_path: Some(databases.clone()),
+                        ..DatabaseTenancyConfig::default()
+                    }),
+            );
+        })
+        .with_migrations(migrations())
+        .create();
+    app.command("migrate --no-interaction")
+        .await
+        .assert_successful();
+
+    app.scope(async || {
+        laravel::db::default_connection()?
+            .transaction(async |tx| {
+                tx.schema()
+                    .create("workspaces", |table| {
+                        table.string("id").primary();
+                        table.json("data");
+                    })
+                    .await
+            })
+            .await?;
+        let stored = json!({ "tenancy_db_username": "acme_user" });
+        create!(Tenant {
+            id: "acme",
+            data: Json(stored.clone())
+        })
+        .await?;
+        let workspace = create!(Workspace {
+            id: "acme",
+            data: Json(json!({}))
+        })
+        .await?
+        .to_current()?;
+
+        run_pipeline(&workspace, &[PipelineStep::CreateDatabase]).await?;
+
+        let tenant = Tenant::query().first().await?.unwrap();
+        assert_eq!(tenant.data.0, stored, "another model's tenant was written");
+        let workspace = Workspace::query().first().await?.unwrap();
+        assert!(workspace.data.0["tenancy_db_name"].is_string());
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}

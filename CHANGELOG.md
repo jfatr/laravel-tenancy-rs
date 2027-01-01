@@ -17,7 +17,7 @@ listed under Security. The README's "Upgrading from 0.8" has the steps an instal
   without its bootstrappers, so its cache keys had no prefix. An unfinished change now leaves the
   context central, or the previous tenant whole.
 - `run_pipeline` for a tenant of another model could run its steps on the configured model's tenant
-  with the same key.
+  with the same key, and creating its database wrote the credentials there.
 - With a PostgreSQL or MySQL URL connection, a tenant key such as `/../tenantacme` or `%61cme` opened
   another tenant's database. The name now reaches the driver exactly as it is.
 - The MySQL user of a tenant whose key has `_`, a wildcard in `GRANT`, had rights on other tenants'
@@ -26,7 +26,8 @@ listed under Security. The README's "Upgrading from 0.8" has the steps an instal
 - PostgreSQL cuts names to 63 bytes, so two long keys shared a database or schema, and deleting one
   tenant dropped the other's. See Breaking.
 - `tenants:rls` reported a table as up to date while its row-level security was off or not forced.
-- A tenant's key could replace the central or template connection.
+- A tenant's key could replace a connection of the application: the central one, a template or any
+  other named `tenant_<key>` or `rls_tenant_<key>`. Such a tenant is refused now.
 - Cache and Redis keys of the tenant `a` could be those of the tenant `a_b`. See Breaking.
 - A central domain under another central one could be taken by a tenant's subdomain.
 - An empty maintenance secret let every visitor in.
@@ -41,10 +42,12 @@ listed under Security. The README's "Upgrading from 0.8" has the steps an instal
   attached to the tenant.
 - PostgreSQL database and schema names longer than 63 bytes are refused.
 - In the cache and Redis prefixes, `%` and the character that follows `%tenant%` (`_` by default) are
-  percent-encoded in the tenant's key. Keys without them, such as UUIDs, keep their prefix.
+  percent-encoded in the tenant's key. Keys without them, such as UUIDs, keep their prefix. A format
+  where nothing, or a `%`, follows `%tenant%` gets a `_` there, which changes every tenant's prefix.
 - New tenant databases of the permission-controlled PostgreSQL manager revoke `CONNECT` from `PUBLIC`.
-- Background work and `on_finish` callbacks that the middleware around a tenant route starts after it
-  see the tenant. Use `central(..)` for central work.
+- Background work, `on_finish` callbacks and jobs that the middleware around a tenant route starts
+  after it are the tenant's. Use `central(..)` for central work. Such a job with
+  `InitializeTenancyForJob` fails when the route deleted the tenant.
 - A tenant deleted while a `tenants:*` command runs is skipped instead of failing the command.
 - `Debug` of `CurrentTenant` replaces crate-owned values with `[redacted]`, and the error of a failed
   `CREATE USER` can't be downcast to the database error.
@@ -56,6 +59,11 @@ listed under Security. The README's "Upgrading from 0.8" has the steps an instal
 
 ### Fixed
 
+- Resource syncing decides who shares a resource on the writer and under the database's collation: a
+  `detach` takes effect at once, and attaching by another spelling of a key works.
+- `tenants:pending-clear --older-than-days` refuses a negative number, which deleted every pending
+  tenant.
+- Retrying a queued `CreateDatabase` no longer replaces the credentials its first attempt stored.
 - `pull_pending` reads the pool from the writer and never retries a tenant another worker claimed.
 - The steps of a creation pipeline read the tenant from the writer, so a lagging replica can't hide
   the credentials `CreateDatabase` wrote.

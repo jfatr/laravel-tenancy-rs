@@ -18,6 +18,7 @@ pub use config::{
     CredentialGenerator, DatabaseTenancyConfig, DriverKey, NameGenerator, TenantDatabase,
     connection_fingerprint, driver_of,
 };
+pub(crate) use connections::refuse_application_connection;
 pub use connections::{
     ConnectionLease, TenantConnectionEvicted, lease_connection, register_connection,
 };
@@ -35,7 +36,7 @@ pub use migrations::{
 
 use crate::{
     BoxFuture, CurrentTenant, Error, TenancyBootstrapper, TenancyConfig, TenantModel,
-    events::tenant_event, run_current,
+    TenantModelHandle, events::tenant_event, run_current,
 };
 use laravel::{config::app::Environment, db::Connection};
 use serde_json::{Map, Value};
@@ -247,7 +248,8 @@ impl TenancyBootstrapper for DatabaseTenancyBootstrapper {
 /// credentials (`DatabaseConfig::makeCredentials`).
 ///
 /// # Errors
-/// Returns [`Error::Unsupported`] when the tenant model can't store internal attributes.
+/// Returns [`Error::Unsupported`] when the tenant model can't store internal attributes, or when
+/// the model the tenant's copy names isn't known.
 pub async fn make_credentials(tenant: &CurrentTenant) -> laravel::Result<CurrentTenant> {
     let config = TenancyConfig::current();
     let database = TenantDatabase::of(tenant)?;
@@ -268,7 +270,10 @@ pub async fn make_credentials(tenant: &CurrentTenant) -> laravel::Result<Current
     if values.is_empty() {
         return Ok(tenant.clone());
     }
-    config.model.write_internal(tenant.id.clone(), values).await
+    let model = TenantModelHandle::storing(tenant).ok_or(Error::Unsupported(
+        "the tenant's model isn't known in this process or shares its type path with another",
+    ))?;
+    model.write_internal(tenant.id.clone(), values).await
 }
 
 fn internal(key: &str) -> String {

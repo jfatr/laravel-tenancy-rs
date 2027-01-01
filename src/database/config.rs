@@ -580,8 +580,8 @@ impl TenantDatabase {
     ///
     /// # Errors
     /// Fails when the template connection doesn't exist or no manager handles its driver, and when
-    /// the tenant's [`connection_name`](Self::connection_name) is the central or the template
-    /// connection's, which registering or purging it would replace or remove for every tenant.
+    /// the tenant's [`connection_name`](Self::connection_name) is a connection of the application,
+    /// which registering or purging it would replace or remove for every tenant.
     pub fn of(tenant: &CurrentTenant) -> laravel::Result<Self> {
         let app = laravel::config();
         let tenancy = TenancyConfig::for_app(&app);
@@ -590,12 +590,12 @@ impl TenantDatabase {
         if connection == config.central_connection_name()
             || config.template_tenant_connection.as_ref() == Some(&connection)
         {
-            return Err(Error::InvalidDatabaseParameter(format!(
-                "tenant `{}`: `{connection}` is a connection of the application",
-                tenant.id
-            ))
-            .into());
+            return Err(super::connections::application_connection(
+                &tenant.id,
+                &connection,
+            ));
         }
+        super::connections::refuse_application_connection(&tenant.id, &connection)?;
         let template = tenant
             .internal("db_connection")
             .and_then(|value| value.as_str())

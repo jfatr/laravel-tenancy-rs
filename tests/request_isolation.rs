@@ -302,7 +302,7 @@ async fn a_tenant_can_not_overwrite_a_resource_it_is_not_attached_to() -> larave
         assert_eq!(created.len(), 1);
         assert_eq!(created[0].name, "Maduro");
         let attached = resource_syncing::tenants_of::<Person>("p-2").await?;
-        assert_eq!(attached, [a_b.id.clone()]);
+        assert_eq!(attached, std::slice::from_ref(&a_b.id));
         assert_eq!(Member::for_tenant(a.id.clone()).count().await?, 1);
 
         // An id whose resource is gone is not new while another tenant is attached to it.

@@ -334,6 +334,16 @@ impl TenantModelHandle {
         }
     }
 
+    /// The model whose row `tenant` is: the one its copy names, or the configured one when it names
+    /// none. `None` when the named model isn't known in this process or shares its type path, so
+    /// nothing is read from or written to another model's tenant with the same key.
+    pub(crate) fn storing(tenant: &CurrentTenant) -> Option<Self> {
+        match tenant.model() {
+            None => Some(crate::TenancyConfig::current().model),
+            Some(path) => Self::by_type(path),
+        }
+    }
+
     /// Whether two different model types built in this process share the type path `type_id`.
     pub(crate) fn is_ambiguous(type_id: &str) -> bool {
         matches!(models().get(type_id), Some(Registered::Ambiguous))

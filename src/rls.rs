@@ -888,6 +888,7 @@ impl TenancyBootstrapper for PostgresRlsBootstrapper {
         Box::pin(async move {
             // Not `tenant_rls_{key}`: that is the `tenant_{key}` connection of the tenant `rls_{key}`.
             let name = format!("rls_tenant_{}", tenant.id);
+            database::refuse_application_connection(&tenant.id, &name)?;
             database::register_connection(&name, Self::connection_config(tenant)?);
             database::set_tenant_connection(&name);
             Ok(())

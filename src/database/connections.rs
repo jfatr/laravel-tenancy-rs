@@ -254,6 +254,33 @@ pub fn register_connection(name: &str, config: ConnectionConfig) {
     announce(evicted);
 }
 
+/// Refuse `name` as the connection of `tenant` when it is the application's own, which registering
+/// or purging it would replace or remove for every tenant.
+pub(crate) fn refuse_application_connection(tenant: &str, name: &str) -> laravel::Result<()> {
+    if !belongs_to_application(name) {
+        return Ok(());
+    }
+    Err(application_connection(tenant, name))
+}
+
+pub(super) fn application_connection(tenant: &str, name: &str) -> laravel::Error {
+    crate::Error::InvalidDatabaseParameter(format!(
+        "tenant `{tenant}`: `{name}` is a connection of the application"
+    ))
+    .into()
+}
+
+/// Whether the database manager has a connection `name` that wasn't registered for a tenant. An
+/// evicted tenant connection is still known here, until it is purged.
+fn belongs_to_application(name: &str) -> bool {
+    let manager = manager();
+    let mut registries = lock();
+    !registry(&mut registries, &manager)
+        .entries
+        .contains_key(name)
+        && manager.configuration(name).is_ok()
+}
+
 /// Forget the registration of `name` (after it was removed from the database manager).
 pub(crate) fn forget_connection(name: &str) {
     let manager = manager();
