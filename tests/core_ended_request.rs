@@ -15,6 +15,7 @@ use laravel::{
 };
 use laravel_tenancy::{
     BelongsToTenant, InitializeTenancy, TenancyConfig, Tenant, TenantId, TenantModel, cache,
+    maintenance::MaintenanceMode,
 };
 use std::time::Duration;
 use support::{Audit, CENTRAL, CountIssues, Issue, World, audit, migrations, world};
@@ -80,6 +81,18 @@ impl Middleware for Blocks {
         let other = laravel_tenancy::run(&other, slowly).await??;
         audit.push(format!("other {other}"));
         audit.push(format!("around {}", seen().await?));
+        // Writes reach the tenant the rest of the request sees.
+        laravel_tenancy::state::set("note", 1);
+        let note = laravel_tenancy::state::get::<u8>("note");
+        let id = laravel_tenancy::tenant_id().unwrap();
+        laravel_tenancy::maintenance::put_down(id, MaintenanceMode::default()).await?;
+        let down = laravel_tenancy::current()
+            .unwrap()
+            .get("maintenance_mode")
+            .is_some();
+        let state =
+            laravel_tenancy::central(async || laravel_tenancy::state::get::<u8>("note")).await?;
+        audit.push(format!("note {note:?} {state:?} down {down}"));
         laravel_tenancy::end().await?;
         audit.push(format!("ended {}", seen().await?));
         Ok(response)
@@ -282,6 +295,7 @@ async fn blocks_around_the_route_leave_its_work_alone() -> laravel::Result<()> {
             format!("same {acme}"),
             format!("other {}", whole("other", 0)),
             format!("around {acme}"),
+            "note Some(1) None down true".to_owned(),
             "ended central 3 \n".to_owned(),
         ]
     );

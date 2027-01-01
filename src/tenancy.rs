@@ -197,6 +197,19 @@ pub(crate) fn left_over_state() -> Option<Map<String, Value>> {
     left_over().map(|snapshot| snapshot.state)
 }
 
+/// Replace the bootstrappers' state of [`left_over`]'s tenant. `false` when there is none, and the
+/// context's own values hold the state.
+pub(crate) fn store_left_over_state(state: &Map<String, Value>) -> bool {
+    if left_over().is_none() {
+        return false;
+    }
+    if let Some(mut ended) = context::get_hidden::<Ended>(ENDED) {
+        ended.snapshot.state.clone_from(state);
+        context::add_hidden(ENDED, ended);
+    }
+    true
+}
+
 /// Before work an ended request left running changes the tenant itself, let the context's own values
 /// decide again: the change's [`Restore`] holds the tenant to return to. The request's own task
 /// already changes the context's own values, and leaves that work its tenant.
@@ -215,9 +228,8 @@ pub(crate) fn keep_after_request() {
     }
     context::on_finish(async || {
         if let Some(ended) = context::get_hidden::<Ended>(ENDED) {
-            if stored_identity().is_none() {
-                ended.snapshot.apply();
-            }
+            // Even when the middleware around it initialized another tenant and didn't end it.
+            ended.snapshot.apply();
             context::forget_hidden(ENDED);
             context::forget_hidden(OWN_VALUES);
         }
@@ -326,12 +338,15 @@ async fn publish_committed(id: TenantId, model: &'static str) {
 }
 
 /// Whether the context holds a copy of the tenant with key `id` as `model` that
-/// [`refresh_now`] would replace: the current tenant, the fallback or the process tenant.
+/// [`refresh_now`] would replace: the current tenant, the fallback, the tenant of an ended request
+/// or the process tenant.
 fn holds_copy(id: &str, model: &str) -> bool {
     context::Context::current().is_some()
         && (is_current(id, Some(model))
             || context::get_hidden::<Snapshot>(FALLBACK)
                 .is_some_and(|fallback| matches(&fallback, id, Some(model)))
+            || context::get_hidden::<Ended>(ENDED)
+                .is_some_and(|ended| matches(&ended.snapshot, id, Some(model)))
             || PROCESS.get().is_some_and(|process| {
                 matches(
                     &process.read().unwrap_or_else(PoisonError::into_inner),
@@ -359,6 +374,12 @@ fn refresh_now(tenant: &CurrentTenant, model: &str) {
     {
         fallback.tenant = refreshed(&fallback.tenant);
         context::add_hidden(FALLBACK, &fallback);
+    }
+    if let Some(mut ended) = context::get_hidden::<Ended>(ENDED)
+        && matches(&ended.snapshot, &tenant.id, Some(model))
+    {
+        ended.snapshot.tenant = refreshed(&ended.snapshot.tenant);
+        context::add_hidden(ENDED, ended);
     }
     if let Some(process) = PROCESS.get() {
         let mut process = process.write().unwrap_or_else(PoisonError::into_inner);
@@ -1281,8 +1302,11 @@ async fn initialize_again(previous: Snapshot, tenant: CurrentTenant) -> laravel:
 /// callback starts with the language of the code that called `run`. [`central`] and
 /// [`run_for_multiple`] do the same, the latter for each tenant.
 ///
-/// Don't run two callbacks concurrently in one context (for example with `join!`): they share
-/// the context's current tenant.
+/// The whole context changes tenant, so don't call it while other work of the same request, command or
+/// job is running: two callbacks in a `join!`, a background task, a stream's producer, or the lazy and
+/// deferred props of an Inertia page, which are computed together. That work would read this tenant's
+/// rows. Compute the value before, or name the tenant with
+/// [`for_tenant`](crate::BelongsToTenant::for_tenant).
 ///
 /// # Errors
 /// Returns lifecycle errors. The callback's own result is returned as `Ok`.
@@ -1384,6 +1408,11 @@ where
 /// models are not scoped inside it, and jobs dispatched inside it carry no tenant.
 /// The tenant is reloaded from the database before it is initialized again, so writes made to it
 /// inside the callback are kept (see [`run`] for when).
+///
+/// As [`run`], it changes the whole context: don't call it while other work of the same request is
+/// running, such as the other lazy props of an Inertia page. That work would read every tenant's
+/// rows. Use a model's [`central`](crate::BelongsToTenant::central) query or
+/// [`on_central`](crate::database::on_central) there.
 ///
 /// # Errors
 /// Returns lifecycle errors. The callback's own result is returned as `Ok`.
