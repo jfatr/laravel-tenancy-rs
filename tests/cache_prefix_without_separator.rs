@@ -61,10 +61,8 @@ async fn a_prefix_ending_in_the_key_keeps_tenants_apart() -> laravel::Result<()>
             TenantAwareStore::new("memory").get(":x").await
         })
         .await;
-        if let (Ok(written), Ok(read)) = (written, read) {
-            written?;
-            assert_eq!(read?, None, "the tenant `10` read a value of `1`");
-        }
+        written??;
+        assert_eq!(read??, None, "the tenant `10` read a value of `1`");
         Ok::<_, laravel::Error>(())
     })
     .await

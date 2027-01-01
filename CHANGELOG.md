@@ -11,6 +11,10 @@ listed under Security. The README's "Upgrading from 0.8" has the steps an instal
 
 - A streamed response, and a task a request left running, kept no tenant once the identification
   middleware ended: `scoped()` read every tenant's rows. They now stay the tenant's.
+- Inertia's lazy, deferred and shared props had no tenant when its middleware was in the `web` group:
+  `scoped()` sent every tenant's rows to the page. The tenant now stays current for the rest of the
+  request. With a database per tenant or row-level security, also move Inertia's middleware after the
+  identification middleware: see the README's "After the route".
 - `resource_syncing::tenant_saved` let a tenant overwrite the central resource, and every other
   tenant's copy, by saving a copy with its global id. See Breaking.
 - Cancelling or timing out `initialize`, `end` or the end of a `run` could leave a tenant current
@@ -45,9 +49,11 @@ listed under Security. The README's "Upgrading from 0.8" has the steps an instal
   percent-encoded in the tenant's key. Keys without them, such as UUIDs, keep their prefix. A format
   where nothing, or a `%`, follows `%tenant%` gets a `_` there, which changes every tenant's prefix.
 - New tenant databases of the permission-controlled PostgreSQL manager revoke `CONNECT` from `PUBLIC`.
-- Background work, `on_finish` callbacks and jobs that the middleware around a tenant route starts
-  after it are the tenant's. Use `central(..)` for central work. Such a job with
-  `InitializeTenancyForJob` fails when the route deleted the tenant.
+- After a tenant route, the middleware around the identification middleware runs for the tenant instead
+  of centrally, its jobs, background work and `on_finish` callbacks included. Use `central(..)` for
+  central work. Such a job with `InitializeTenancyForJob` fails when the route deleted the tenant. A
+  session store of your own must not keep sessions in the `tenancy` cache store: its prefix differs
+  between reading the session and saving it.
 - A tenant deleted while a `tenants:*` command runs is skipped instead of failing the command.
 - `Debug` of `CurrentTenant` replaces crate-owned values with `[redacted]`, and the error of a failed
   `CREATE USER` can't be downcast to the database error.

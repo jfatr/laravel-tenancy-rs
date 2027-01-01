@@ -39,6 +39,10 @@ existing installation also needs these steps:
 - **Cache and Redis**: tenants whose key has `%` or the character after `%tenant%` in the prefix (`_`
   by default) get a new prefix, and so does every tenant under a prefix where nothing, or a `%`,
   follows `%tenant%`. Cached values are computed again; rename Redis keys you keep.
+- **Inertia**: with a database per tenant or row-level security, attach its middleware after the
+  identification middleware. See [After the route](#after-the-route).
+- **Middleware around tenant routes**: what it does after the route is the tenant's now; wrap central
+  work in `central(..)`.
 - **Resource syncing**: `attach` each central resource to the tenants that share it. A tenant's copy
   with a new global id can create its central resource with `Syncable::create_central`.
 
@@ -252,19 +256,33 @@ InitializeTenancy::by_origin_header()
 - `routes::clone_routes_as_tenant(route, "tenant", |r| …)` registers routes centrally and under
   `/{tenant}`; `routes::tenant_url` / `redirect_to_domain` replace `CrossDomainRedirect`.
 
-### Streamed responses and background tasks
+### After the route
 
-A streamed body and the tasks a handler starts (`task::background`, `task::spawn`) keep the request's
-tenant after the handler returns. They share the request's context, so don't call `run(..)`,
-`central(..)` or `initialize(..)` in them while the request is still running. A body that is pulled
-lazily (`Streamed::new`, `JsonStream`) runs on the central default connection: with a database per
-tenant or row-level security, wrap its queries in `database::scoped(..)` or use `Streamed::channel`.
-Jobs they dispatch are the tenant's. So is a job the middleware around the identification middleware
-dispatches after the tenant's route, because nothing tells the two apart: dispatch it inside
-`central(..)` for a central job. A `central(..)` or `run(..)` block of that middleware also decides
-for the jobs this work dispatches at that very moment.
-For work that must not depend on the request, dispatch a queued job from the handler, or pass the
-tenant's key explicitly (`Model::for_tenant(id)`).
+The tenant stays current until the request ends. The middleware around the identification middleware is
+the tenant's too, once the route returned, and so are the jobs it dispatches: use `central(..)` for
+central work. Only the default connection is central again there.
+
+**Inertia** computes lazy, deferred and shared props in its own middleware, after the route's. With a
+database per tenant or row-level security, attach it after the identification middleware instead of in
+the `web` group, or those props query the central connection, where row-level security doesn't apply:
+
+```rust,ignore
+route
+    .middleware(InitializeTenancy::by_subdomain())
+    .middleware(inertia::middleware(HandleInertiaRequests))
+    .group(|route| { /* tenant pages */ });
+```
+
+With a single database, `scoped()` filters those props by the tenant wherever Inertia's middleware is.
+
+**Streamed bodies and background tasks** (`task::background`, `task::spawn`) keep the request's tenant.
+They share the request's context, so don't call `run(..)`, `central(..)` or `initialize(..)` in them
+while the request is still running; a `central(..)` or `run(..)` block of the middleware around the route
+also decides for what they do at that very moment. A body that is pulled lazily (`Streamed::new`,
+`JsonStream`) runs on the central default connection: with a database per tenant or row-level security,
+wrap its queries in `database::scoped(..)` or use `Streamed::channel`. For work that must not depend on
+the request, dispatch a queued job from the handler, or pass the tenant's key explicitly
+(`Model::for_tenant(id)`).
 
 ## Single-database scoping
 
@@ -467,6 +485,9 @@ mail::forget_mail(tenant.id).await?; // back to the fallback mailer
   `config.cache.add_store("tenant", StoreConfig::custom("tenancy").settings(TenantAwareStoreSettings { store: "redis".into() }))`.
   Use it by name, `laravel::cache::store("tenant")?`, or make it the default store if the
   application needs none of the following.
+- Don't call `.memo()` on the `tenancy` store where one request, command or job visits several tenants:
+  the framework memoizes under the key without the tenant's prefix, so a tenant would get another
+  one's value.
 - Locks and rate limits: the `tenancy` store has neither, whatever store it wraps, because
   laravel-rust 0.5 has no public way to take the wrapped store's locks for a given owner or to
   compare and swap in it. While it is the default store, everything that locks or limits through the

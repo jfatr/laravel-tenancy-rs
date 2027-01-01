@@ -58,7 +58,13 @@ impl fmt::Debug for OnFail {
 }
 
 /// Route middleware that identifies the tenant, makes it current (with its bootstrappers and
-/// database connection) for the rest of the request, and ends tenancy afterwards.
+/// database connection) for the route, and ends tenancy afterwards.
+///
+/// The tenant stays current for the rest of the request, so code in the middleware around this one
+/// is the tenant's too, except inside [`central`](crate::central). The connection isn't: outside this
+/// middleware, the default connection is the central one again. With a database per tenant or
+/// row-level security, attach Inertia's middleware after this one, because it computes lazy,
+/// deferred and shared props after the route's middleware.
 ///
 /// ```ignore
 /// route.middleware(InitializeTenancy::by_subdomain()).group(|route| { .. });
@@ -544,9 +550,8 @@ impl<T: TenantModel> Middleware for InitializeTenancy<T> {
             Err(error) => return self.fail(error, request, next).await,
         };
         crate::tenancy::initialize_context(tenant.labelled(model.type_id())).await?;
-        // A streamed body, or a task the handler started, still runs for the tenant afterwards.
-        crate::tenancy::keep_after_request();
         let response = database::scoped(next.run(request)).await;
+        // The rest of the request, a streamed body and a task the handler started stay the tenant's.
         crate::tenancy::end_request().await?;
         Ok(response)
     }

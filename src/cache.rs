@@ -134,6 +134,9 @@ pub fn prefix() -> Option<String> {
 /// [`Error::Unsupported`]: `cache::lock`, unique jobs, `rate_limit` and the `Throttle` middleware,
 /// among others. Applications that use them keep a store of laravel-rust's as the default, and
 /// name this one where they cache a tenant's data.
+///
+/// Don't memoize it (`cache::store(..)?.memo()`) in a request, command or job that visits several
+/// tenants: the framework memoizes under the key without the tenant's prefix.
 #[derive(Debug, Clone)]
 pub struct TenantAwareStore {
     inner: String,
